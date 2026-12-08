@@ -2,6 +2,15 @@
 
 All notable changes to **Agy Code** will be documented in this file.
 
+## 0.1.5
+
+### Added
+- Restore open chat tabs and composer drafts across Reload Window and Restart Extension Host via `WebviewPanelSerializer`.
+- Recover interrupted generations and queued prompts after reload with an inline italic notice and **Continue** button.
+
+### Fixed
+- Stop button now ignores trailing stream chunks, tool updates, and permission prompts after cancel, clears active tool spinners, and displays a *Generation stopped* notice.
+
 ## 0.1.4
 
 ### Fixed

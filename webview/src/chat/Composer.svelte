@@ -18,6 +18,7 @@
     selection?: SelectionContext;
     attachments: Attachment[];
     focusTick: number;
+    draft?: string;
     onSend: (text: string) => void;
     onCancel: () => void;
     onPickFiles: () => void;
@@ -99,6 +100,7 @@
     selection,
     attachments,
     focusTick,
+    draft = $bindable(""),
     onSend,
     onCancel,
     onPickFiles,
@@ -112,7 +114,6 @@
     onBuiltinCommand,
   }: Props = $props();
 
-  let text = $state("");
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let rootEl = $state<HTMLDivElement | null>(null);
   let openMenu = $state<"attach" | "config" | "mode" | null>(null);
@@ -122,7 +123,7 @@
   let dragDepth = 0;
 
   const slashQuery = $derived.by(() => {
-    const match = text.match(/^\/([^\s]*)$/);
+    const match = draft.match(/^\/([^\s]*)$/);
     if (match) {
       return match[1].toLowerCase();
     }
@@ -135,7 +136,7 @@
     return [...BUILTIN_COMMANDS, ...extra];
   });
 
-  const slashOpen = $derived(slashForceOpen || /^\/[^\s]*$/.test(text));
+  const slashOpen = $derived(slashForceOpen || /^\/[^\s]*$/.test(draft));
 
   const filteredCommands = $derived.by(() => {
     if (!slashOpen) {
@@ -205,7 +206,7 @@
     modes.find((m) => m.id === currentModeId) ?? modes[0]
   );
 
-  const canSend = $derived(text.trim().length > 0 || attachments.length > 0);
+  const canSend = $derived(draft.trim().length > 0 || attachments.length > 0);
 
   function resizeTextarea(): void {
     if (!textareaEl) {
@@ -216,7 +217,7 @@
   }
 
   $effect(() => {
-    text;
+    draft;
     resizeTextarea();
   });
 
@@ -281,11 +282,11 @@
     slashForceOpen = false;
     openMenu = null;
     if (cmd.builtin) {
-      text = "";
+      draft = "";
       onBuiltinCommand(cmd.name);
       return;
     }
-    text = `/${cmd.name} `;
+    draft = `/${cmd.name} `;
     textareaEl?.focus();
   }
 
@@ -311,8 +312,8 @@
     if (!canSend) {
       return;
     }
-    const payload = text.trim();
-    text = "";
+    const payload = draft.trim();
+    draft = "";
     slashForceOpen = false;
     openMenu = null;
     if (attachments.length === 0) {
@@ -349,8 +350,8 @@
       if (event.key === "Escape") {
         event.preventDefault();
         slashForceOpen = false;
-        if (text === "/") {
-          text = "";
+        if (draft === "/") {
+          draft = "";
         }
         return;
       }
@@ -492,15 +493,15 @@
     openMenu = null;
     if (slashOpen) {
       slashForceOpen = false;
-      if (text === "/") {
-        text = "";
+      if (draft === "/") {
+        draft = "";
       }
       return;
     }
     slashForceOpen = true;
     slashIndex = 0;
-    if (!text) {
-      text = "/";
+    if (!draft) {
+      draft = "/";
     }
     textareaEl?.focus();
   }
@@ -592,7 +593,7 @@
 
     <textarea
       bind:this={textareaEl}
-      bind:value={text}
+      bind:value={draft}
       rows="1"
       placeholder="Ask Agy Code..."
       onkeydown={handleKeyDown}

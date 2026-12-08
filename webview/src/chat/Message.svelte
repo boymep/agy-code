@@ -1,5 +1,10 @@
 <script lang="ts">
-  import type { ChatMessage, ToolCall, ToolDiff } from "../../../src/types";
+  import type {
+    ChatMessage,
+    NoticeAction,
+    ToolCall,
+    ToolDiff,
+  } from "../../../src/types";
   import { renderMarkdown } from "./markdown";
 
   interface Props {
@@ -7,9 +12,11 @@
     onOpenFile: (path: string, line?: number) => void;
     onOpenDiff: (diff: ToolDiff) => void;
     onCopy: (text: string) => void;
+    onNoticeAction: (messageId: string, actionId: NoticeAction["id"]) => void;
   }
 
-  let { message, onOpenFile, onOpenDiff, onCopy }: Props = $props();
+  let { message, onOpenFile, onOpenDiff, onCopy, onNoticeAction }: Props =
+    $props();
 
   let thoughtsOpen = $state(false);
   let expandedTools = $state<Record<string, boolean>>({});
@@ -180,6 +187,16 @@
     role={message.tone === "error" ? "alert" : "status"}
   >
     <span class="notice-text">{message.text}</span>
+    {#if message.action}
+      {@const action = message.action}
+      <button
+        type="button"
+        class="notice-action"
+        onclick={() => onNoticeAction(message.id, action.id)}
+      >
+        {action.label}
+      </button>
+    {/if}
   </article>
 {:else}
   <article class="msg msg-assistant">
@@ -444,6 +461,8 @@
   .msg-notice {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
     margin-top: -6px;
   }
 
@@ -457,6 +476,26 @@
 
   .msg-notice.is-error .notice-text {
     color: var(--agy-danger);
+  }
+
+  .notice-action {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid var(--agy-border);
+    background: var(--agy-surface-1);
+    color: var(--agy-fg);
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+
+  .notice-action:hover {
+    background: var(--agy-surface-hover);
+    border-color: var(--agy-border-strong);
   }
 
   .thought-box {

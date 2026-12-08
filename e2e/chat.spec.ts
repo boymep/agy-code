@@ -1,5 +1,10 @@
+import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import type { ChatState, ChatToHostMessage } from "../src/types";
+import type {
+  ChatState,
+  ChatToHostMessage,
+  PersistedWebviewState,
+} from "../src/types";
 import {
   attachErrorGuards,
   clearPosted,
@@ -647,6 +652,147 @@ test.describe("Chat webview", () => {
     expect(successStyle.fontStyle).toBe("italic");
     expect(errorStyle.fontStyle).toBe("italic");
     expect(errorStyle.color).not.toBe(successStyle.color);
+
+    errors.assertClean();
+  });
+
+  test("handles interrupted reload notice action, draft persistence, and stop notice", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    const now = Date.now();
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        messages: [
+          { id: "u-1", role: "user", text: "Refactor chat", timestamp: now },
+          {
+            id: "n-reload",
+            role: "notice",
+            tone: "success",
+            text: "Generation interrupted by reload",
+            action: { id: "continue", label: "Continue" },
+            timestamp: now + 1,
+          },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    const notice = page.locator(".msg-notice");
+    await expect(notice.locator(".notice-text")).toHaveText(
+      "Generation interrupted by reload"
+    );
+    const noticeFontStyle = await notice
+      .locator(".notice-text")
+      .evaluate((el) => getComputedStyle(el).fontStyle);
+    expect(noticeFontStyle).toBe("italic");
+
+    const continueBtn = notice.getByRole("button", { name: "Continue" });
+    await expect(continueBtn).toBeVisible();
+    await continueBtn.click();
+    await expect(continueBtn).toHaveCount(0);
+
+    let posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toEqual([
+      { type: "noticeAction", messageId: "n-reload", actionId: "continue" },
+    ]);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.fill("Keep this draft across reload");
+    const persisted = await page.evaluate(
+      () =>
+        (window as unknown as { __vscodeState?: PersistedWebviewState })
+          .__vscodeState
+    );
+    expect(persisted).toEqual({
+      sessionId: "session-1",
+      title: "Implement E2E suite",
+      cwd: "/Users/alice/project",
+      draft: "Keep this draft across reload",
+    });
+
+    const distDir = path.resolve(__dirname, "..", "dist", "webview");
+    await page.setContent(
+      `<!DOCTYPE html>
+<html lang="en" class="vscode-dark" style="color-scheme: dark;">
+<head>
+  <meta charset="UTF-8" />
+  <script>
+    window.__posted = [];
+    window.__vscodeState = ${JSON.stringify(persisted)};
+    window.acquireVsCodeApi = function () {
+      return {
+        postMessage(msg) {
+          window.__posted.push(structuredClone(msg));
+        },
+        getState() {
+          return window.__vscodeState;
+        },
+        setState(state) {
+          window.__vscodeState = structuredClone(state);
+        },
+      };
+    };
+  </script>
+</head>
+<body class="vscode-dark"><div id="app"></div></body>
+</html>`,
+      { waitUntil: "domcontentloaded" }
+    );
+    await page.addStyleTag({ path: path.join(distDir, "chat.css") });
+    await page.addScriptTag({ path: path.join(distDir, "chat.js") });
+    await page.waitForFunction(() => {
+      const w = window as unknown as { __posted?: Array<{ type?: string }> };
+      return Boolean(w.__posted?.some((m) => m.type === "ready"));
+    });
+
+    const restoredInput = page.getByPlaceholder("Ask Agy Code...");
+    await expect(restoredInput).toHaveValue("Keep this draft across reload");
+
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        running: true,
+        messages: [
+          { id: "u-2", role: "user", text: "Long task", timestamp: now + 2 },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    await page.getByRole("button", { name: "Stop generation" }).click();
+    posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toEqual([{ type: "cancel" }]);
+
+    await sendHostMessage(page, {
+      type: "turnDone",
+      stopReason: "cancelled",
+    });
+    await sendHostMessage(page, {
+      type: "state",
+      state: makeChatState({
+        running: false,
+        messages: [
+          { id: "u-2", role: "user", text: "Long task", timestamp: now + 2 },
+          {
+            id: "n-stop",
+            role: "notice",
+            tone: "success",
+            text: "Generation stopped",
+            timestamp: now + 3,
+          },
+        ],
+      }),
+    });
+
+    await expect(page.getByRole("button", { name: "Stop generation" })).toHaveCount(
+      0
+    );
+    await expect(page.locator(".msg-notice .notice-text")).toHaveText(
+      "Generation stopped"
+    );
 
     errors.assertClean();
   });

@@ -1,8 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
+import type * as vscode from "vscode";
 
 vi.mock("vscode", () => ({}));
 
-import { formatSlashNotice, formatTokens, parseSlashCommand } from "../chat";
+import {
+  RecoveryStore,
+  formatSlashNotice,
+  formatTokens,
+  parseSlashCommand,
+} from "../chat";
 
 describe("parseSlashCommand", () => {
   it("parses leading slash commands and normalizes to lowercase", () => {
@@ -93,5 +99,74 @@ describe("formatSlashNotice", () => {
       text: "/compact failed: Nothing to compact",
       tone: "error",
     });
+  });
+});
+
+function makeMemento(): vscode.Memento {
+  const data = new Map<string, unknown>();
+  return {
+    keys: () => Array.from(data.keys()),
+    get<T>(key: string, defaultValue?: T): T {
+      return (data.has(key) ? data.get(key) : defaultValue) as T;
+    },
+    update(key: string, value: unknown): Thenable<void> {
+      data.set(key, value);
+      return Promise.resolve();
+    },
+  };
+}
+
+describe("RecoveryStore", () => {
+  it("saves, consumes once, and clears interrupted session state", () => {
+    const memento = makeMemento();
+    const store = new RecoveryStore(memento);
+    const queued = [{ id: "q-1", text: "follow up", attachments: [] }];
+
+    store.save("sess-1", { running: true, queued, updatedAt: 100 });
+    queued.push({ id: "q-2", text: "mutated", attachments: [] });
+
+    const first = store.consume("sess-1");
+    expect(first).toEqual({
+      running: true,
+      queued: [{ id: "q-1", text: "follow up", attachments: [] }],
+      updatedAt: 100,
+    });
+    expect(store.consume("sess-1")).toBeUndefined();
+
+    store.save("sess-2", { running: true, queued: [], updatedAt: 200 });
+    store.clear("sess-2");
+    expect(store.consume("sess-2")).toBeUndefined();
+  });
+
+  it("isolates multiple sessions and preserves concurrent writes via fresh reads", () => {
+    const memento = makeMemento();
+    const storeA = new RecoveryStore(memento);
+    const storeB = new RecoveryStore(memento);
+
+    storeA.save("sess-a", { running: true, queued: [], updatedAt: 1 });
+    storeB.save("sess-b", {
+      running: false,
+      queued: [{ id: "q-b", text: "next", attachments: [] }],
+      updatedAt: 2,
+    });
+
+    expect(storeA.consume("sess-a")?.running).toBe(true);
+    expect(storeA.consume("sess-b")).toEqual({
+      running: false,
+      queued: [{ id: "q-b", text: "next", attachments: [] }],
+      updatedAt: 2,
+    });
+  });
+
+  it("ignores pending session ids and missing storage", () => {
+    const memento = makeMemento();
+    const store = new RecoveryStore(memento);
+    store.save("pending-1", { running: true, queued: [], updatedAt: 1 });
+    expect(store.consume("pending-1")).toBeUndefined();
+
+    const emptyStore = new RecoveryStore();
+    emptyStore.save("sess-1", { running: true, queued: [], updatedAt: 1 });
+    emptyStore.clear("sess-1");
+    expect(emptyStore.consume("sess-1")).toBeUndefined();
   });
 });

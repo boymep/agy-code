@@ -41,6 +41,8 @@ import type {
   LoadableModalKind,
   ModalData,
   NoticeTone,
+  PersistedWebviewState,
+  QueuedPrompt,
   SelectionContext,
   SessionSummary,
   SlashCommand,
@@ -52,6 +54,67 @@ import type {
 } from "./types";
 
 export const DIFF_SCHEME = "agy-code-diff";
+const RECOVERY_STORAGE_KEY = "agyCode.recovery.v1";
+
+export interface InterruptedSession {
+  running: boolean;
+  queued: QueuedPrompt[];
+  updatedAt: number;
+}
+
+export class RecoveryStore {
+  private readonly storage?: vscode.Memento;
+
+  constructor(storage?: vscode.Memento) {
+    this.storage = storage;
+  }
+
+  private readAll(): Record<string, InterruptedSession> {
+    const raw = this.storage?.get<Record<string, InterruptedSession>>(
+      RECOVERY_STORAGE_KEY,
+    );
+    return raw && typeof raw === "object" ? { ...raw } : {};
+  }
+
+  save(sessionId: string, entry: InterruptedSession): Thenable<void> | void {
+    if (!this.storage || !sessionId || sessionId.startsWith("pending-")) {
+      return;
+    }
+    const map = this.readAll();
+    map[sessionId] = {
+      running: entry.running,
+      queued: [...entry.queued],
+      updatedAt: entry.updatedAt,
+    };
+    return this.storage.update(RECOVERY_STORAGE_KEY, map);
+  }
+
+  clear(sessionId: string): Thenable<void> | void {
+    if (!this.storage || !sessionId) {
+      return;
+    }
+    const map = this.readAll();
+    if (!(sessionId in map)) {
+      return;
+    }
+    delete map[sessionId];
+    return this.storage.update(RECOVERY_STORAGE_KEY, map);
+  }
+
+  consume(sessionId: string): InterruptedSession | undefined {
+    if (!this.storage || !sessionId) {
+      return undefined;
+    }
+    const map = this.readAll();
+    const entry = map[sessionId];
+    if (!entry) {
+      return undefined;
+    }
+    delete map[sessionId];
+    void this.storage.update(RECOVERY_STORAGE_KEY, map);
+    return entry;
+  }
+}
 
 const MAX_SELECTION_BYTES = 32 * 1024;
 const MAX_TEXT_FILE_BYTES = 512 * 1024;
@@ -401,9 +464,11 @@ export class ChatController implements vscode.Disposable {
   private readonly sidebar: ChatSidebarBridge;
   private readonly output?: vscode.OutputChannel;
   private readonly onRestartServer?: () => Promise<void>;
+  private readonly recovery: RecoveryStore;
   private readonly tabs = new Map<string, ChatTab>();
   private readonly disposables: vscode.Disposable[] = [];
   private readonly unsubscribes: Array<() => void> = [];
+  private shuttingDown = false;
   private pendingCounter = 0;
   private lastFocusedSessionId?: string;
   private lastTextEditor?: vscode.TextEditor;
@@ -416,6 +481,7 @@ export class ChatController implements vscode.Disposable {
     sidebar: ChatSidebarBridge,
     output?: vscode.OutputChannel,
     onRestartServer?: () => Promise<void>,
+    workspaceState?: vscode.Memento,
   ) {
     this.extensionUri = extensionUri;
     this.acp = acp;
@@ -423,6 +489,7 @@ export class ChatController implements vscode.Disposable {
     this.sidebar = sidebar;
     this.output = output;
     this.onRestartServer = onRestartServer;
+    this.recovery = new RecoveryStore(workspaceState);
 
     const initialEditor = vscode.window.activeTextEditor;
     if (initialEditor) {
@@ -453,6 +520,7 @@ export class ChatController implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.shuttingDown = true;
     for (const unsub of this.unsubscribes) {
       unsub();
     }
@@ -471,41 +539,7 @@ export class ChatController implements vscode.Disposable {
     const tab = this.createTab(pendingId, "New Session", cwd, false, false);
     tab.shouldFocusComposer = true;
     this.tabs.set(pendingId, tab);
-
-    try {
-      const created = await this.acp.newSession(cwd);
-      if (tab.disposed) {
-        this.sidebar.discardSession(created.sessionId);
-        return;
-      }
-      this.tabs.delete(pendingId);
-      tab.state.sessionId = created.sessionId;
-      tab.state.configOptions = created.configOptions;
-      tab.state.modes = created.modes;
-      tab.state.currentModeId = created.currentModeId;
-      this.tabs.set(created.sessionId, tab);
-
-      await this.applyDefaultMode(tab);
-
-      if (this.lastFocusedSessionId === pendingId || tab.panel.active) {
-        this.lastFocusedSessionId = created.sessionId;
-      }
-      this.sidebar.markDraft(created.sessionId);
-      if (tab.panel.active) {
-        this.sidebar.setActiveSession(undefined);
-      }
-      this.post(tab, { type: "init", state: tab.state });
-      this.post(tab, { type: "focusComposer" });
-      void this.drainQueue(tab);
-    } catch (err) {
-      if (tab.disposed) {
-        return;
-      }
-      const message = err instanceof Error ? err.message : String(err);
-      tab.state.error = message;
-      this.post(tab, { type: "init", state: tab.state });
-      this.post(tab, { type: "error", message });
-    }
+    await this.initNewTab(tab, pendingId);
   }
 
   async openExistingSession(
@@ -528,16 +562,95 @@ export class ChatController implements vscode.Disposable {
     const tab = this.createTab(sessionId, initialTitle, sessionCwd, true, true);
     tab.shouldFocusComposer = true;
     this.tabs.set(sessionId, tab);
+    await this.loadExistingTab(tab);
+  }
 
+  async deserializePanel(
+    panel: vscode.WebviewPanel,
+    savedState: unknown,
+  ): Promise<void> {
+    const saved =
+      savedState && typeof savedState === "object"
+        ? (savedState as PersistedWebviewState)
+        : undefined;
+    const sessionId =
+      typeof saved?.sessionId === "string" ? saved.sessionId.trim() : "";
+    const cwd =
+      (typeof saved?.cwd === "string" && saved.cwd.trim()) ||
+      this.resolveDefaultCwd();
+
+    if (sessionId && !sessionId.startsWith("pending-")) {
+      if (this.tabs.has(sessionId)) {
+        panel.dispose();
+        return;
+      }
+      const title =
+        this.sidebar.getCustomTitle(sessionId) ??
+        ((typeof saved?.title === "string" && saved.title.trim()) ||
+          "Agy Code");
+      const tab = this.attachTab(panel, sessionId, title, cwd, true, true);
+      this.tabs.set(sessionId, tab);
+      void this.loadExistingTab(tab);
+      return;
+    }
+
+    const pendingId = `pending-${++this.pendingCounter}`;
+    const tab = this.attachTab(panel, pendingId, "New Session", cwd, false, false);
+    this.tabs.set(pendingId, tab);
+    void this.initNewTab(tab, pendingId);
+  }
+
+  private async initNewTab(tab: ChatTab, pendingId: string): Promise<void> {
     try {
-      const loaded = await this.acp.loadSession(sessionId, sessionCwd);
+      const created = await this.acp.newSession(tab.state.cwd);
+      if (tab.disposed) {
+        if (!this.shuttingDown) {
+          this.sidebar.discardSession(created.sessionId);
+        }
+        return;
+      }
+      this.tabs.delete(pendingId);
+      tab.state.sessionId = created.sessionId;
+      tab.state.configOptions = created.configOptions;
+      tab.state.modes = created.modes;
+      tab.state.currentModeId = created.currentModeId;
+      this.tabs.set(created.sessionId, tab);
+
+      await this.applyDefaultMode(tab);
+
+      if (this.lastFocusedSessionId === pendingId || tab.panel.active) {
+        this.lastFocusedSessionId = created.sessionId;
+      }
+      this.sidebar.markDraft(created.sessionId);
+      if (tab.panel.active) {
+        this.sidebar.setActiveSession(undefined);
+      }
+      this.post(tab, { type: "init", state: tab.state });
+      if (tab.panel.active && tab.ready) {
+        tab.shouldFocusComposer = false;
+        this.post(tab, { type: "focusComposer" });
+      }
+      void this.drainQueue(tab);
+    } catch (err) {
+      if (tab.disposed) {
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      tab.state.error = message;
+      this.post(tab, { type: "init", state: tab.state });
+      this.post(tab, { type: "error", message });
+    }
+  }
+
+  private async loadExistingTab(tab: ChatTab): Promise<void> {
+    const sessionId = tab.state.sessionId;
+    try {
+      const loaded = await this.acp.loadSession(sessionId, tab.state.cwd);
       if (tab.disposed) {
         return;
       }
       tab.replayMode = false;
-      for (const message of tab.state.messages) {
-        message.streaming = false;
-      }
+      this.finishStreaming(tab);
       tab.activeAssistantId = undefined;
 
       if (loaded.configOptions.length > 0) {
@@ -550,10 +663,36 @@ export class ChatController implements vscode.Disposable {
         tab.state.currentModeId = loaded.currentModeId;
       }
       await this.applyDefaultMode(tab);
-      this.sidebar.setActiveSession(sessionId);
+
+      const interrupted = this.recovery.consume(sessionId);
+      if (interrupted) {
+        if (interrupted.queued.length > 0) {
+          tab.state.queued = [...interrupted.queued, ...tab.state.queued];
+        }
+        if (interrupted.running) {
+          tab.state.messages.push({
+            id: randomUUID(),
+            role: "notice",
+            tone: "success",
+            text: "Generation interrupted by reload",
+            action: { id: "continue", label: "Continue" },
+            timestamp: Date.now(),
+          });
+        }
+        this.syncRecovery(tab);
+      }
+
+      if (tab.panel.active) {
+        this.sidebar.setActiveSession(sessionId);
+      }
       this.post(tab, { type: "init", state: tab.state });
-      this.post(tab, { type: "focusComposer" });
-      void this.drainQueue(tab);
+      if (tab.panel.active && tab.ready) {
+        tab.shouldFocusComposer = false;
+        this.post(tab, { type: "focusComposer" });
+      }
+      if (!interrupted?.running) {
+        void this.drainQueue(tab);
+      }
     } catch (err) {
       if (tab.disposed) {
         return;
@@ -563,6 +702,45 @@ export class ChatController implements vscode.Disposable {
       tab.state.error = message;
       this.post(tab, { type: "init", state: tab.state });
       this.post(tab, { type: "error", message });
+    }
+  }
+
+  private syncRecovery(tab: ChatTab): void {
+    const id = tab.state.sessionId;
+    if (!id || id.startsWith("pending-")) {
+      return;
+    }
+    if (tab.state.running || tab.state.queued.length > 0) {
+      void this.recovery.save(id, {
+        running: tab.state.running,
+        queued: tab.state.queued,
+        updatedAt: Date.now(),
+      });
+    } else {
+      void this.recovery.clear(id);
+    }
+  }
+
+  private finishStreaming(tab: ChatTab): void {
+    for (const msg of tab.state.messages) {
+      if (msg.streaming) {
+        msg.streaming = false;
+      }
+      if (msg.tools) {
+        for (const tool of msg.tools) {
+          if (tool.status === "pending" || tool.status === "in_progress") {
+            tool.status = "failed";
+          }
+        }
+      }
+    }
+  }
+
+  private clearNoticeActions(tab: ChatTab): void {
+    for (const msg of tab.state.messages) {
+      if (msg.role === "notice" && msg.action) {
+        msg.action = undefined;
+      }
     }
   }
 
@@ -676,6 +854,25 @@ export class ChatController implements vscode.Disposable {
         ],
       },
     );
+    return this.attachTab(panel, sessionId, title, cwd, replayMode, persisted);
+  }
+
+  private attachTab(
+    panel: vscode.WebviewPanel,
+    sessionId: string,
+    title: string,
+    cwd: string,
+    replayMode: boolean,
+    persisted: boolean,
+  ): ChatTab {
+    panel.title = title;
+    panel.webview.options = {
+      enableScripts: true,
+      localResourceRoots: [
+        vscode.Uri.joinPath(this.extensionUri, "dist", "webview"),
+        vscode.Uri.joinPath(this.extensionUri, "media"),
+      ],
+    };
     panel.iconPath = {
       light: vscode.Uri.joinPath(this.extensionUri, "media", "agy-tab-light.svg"),
       dark: vscode.Uri.joinPath(this.extensionUri, "media", "agy-tab-dark.svg"),
@@ -711,7 +908,9 @@ export class ChatController implements vscode.Disposable {
       pendingPermissions: new Map(),
     };
 
-    this.lastFocusedSessionId = sessionId;
+    if (panel.active || !this.lastFocusedSessionId) {
+      this.lastFocusedSessionId = sessionId;
+    }
 
     panel.webview.onDidReceiveMessage((msg: ChatToHostMessage) => {
       void this.handleWebviewMessage(tab, msg);
@@ -739,8 +938,14 @@ export class ChatController implements vscode.Disposable {
         this.lastFocusedSessionId = undefined;
       }
       this.sidebar.setRunning(tab.state.sessionId, false);
-      if (!tab.persisted && !tab.state.sessionId.startsWith("pending-")) {
-        this.sidebar.discardSession(tab.state.sessionId);
+      if (!this.shuttingDown) {
+        if (tab.state.running && !tab.state.sessionId.startsWith("pending-")) {
+          this.acp.cancel(tab.state.sessionId);
+        }
+        void this.recovery.clear(tab.state.sessionId);
+        if (!tab.persisted && !tab.state.sessionId.startsWith("pending-")) {
+          this.sidebar.discardSession(tab.state.sessionId);
+        }
       }
       const nextActive = Array.from(this.tabs.values()).find((t) => t.panel.active);
       this.sidebar.setActiveSession(
@@ -823,6 +1028,20 @@ export class ChatController implements vscode.Disposable {
         return;
       case "removeQueued":
         this.handleRemoveQueued(tab, msg.id);
+        return;
+      case "noticeAction":
+        if (msg.actionId === "continue") {
+          for (const item of tab.state.messages) {
+            if (item.id === msg.messageId && item.action) {
+              item.action = undefined;
+            }
+          }
+          void this.handleSend(
+            tab,
+            "Continue from where you were interrupted.",
+            [],
+          );
+        }
         return;
       case "loadModal":
         await this.handleLoadModal(tab, msg.kind);
@@ -975,6 +1194,7 @@ export class ChatController implements vscode.Disposable {
       return;
     }
     tab.state.queued = next;
+    this.syncRecovery(tab);
     this.post(tab, { type: "state", state: tab.state });
   }
 
@@ -984,6 +1204,7 @@ export class ChatController implements vscode.Disposable {
     attachments: Attachment[],
     selection?: SelectionContext,
   ): Promise<void> {
+    this.clearNoticeActions(tab);
     if (tab.replayMode || tab.state.sessionId.startsWith("pending-")) {
       tab.state.queued.push({
         id: randomUUID(),
@@ -991,6 +1212,7 @@ export class ChatController implements vscode.Disposable {
         attachments,
         selection,
       });
+      this.syncRecovery(tab);
       this.post(tab, { type: "state", state: tab.state });
       return;
     }
@@ -1011,6 +1233,7 @@ export class ChatController implements vscode.Disposable {
     if (!next) {
       return;
     }
+    this.syncRecovery(tab);
     await this.runPrompt(tab, next.text, next.attachments, next.selection);
   }
 
@@ -1181,6 +1404,7 @@ export class ChatController implements vscode.Disposable {
     tab.activeAssistantId = assistantMessage.id;
     tab.state.running = true;
     tab.state.error = undefined;
+    this.syncRecovery(tab);
 
     let titleUpdated = false;
     if (
@@ -1237,6 +1461,7 @@ export class ChatController implements vscode.Disposable {
       tab.activeAssistantId = undefined;
       this.sidebar.setRunning(tab.state.sessionId, false);
       this.sidebar.touchSession(tab.state.sessionId);
+      this.syncRecovery(tab);
       if (isEmptyAssistant(assistantMessage)) {
         if (slashCommand) {
           const notice = formatSlashNotice(slashCommand, {
@@ -1269,6 +1494,7 @@ export class ChatController implements vscode.Disposable {
       tab.state.running = false;
       tab.activeAssistantId = undefined;
       this.sidebar.setRunning(tab.state.sessionId, false);
+      this.syncRecovery(tab);
       const message = err instanceof Error ? err.message : String(err);
       if (slashCommand && isEmptyAssistant(assistantMessage)) {
         const notice = formatSlashNotice(slashCommand, { error: message });
@@ -1307,14 +1533,24 @@ export class ChatController implements vscode.Disposable {
       this.acp.cancel(tab.state.sessionId);
     }
     const activeId = tab.activeAssistantId;
-    for (const msg of tab.state.messages) {
-      if (msg.streaming) {
-        msg.streaming = false;
-      }
-    }
+    this.finishStreaming(tab);
     tab.activeAssistantId = undefined;
     tab.state.running = false;
     this.sidebar.setRunning(tab.state.sessionId, false);
+    if (activeId) {
+      const idx = tab.state.messages.findIndex((m) => m.id === activeId);
+      if (idx >= 0 && isEmptyAssistant(tab.state.messages[idx])) {
+        tab.state.messages.splice(idx, 1);
+      }
+    }
+    tab.state.messages.push({
+      id: randomUUID(),
+      role: "notice",
+      tone: "success",
+      text: "Generation stopped",
+      timestamp: Date.now(),
+    });
+    this.syncRecovery(tab);
     this.post(tab, {
       type: "turnDone",
       messageId: activeId,
@@ -1516,7 +1752,7 @@ export class ChatController implements vscode.Disposable {
 
   private async handlePermissionRequest(req: AcpPermissionRequest): Promise<void> {
     const tab = this.tabs.get(req.sessionId);
-    if (!tab || tab.disposed) {
+    if (!tab || tab.disposed || !tab.state.running) {
       req.resolve({ outcome: "cancelled" });
       return;
     }
@@ -1529,7 +1765,7 @@ export class ChatController implements vscode.Disposable {
       decision = "ask";
     }
 
-    if (tab.disposed) {
+    if (tab.disposed || !tab.state.running) {
       req.resolve({ outcome: "cancelled" });
       return;
     }
@@ -1594,6 +1830,9 @@ export class ChatController implements vscode.Disposable {
         return;
       }
       case "agent_message_chunk": {
+        if (!tab.replayMode && !tab.state.running) {
+          return;
+        }
         const delta = extractUpdateText(update);
         if (!delta) {
           return;
@@ -1606,6 +1845,9 @@ export class ChatController implements vscode.Disposable {
         return;
       }
       case "agent_thought_chunk": {
+        if (!tab.replayMode && !tab.state.running) {
+          return;
+        }
         const delta = extractUpdateText(update);
         if (!delta) {
           return;
@@ -1619,6 +1861,9 @@ export class ChatController implements vscode.Disposable {
       }
       case "tool_call":
       case "tool_call_update": {
+        if (!tab.replayMode && !tab.state.running) {
+          return;
+        }
         const msg = this.ensureAssistantMessage(tab);
         const tool = this.upsertToolCall(msg, update, kind === "tool_call_update");
         if (!tab.replayMode) {

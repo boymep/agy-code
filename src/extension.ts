@@ -74,6 +74,7 @@ export function activate(context: vscode.ExtensionContext): void {
     sidebar,
     output,
     restartServer,
+    context.workspaceState,
   );
 
   const unsubStatus = acp.onStatus((status, message) => {
@@ -91,6 +92,10 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.window.registerWebviewViewProvider("agyCode.sessions", sidebar, {
       webviewOptions: { retainContextWhenHidden: true },
+    }),
+    vscode.window.registerWebviewPanelSerializer("agyCode.chat", {
+      deserializeWebviewPanel: (panel, state) =>
+        chat.deserializePanel(panel, state),
     }),
     vscode.commands.registerCommand("agyCode.newSession", () =>
       chat.openNewSession(),

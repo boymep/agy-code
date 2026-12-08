@@ -101,10 +101,16 @@ export interface PermissionPrompt {
 
 export type NoticeTone = "success" | "error";
 
+export interface NoticeAction {
+  id: "continue";
+  label: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "notice";
   tone?: NoticeTone;
+  action?: NoticeAction;
   text: string;
   thoughts?: string;
   attachments?: Attachment[];
@@ -146,6 +152,13 @@ export interface ChatState {
   selection?: SelectionContext;
   pendingPermission?: PermissionPrompt;
   error?: string;
+}
+
+export interface PersistedWebviewState {
+  sessionId?: string;
+  title?: string;
+  cwd?: string;
+  draft?: string;
 }
 
 export type ServerStatus = "idle" | "starting" | "ready" | "error";
@@ -256,6 +269,7 @@ export type ChatToHostMessage =
   | { type: "copyText"; text: string }
   | { type: "dismissSelection" }
   | { type: "removeQueued"; id: string }
+  | { type: "noticeAction"; messageId: string; actionId: "continue" }
   | { type: "loadModal"; kind: LoadableModalKind }
   | { type: "addPermissionRule"; bucket: PermissionRuleBucket; rule: string }
   | { type: "removePermissionRule"; bucket: PermissionRuleBucket; rule: string }

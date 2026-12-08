@@ -9,9 +9,11 @@
     HostToChatMessage,
     LoadableModalKind,
     McpServer,
+    NoticeAction,
     PermissionOption,
     PermissionRuleBucket,
     PermissionsConfig,
+    PersistedWebviewState,
     PluginEntry,
     QueuedPrompt,
     QuotaGroup,
@@ -22,7 +24,8 @@
   import Message from "./Message.svelte";
   import Modal from "./Modal.svelte";
 
-  const vscode = getVsCodeApi<ChatToHostMessage, unknown>();
+  const vscode = getVsCodeApi<ChatToHostMessage, PersistedWebviewState>();
+  const savedState = vscode.getState();
 
   const BUILTIN_ALIASES: Record<string, BuiltinModalKind | "new"> = {
     permissions: "permissions",
@@ -56,6 +59,8 @@
   }
 
   let chat = $state<ChatState>(emptyState());
+  let initialized = $state(false);
+  let draft = $state(savedState?.draft ?? "");
   let attachments = $state<Attachment[]>([]);
   let errorBanner = $state<string | null>(null);
   let focusTick = $state(0);
@@ -99,6 +104,7 @@
       case "init":
       case "state":
         chat = msg.state;
+        initialized = true;
         errorBanner = msg.state.error ?? null;
         break;
       case "streamDelta": {
@@ -228,6 +234,30 @@
   });
 
   $effect(() => {
+    const isUnsentNew =
+      chat.messages.length === 0 && chat.title === "New Session";
+    const hasRealSession =
+      Boolean(chat.sessionId) &&
+      !chat.sessionId.startsWith("pending-") &&
+      !isUnsentNew;
+    const next: PersistedWebviewState = {
+      sessionId: initialized
+        ? hasRealSession
+          ? chat.sessionId
+          : undefined
+        : savedState?.sessionId,
+      title: initialized
+        ? hasRealSession
+          ? chat.title || undefined
+          : undefined
+        : savedState?.title,
+      cwd: (initialized ? chat.cwd : savedState?.cwd) || undefined,
+      draft: draft || undefined,
+    };
+    vscode.setState(next);
+  });
+
+  $effect(() => {
     const prompt = chat.pendingPermission;
     if (!prompt) {
       return;
@@ -295,6 +325,12 @@
     }
 
     attachments = [];
+
+    if (chat.messages.some((m) => m.role === "notice" && m.action)) {
+      chat.messages = chat.messages.map((m) =>
+        m.role === "notice" && m.action ? { ...m, action: undefined } : m
+      );
+    }
 
     if (!chat.sessionId || chat.sessionId.startsWith("pending-")) {
       chat.queued = [
@@ -377,6 +413,16 @@
 
   function handleCopy(text: string): void {
     vscode.postMessage({ type: "copyText", text });
+  }
+
+  function handleNoticeAction(
+    messageId: string,
+    actionId: NoticeAction["id"],
+  ): void {
+    chat.messages = chat.messages.map((m) =>
+      m.id === messageId ? { ...m, action: undefined } : m
+    );
+    vscode.postMessage({ type: "noticeAction", messageId, actionId });
   }
 
   function handleSetConfig(configId: string, value: string): void {
@@ -596,6 +642,7 @@
               onOpenFile={handleOpenFile}
               onOpenDiff={handleOpenDiff}
               onCopy={handleCopy}
+              onNoticeAction={handleNoticeAction}
             />
           {/each}
         </div>
@@ -764,6 +811,7 @@
     selection={chat.selection}
     {attachments}
     {focusTick}
+    bind:draft
     onSend={handleSend}
     onCancel={handleCancel}
     onPickFiles={handlePickFiles}

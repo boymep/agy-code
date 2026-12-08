@@ -2,6 +2,11 @@
 
 All notable changes to **Agy Code** will be documented in this file.
 
+## 0.1.2
+
+### Fixed
+- Auto-detect Windows WinGet installations of `Google.AntigravityCLI` under `%LOCALAPPDATA%\Microsoft\WinGet\Links` and `%LOCALAPPDATA%\Microsoft\WinGet\Packages\Google.AntigravityCLI*`.
+
 ## 0.1.1
 
 ### Fixed

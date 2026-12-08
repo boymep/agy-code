@@ -2,6 +2,7 @@ import {
   accessSync,
   constants,
   existsSync,
+  readdirSync,
   readFileSync,
   statSync,
 } from "node:fs";
@@ -24,6 +25,7 @@ export interface ResolveBinaryOptions {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   exists?: (filePath: string) => boolean;
+  readDir?: (dirPath: string) => string[];
 }
 
 export function expandHome(filePath: string, homeDir: string = homedir()): string {
@@ -69,16 +71,29 @@ export function formatSpawnError(err: unknown, binary: string): string {
   return message;
 }
 
+function listEntries(
+  dirPath: string,
+  readDir: (dirPath: string) => string[],
+): string[] {
+  try {
+    return readDir(dirPath);
+  } catch {
+    return [];
+  }
+}
+
 function fallbackCandidates(
   home: string,
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
+  readDir: (dirPath: string) => string[],
 ): string[] {
   if (platform === "win32") {
     const localAppData = env.LOCALAPPDATA || win32.join(home, "AppData", "Local");
     const appData = env.APPDATA || win32.join(home, "AppData", "Roaming");
     const dirs = [
       win32.join(localAppData, "agy", "bin"),
+      win32.join(localAppData, "Microsoft", "WinGet", "Links"),
       win32.join(localAppData, "Programs", "Antigravity", "bin"),
       win32.join(localAppData, "Programs", "antigravity", "bin"),
       win32.join(home, ".local", "bin"),
@@ -87,6 +102,15 @@ function fallbackCandidates(
     const candidates: string[] = [];
     for (const dir of dirs) {
       candidates.push(win32.join(dir, "agy.exe"), win32.join(dir, "agy.cmd"));
+    }
+    const packagesDir = win32.join(localAppData, "Microsoft", "WinGet", "Packages");
+    for (const entry of listEntries(packagesDir, readDir)) {
+      if (/^Google\.AntigravityCLI/i.test(entry)) {
+        candidates.push(
+          win32.join(packagesDir, entry, "agy.exe"),
+          win32.join(packagesDir, entry, "agy.cmd"),
+        );
+      }
     }
     candidates.push(win32.join(appData, "npm", "agy.cmd"));
     return candidates;
@@ -117,6 +141,7 @@ export function resolveAgyBinary(
     platform === "win32" ? ["agy.exe", "agy.cmd", "agy.bat"] : ["agy"];
   const check =
     opts?.exists ?? ((filePath: string) => isExecutableFile(filePath, platform));
+  const readDir = opts?.readDir ?? ((dirPath: string) => readdirSync(dirPath));
   const searchPath = opts?.pathEnv ?? env.PATH ?? env.Path ?? "";
 
   for (const rawDir of searchPath.split(pathApi.delimiter)) {
@@ -132,7 +157,7 @@ export function resolveAgyBinary(
     }
   }
 
-  for (const candidate of fallbackCandidates(home, platform, env)) {
+  for (const candidate of fallbackCandidates(home, platform, env, readDir)) {
     if (check(candidate)) {
       return candidate;
     }

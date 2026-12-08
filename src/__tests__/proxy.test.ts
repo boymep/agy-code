@@ -270,8 +270,58 @@ describe("resolveAgyBinary", () => {
         APPDATA: "C:\\Users\\alice\\AppData\\Roaming",
       },
       exists: (candidate) => candidate === expected,
+      readDir: () => [],
     });
     expect(resolved).toBe(expected);
+  });
+
+  it("finds agy.exe in %LOCALAPPDATA%\\Microsoft\\WinGet\\Links on Windows", () => {
+    const expected =
+      "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WinGet\\Links\\agy.exe";
+    const resolved = resolveAgyBinary("", {
+      pathEnv: "",
+      homeDir: "C:\\Users\\alice",
+      platform: "win32",
+      env: { LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local" },
+      exists: (candidate) => candidate === expected,
+      readDir: () => [],
+    });
+    expect(resolved).toBe(expected);
+  });
+
+  it("finds Google.AntigravityCLI agy.exe in WinGet Packages on Windows", () => {
+    const packagesDir =
+      "C:\\Users\\alice\\AppData\\Local\\Microsoft\\WinGet\\Packages";
+    const expected = `${packagesDir}\\Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\\agy.exe`;
+    const resolved = resolveAgyBinary("", {
+      pathEnv: "",
+      homeDir: "C:\\Users\\alice",
+      platform: "win32",
+      env: { LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local" },
+      readDir: (dir) =>
+        dir === packagesDir
+          ? [
+              "Other.Tool_123",
+              "Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe",
+            ]
+          : [],
+      exists: (candidate) => candidate === expected,
+    });
+    expect(resolved).toBe(expected);
+  });
+
+  it("ignores missing or unreadable WinGet Packages directory", () => {
+    const resolved = resolveAgyBinary("", {
+      pathEnv: "",
+      homeDir: "C:\\Users\\alice",
+      platform: "win32",
+      env: { LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local" },
+      readDir: () => {
+        throw new Error("ENOENT");
+      },
+      exists: () => false,
+    });
+    expect(resolved).toBe("agy");
   });
 
   it("checks ~/.local/bin/agy and /opt/homebrew/bin/agy on macOS/Linux", () => {

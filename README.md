@@ -4,6 +4,8 @@ Native multi-tab chat, session manager, and quota monitor for the Antigravity CL
 
 > **Disclaimer:** Unofficial community extension for Antigravity CLI (`agy`). Not affiliated with or endorsed by Google.
 
+![Agy Code workspace](media/screenshots/workspace.png)
+
 ## Features
 
 - **Multi-tab chat in VS Code editor tabs** — Run multiple independent `agy` ACP sessions side by side with streaming responses, collapsible thought traces, tool call status, and inline permission prompts.
@@ -20,6 +22,12 @@ Native multi-tab chat, session manager, and quota monitor for the Antigravity CL
 
 - [Antigravity CLI (`agy`)](https://antigravity.google) installed and signed in.
 - VS Code `>= 1.96.0`.
+
+## Built-in Panels
+
+| Permissions (`/permissions`) | MCP Servers (`/mcp`) |
+| :---: | :---: |
+| ![Permissions panel](media/screenshots/permissions.png) | ![MCP Servers panel](media/screenshots/mcp.png) |
 
 ## Built-in Slash Commands
 

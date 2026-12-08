@@ -1,4 +1,5 @@
 .git/**
+.github/**
 .gitignore
 node_modules/**
 webview/**
@@ -15,4 +16,4 @@ playwright-report/**
 **/*.map
 **/*.test.ts
 !dist/**
-!media/**
+media/screenshots/**

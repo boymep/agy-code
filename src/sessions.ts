@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { resolve, sep } from "node:path";
+import { posix, win32 } from "node:path";
 import * as vscode from "vscode";
 import type { AcpClient } from "./acp";
 import { fetchQuota } from "./quota";
@@ -68,29 +68,34 @@ export function buildWebviewHtml(
 </html>`;
 }
 
-function normalizePath(targetPath: string): string {
-  const resolved = resolve(targetPath);
-  return resolved.length > 1 && resolved.endsWith(sep)
-    ? resolved.slice(0, -1)
-    : resolved;
+function normalizePath(targetPath: string, platform: NodeJS.Platform): string {
+  const resolved =
+    platform === "win32"
+      ? win32.resolve(targetPath)
+      : posix.resolve(targetPath);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 export function matchesSessionCwd(
   sessionCwd: string,
   workspaceCwd: string | undefined,
   homeDir: string,
+  platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const normalizedHome = normalizePath(homeDir);
-  if (!workspaceCwd || normalizePath(workspaceCwd) === normalizedHome) {
-    return !sessionCwd || normalizePath(sessionCwd) === normalizedHome;
+  const normalizedHome = normalizePath(homeDir, platform);
+  if (
+    !workspaceCwd ||
+    normalizePath(workspaceCwd, platform) === normalizedHome
+  ) {
+    return !sessionCwd || normalizePath(sessionCwd, platform) === normalizedHome;
   }
   if (!sessionCwd) {
     return false;
   }
-  const left = normalizePath(sessionCwd);
-  const right = normalizePath(workspaceCwd);
-  const prefix = right.endsWith(sep) ? right : `${right}${sep}`;
-  return left === right || left.startsWith(prefix);
+  return (
+    normalizePath(sessionCwd, platform) ===
+    normalizePath(workspaceCwd, platform)
+  );
 }
 
 export function getWorkspaceCwd(): string | undefined {

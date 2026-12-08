@@ -50,21 +50,37 @@ describe("matchesSessionCwd", () => {
     expect(matchesSessionCwd(`${HOME}/projects/x`, HOME, HOME)).toBe(false);
   });
 
-  it("matches exact project workspace and nested subdirs only", () => {
-    const workspace = `${HOME}/acme/app`;
+  it("matches only exact project workspace and excludes child or parent dirs", () => {
+    const workspace = `${HOME}/acme`;
     expect(matchesSessionCwd(workspace, workspace, HOME)).toBe(true);
     expect(matchesSessionCwd(`${workspace}/`, workspace, HOME)).toBe(true);
-    expect(matchesSessionCwd(`${workspace}/sub`, workspace, HOME)).toBe(true);
+    expect(matchesSessionCwd(workspace, `${workspace}/`, HOME)).toBe(true);
+    expect(matchesSessionCwd(`${workspace}/app`, workspace, HOME)).toBe(false);
     expect(matchesSessionCwd(`${workspace}/a/b`, `${workspace}/`, HOME)).toBe(
-      true,
-    );
-    expect(matchesSessionCwd(`${HOME}/acme/app-2`, workspace, HOME)).toBe(false);
-    expect(matchesSessionCwd(`${HOME}/acme/app2/sub`, workspace, HOME)).toBe(
       false,
     );
-    expect(matchesSessionCwd(`${HOME}/acme`, workspace, HOME)).toBe(false);
+    expect(matchesSessionCwd(`${HOME}/acme-2`, workspace, HOME)).toBe(false);
     expect(matchesSessionCwd(HOME, workspace, HOME)).toBe(false);
     expect(matchesSessionCwd("", workspace, HOME)).toBe(false);
+  });
+
+  it("matches Windows paths case-insensitively and excludes child dirs", () => {
+    const winHome = "C:\\Users\\alice";
+    const workspace = "c:\\Users\\alice\\projects";
+    expect(
+      matchesSessionCwd("C:\\Users\\alice\\projects", workspace, winHome, "win32"),
+    ).toBe(true);
+    expect(
+      matchesSessionCwd("C:/Users/alice/projects/", workspace, winHome, "win32"),
+    ).toBe(true);
+    expect(
+      matchesSessionCwd(
+        "C:\\Users\\alice\\projects\\sub-repo",
+        workspace,
+        winHome,
+        "win32",
+      ),
+    ).toBe(false);
   });
 });
 

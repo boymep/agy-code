@@ -2,6 +2,11 @@
 
 All notable changes to **Agy Code** will be documented in this file.
 
+## 0.1.4
+
+### Fixed
+- Scope sidebar sessions by exact workspace directory instead of matching nested child repositories, with case-insensitive path normalization on Windows.
+
 ## 0.1.3
 
 ### Added

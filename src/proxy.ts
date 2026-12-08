@@ -6,7 +6,7 @@ import {
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join, posix, win32 } from "node:path";
 
 export const DEFAULT_NO_PROXY = "localhost,127.0.0.1,::1";
 
@@ -16,6 +16,14 @@ export interface ProxyOptions {
   noProxy: string;
   baseEnv?: NodeJS.ProcessEnv;
   warn?: (message: string) => void;
+}
+
+export interface ResolveBinaryOptions {
+  pathEnv?: string;
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  exists?: (filePath: string) => boolean;
 }
 
 export function expandHome(filePath: string, homeDir: string = homedir()): string {
@@ -28,12 +36,12 @@ export function expandHome(filePath: string, homeDir: string = homedir()): strin
   return filePath;
 }
 
-function isExecutableFile(filePath: string): boolean {
+function isExecutableFile(filePath: string, platform: NodeJS.Platform): boolean {
   try {
     if (!statSync(filePath).isFile()) {
       return false;
     }
-    if (process.platform !== "win32") {
+    if (platform !== "win32") {
       accessSync(filePath, constants.X_OK);
     }
     return true;
@@ -42,33 +50,92 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
-export function resolveAgyBinary(
-  configuredPath?: string,
-  pathEnv?: string,
-  homeDir?: string,
-): string {
-  const resolvedHome = homeDir ?? homedir();
-  const trimmed = configuredPath?.trim();
-  if (trimmed) {
-    return expandHome(trimmed, resolvedHome);
+export function needsWindowsShell(
+  binary: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return platform === "win32" && /\.(?:cmd|bat)$/i.test(binary);
+}
+
+export function formatSpawnError(err: unknown, binary: string): string {
+  const code =
+    err && typeof err === "object" && "code" in err
+      ? (err as { code?: unknown }).code
+      : undefined;
+  const message = err instanceof Error ? err.message : String(err);
+  if (code === "ENOENT" || message.includes("ENOENT")) {
+    return `Antigravity CLI (agy) not found (${binary}). Install agy or set agyCode.binaryPath in Settings.`;
+  }
+  return message;
+}
+
+function fallbackCandidates(
+  home: string,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): string[] {
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA || win32.join(home, "AppData", "Local");
+    const appData = env.APPDATA || win32.join(home, "AppData", "Roaming");
+    const dirs = [
+      win32.join(localAppData, "agy", "bin"),
+      win32.join(localAppData, "Programs", "Antigravity", "bin"),
+      win32.join(localAppData, "Programs", "antigravity", "bin"),
+      win32.join(home, ".local", "bin"),
+      win32.join(home, ".antigravity", "bin"),
+    ];
+    const candidates: string[] = [];
+    for (const dir of dirs) {
+      candidates.push(win32.join(dir, "agy.exe"), win32.join(dir, "agy.cmd"));
+    }
+    candidates.push(win32.join(appData, "npm", "agy.cmd"));
+    return candidates;
   }
 
-  const binName = process.platform === "win32" ? "agy.exe" : "agy";
-  const searchPath = pathEnv ?? process.env.PATH ?? "";
-  for (const rawDir of searchPath.split(delimiter)) {
-    const dir = rawDir.trim();
+  return [
+    posix.join(home, ".local", "bin", "agy"),
+    posix.join(home, ".antigravity", "bin", "agy"),
+    "/opt/homebrew/bin/agy",
+    "/usr/local/bin/agy",
+  ];
+}
+
+export function resolveAgyBinary(
+  configuredPath?: string,
+  opts?: ResolveBinaryOptions,
+): string {
+  const platform = opts?.platform ?? process.platform;
+  const env = opts?.env ?? process.env;
+  const home = opts?.homeDir ?? homedir();
+  const trimmed = configuredPath?.trim();
+  if (trimmed) {
+    return expandHome(trimmed, home);
+  }
+
+  const pathApi = platform === "win32" ? win32 : posix;
+  const pathNames =
+    platform === "win32" ? ["agy.exe", "agy.cmd", "agy.bat"] : ["agy"];
+  const check =
+    opts?.exists ?? ((filePath: string) => isExecutableFile(filePath, platform));
+  const searchPath = opts?.pathEnv ?? env.PATH ?? env.Path ?? "";
+
+  for (const rawDir of searchPath.split(pathApi.delimiter)) {
+    const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
     if (!dir) {
       continue;
     }
-    const candidate = join(dir, binName);
-    if (isExecutableFile(candidate)) {
-      return candidate;
+    for (const name of pathNames) {
+      const candidate = pathApi.join(dir, name);
+      if (check(candidate)) {
+        return candidate;
+      }
     }
   }
 
-  const localBin = join(resolvedHome, ".local", "bin", binName);
-  if (existsSync(localBin)) {
-    return localBin;
+  for (const candidate of fallbackCandidates(home, platform, env)) {
+    if (check(candidate)) {
+      return candidate;
+    }
   }
 
   return "agy";

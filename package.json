@@ -3,7 +3,7 @@
   "displayName": "Agy Code",
   "description": "Unofficial VS Code extension for Antigravity CLI (agy) — multi-tab chat, session manager, quota limits, attachments, and built-in slash command panels.",
   "publisher": "boymep",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "icon": "media/icon.png",
   "repository": {
@@ -104,7 +104,7 @@
         "agyCode.binaryPath": {
           "type": "string",
           "default": "",
-          "description": "Path to the agy CLI binary. Leave empty to auto-detect agy on PATH (falls back to ~/.local/bin/agy)."
+          "description": "Path to the agy CLI binary. Leave empty to auto-detect agy on PATH and standard install locations."
         },
         "agyCode.defaultMode": {
           "type": "string",

@@ -2,6 +2,17 @@
 
 All notable changes to **Agy Code** will be documented in this file.
 
+## 0.1.1
+
+### Fixed
+- Auto-detect the Antigravity CLI (`agy`) on Windows across `PATH` and standard install locations including `%LOCALAPPDATA%\agy\bin\agy.exe`, `%LOCALAPPDATA%\Programs\Antigravity\bin`, and `.cmd`/`.bat` shims.
+- Hide console windows (`windowsHide: true`) and enable Windows shell execution for `.cmd`/`.bat` shims when spawning `agy`.
+- Show a clearer error message with `agyCode.binaryPath` guidance when `agy` cannot be found (`ENOENT`).
+
+### Added
+- Screenshots in `README.md`.
+- GitHub Actions CI and VS Code Marketplace Trusted Publishing workflows.
+
 ## 0.1.0
 
 Initial public release.

@@ -2,7 +2,11 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { resolveAgyBinary } from "./proxy";
+import {
+  formatSpawnError,
+  needsWindowsShell,
+  resolveAgyBinary,
+} from "./proxy";
 import { maskSensitiveText } from "./redact";
 import type {
   ConfigChoice,
@@ -505,13 +509,16 @@ export class AcpClient {
     const child = spawn(binary, ["acp", "--stdio"], {
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      shell: needsWindowsShell(binary),
     });
 
     child.on("error", (err) => {
-      this.options.log?.(`ACP spawn error: ${err.message}`);
-      this.cleanupTransport(err);
+      const message = formatSpawnError(err, binary);
+      this.options.log?.(`ACP spawn error: ${message}`);
+      this.cleanupTransport(new Error(message));
       if (!this.stopping) {
-        this.setStatus("error", err.message);
+        this.setStatus("error", message);
       }
     });
 

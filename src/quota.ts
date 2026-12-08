@@ -1,7 +1,13 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
-import { buildAgyEnv, DEFAULT_NO_PROXY, resolveAgyBinary } from "./proxy";
+import {
+  buildAgyEnv,
+  DEFAULT_NO_PROXY,
+  formatSpawnError,
+  needsWindowsShell,
+  resolveAgyBinary,
+} from "./proxy";
 import type { QuotaBucket, QuotaGroup } from "./types";
 
 const execFileAsync = promisify(execFile);
@@ -161,11 +167,17 @@ export async function fetchQuota(
     warn: (message) => output?.appendLine(`[warn] ${message}`),
   });
 
-  const { stdout } = await execFileAsync(binaryPath, ["usage", "--json"], {
-    env,
-    timeout: QUOTA_TIMEOUT_MS,
-    maxBuffer: QUOTA_MAX_BUFFER,
-  });
+  try {
+    const { stdout } = await execFileAsync(binaryPath, ["usage", "--json"], {
+      env,
+      timeout: QUOTA_TIMEOUT_MS,
+      maxBuffer: QUOTA_MAX_BUFFER,
+      windowsHide: true,
+      shell: needsWindowsShell(binaryPath),
+    });
 
-  return parseQuotaOutput(stdout);
+    return parseQuotaOutput(stdout);
+  } catch (err) {
+    throw new Error(formatSpawnError(err, binaryPath));
+  }
 }

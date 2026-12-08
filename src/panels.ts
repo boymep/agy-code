@@ -8,6 +8,8 @@ import {
   buildAgyEnv,
   DEFAULT_NO_PROXY,
   expandHome,
+  formatSpawnError,
+  needsWindowsShell,
   resolveAgyBinary,
 } from "./proxy";
 import type {
@@ -286,6 +288,8 @@ async function runAgy(
       env,
       timeout: CLI_TIMEOUT_MS,
       maxBuffer: CLI_MAX_BUFFER,
+      windowsHide: true,
+      shell: needsWindowsShell(binaryPath),
     });
     return stdout;
   } catch (err) {
@@ -299,7 +303,7 @@ async function runAgy(
     if (stderr) {
       throw new Error(stderr);
     }
-    throw err;
+    throw new Error(formatSpawnError(err, binaryPath));
   }
 }
 

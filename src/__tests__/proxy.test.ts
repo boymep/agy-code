@@ -11,6 +11,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildAgyEnv,
   expandHome,
+  formatSpawnError,
+  needsWindowsShell,
   parseProxyEnv,
   resolveAgyBinary,
 } from "../proxy";
@@ -180,12 +182,15 @@ describe("resolveAgyBinary", () => {
   const binName = process.platform === "win32" ? "agy.exe" : "agy";
 
   it("returns expanded configured path when provided", () => {
-    expect(resolveAgyBinary("~/custom/agy", "", "/Users/alice")).toBe(
-      join("/Users/alice", "custom/agy"),
-    );
-    expect(resolveAgyBinary("  /opt/bin/agy  ", "", "/Users/alice")).toBe(
-      "/opt/bin/agy",
-    );
+    expect(
+      resolveAgyBinary("~/custom/agy", { pathEnv: "", homeDir: "/Users/alice" }),
+    ).toBe(join("/Users/alice", "custom/agy"));
+    expect(
+      resolveAgyBinary("  /opt/bin/agy  ", {
+        pathEnv: "",
+        homeDir: "/Users/alice",
+      }),
+    ).toBe("/opt/bin/agy");
   });
 
   it("detects executable agy on PATH before ~/.local/bin/agy", () => {
@@ -207,7 +212,10 @@ describe("resolveAgyBinary", () => {
     }
 
     expect(
-      resolveAgyBinary("", `${join(root, "empty")}${delimiter}${binDir}`, homeDir),
+      resolveAgyBinary("", {
+        pathEnv: `${join(root, "empty")}${delimiter}${binDir}`,
+        homeDir,
+      }),
     ).toBe(pathBin);
   });
 
@@ -219,16 +227,98 @@ describe("resolveAgyBinary", () => {
     mkdirSync(localBinDir, { recursive: true });
     const localBin = join(localBinDir, binName);
     writeFileSync(localBin, "#!/bin/sh\n", "utf8");
+    if (process.platform !== "win32") {
+      chmodSync(localBin, 0o755);
+    }
 
-    expect(resolveAgyBinary("", join(root, "missing"), homeDir)).toBe(localBin);
+    expect(
+      resolveAgyBinary("", { pathEnv: join(root, "missing"), homeDir }),
+    ).toBe(localBin);
   });
 
-  it("falls back to bare agy when absent from PATH and ~/.local/bin", () => {
-    const root = mkdtempSync(join(tmpdir(), "agy-resolve-"));
-    tempDirs.push(root);
+  it("falls back to bare agy when absent from PATH and standard locations", () => {
+    expect(
+      resolveAgyBinary("", {
+        pathEnv: "/missing",
+        homeDir: "/Users/alice",
+        platform: "darwin",
+        exists: () => false,
+      }),
+    ).toBe("agy");
+  });
 
-    expect(resolveAgyBinary("", join(root, "missing"), join(root, "home"))).toBe(
-      "agy",
+  it("finds %LOCALAPPDATA%\\agy\\bin\\agy.exe on Windows when PATH is missing agy", () => {
+    const expected = "C:\\Users\\alice\\AppData\\Local\\agy\\bin\\agy.exe";
+    const resolved = resolveAgyBinary("", {
+      pathEnv: "",
+      homeDir: "C:\\Users\\alice",
+      platform: "win32",
+      env: { LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local" },
+      exists: (candidate) => candidate === expected,
+    });
+    expect(resolved).toBe(expected);
+  });
+
+  it("finds agy.cmd in %APPDATA%\\npm on Windows", () => {
+    const expected = "C:\\Users\\alice\\AppData\\Roaming\\npm\\agy.cmd";
+    const resolved = resolveAgyBinary("", {
+      pathEnv: "C:\\Windows\\System32",
+      homeDir: "C:\\Users\\alice",
+      platform: "win32",
+      env: {
+        LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+        APPDATA: "C:\\Users\\alice\\AppData\\Roaming",
+      },
+      exists: (candidate) => candidate === expected,
+    });
+    expect(resolved).toBe(expected);
+  });
+
+  it("checks ~/.local/bin/agy and /opt/homebrew/bin/agy on macOS/Linux", () => {
+    expect(
+      resolveAgyBinary("", {
+        pathEnv: "",
+        homeDir: "/Users/alice",
+        platform: "darwin",
+        exists: (candidate) => candidate === "/Users/alice/.local/bin/agy",
+      }),
+    ).toBe("/Users/alice/.local/bin/agy");
+
+    expect(
+      resolveAgyBinary("", {
+        pathEnv: "",
+        homeDir: "/Users/alice",
+        platform: "darwin",
+        exists: (candidate) => candidate === "/opt/homebrew/bin/agy",
+      }),
+    ).toBe("/opt/homebrew/bin/agy");
+  });
+});
+
+describe("needsWindowsShell", () => {
+  it("returns true for .cmd and .bat only on win32", () => {
+    expect(needsWindowsShell("C:\\Users\\alice\\AppData\\Roaming\\npm\\agy.cmd", "win32")).toBe(true);
+    expect(needsWindowsShell("C:\\tools\\agy.BAT", "win32")).toBe(true);
+    expect(needsWindowsShell("C:\\Users\\alice\\AppData\\Local\\agy\\bin\\agy.exe", "win32")).toBe(false);
+    expect(needsWindowsShell("/usr/local/bin/agy.cmd", "darwin")).toBe(false);
+  });
+});
+
+describe("formatSpawnError", () => {
+  it("returns actionable message on ENOENT", () => {
+    const err = Object.assign(new Error("spawn agy ENOENT"), { code: "ENOENT" });
+    expect(formatSpawnError(err, "agy")).toBe(
+      "Antigravity CLI (agy) not found (agy). Install agy or set agyCode.binaryPath in Settings.",
     );
+    expect(formatSpawnError(new Error("spawn /bad/agy ENOENT"), "/bad/agy")).toBe(
+      "Antigravity CLI (agy) not found (/bad/agy). Install agy or set agyCode.binaryPath in Settings.",
+    );
+  });
+
+  it("preserves non-ENOENT error messages", () => {
+    expect(formatSpawnError(new Error("EACCES permission denied"), "agy")).toBe(
+      "EACCES permission denied",
+    );
+    expect(formatSpawnError("plain failure", "agy")).toBe("plain failure");
   });
 });

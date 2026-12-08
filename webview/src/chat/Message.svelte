@@ -173,6 +173,14 @@
       {/if}
     </div>
   </article>
+{:else if message.role === "notice"}
+  <article
+    class="msg msg-notice"
+    class:is-error={message.tone === "error"}
+    role={message.tone === "error" ? "alert" : "status"}
+  >
+    <span class="notice-text">{message.text}</span>
+  </article>
 {:else}
   <article class="msg msg-assistant">
     {#if message.thoughts}
@@ -431,6 +439,24 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  .msg-notice {
+    display: flex;
+    align-items: center;
+    margin-top: -6px;
+  }
+
+  .notice-text {
+    font-size: 12px;
+    font-style: italic;
+    line-height: 1.45;
+    color: var(--agy-fg-muted);
+    word-break: break-word;
+  }
+
+  .msg-notice.is-error .notice-text {
+    color: var(--agy-danger);
   }
 
   .thought-box {

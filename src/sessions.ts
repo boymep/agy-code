@@ -14,12 +14,13 @@ import type {
 } from "./types";
 
 const STORAGE_KEY = "agyCode.sessionMeta.v1";
+const TITLES_STORAGE_KEY = "agyCode.sessionTitles.v1";
 const QUOTA_TTL_MS = 30_000;
 
 interface PersistedMeta {
   archived: string[];
   deleted: string[];
-  titles: Record<string, string>;
+  titles?: Record<string, string>;
 }
 
 function escapeHtml(text: string): string {
@@ -98,65 +99,102 @@ export function getWorkspaceCwd(): string | undefined {
 
 export class SessionStore {
   private readonly storage: vscode.Memento;
-  private meta: PersistedMeta;
 
   constructor(storage: vscode.Memento) {
     this.storage = storage;
-    const saved = storage.get<Partial<PersistedMeta>>(STORAGE_KEY);
-    this.meta = {
-      archived: Array.isArray(saved?.archived) ? [...saved.archived] : [],
-      deleted: Array.isArray(saved?.deleted) ? [...saved.deleted] : [],
-      titles: saved?.titles ? { ...saved.titles } : {},
-    };
   }
 
-  archive(sessionId: string): void {
-    if (!this.meta.archived.includes(sessionId)) {
-      this.meta.archived.push(sessionId);
-      this.save();
+  archive(sessionId: string): Thenable<void> | void {
+    const meta = this.readMeta();
+    if (!meta.archived.includes(sessionId)) {
+      meta.archived.push(sessionId);
+      return this.writeMeta(meta);
     }
   }
 
-  unarchive(sessionId: string): void {
-    const next = this.meta.archived.filter((id) => id !== sessionId);
-    if (next.length !== this.meta.archived.length) {
-      this.meta.archived = next;
-      this.save();
+  unarchive(sessionId: string): Thenable<void> | void {
+    const meta = this.readMeta();
+    const next = meta.archived.filter((id) => id !== sessionId);
+    if (next.length !== meta.archived.length) {
+      meta.archived = next;
+      return this.writeMeta(meta);
     }
   }
 
   isArchived(sessionId: string): boolean {
-    return this.meta.archived.includes(sessionId);
+    return this.readMeta().archived.includes(sessionId);
   }
 
-  delete(sessionId: string): void {
-    if (!this.meta.deleted.includes(sessionId)) {
-      this.meta.deleted.push(sessionId);
+  delete(sessionId: string): Thenable<void> | void {
+    const meta = this.readMeta();
+    if (!meta.deleted.includes(sessionId)) {
+      meta.deleted.push(sessionId);
     }
-    delete this.meta.titles[sessionId];
-    this.meta.archived = this.meta.archived.filter((id) => id !== sessionId);
-    this.save();
+    meta.archived = meta.archived.filter((id) => id !== sessionId);
+    if (meta.titles && Object.hasOwn(meta.titles, sessionId)) {
+      delete meta.titles[sessionId];
+    }
+    const metaWrite = this.writeMeta(meta);
+    const titles = this.readTitles();
+    if (Object.hasOwn(titles, sessionId)) {
+      delete titles[sessionId];
+      const titlesWrite = this.storage.update(TITLES_STORAGE_KEY, titles);
+      return Promise.all([metaWrite, titlesWrite]).then(() => undefined);
+    }
+    return metaWrite;
   }
 
   isDeleted(sessionId: string): boolean {
-    return this.meta.deleted.includes(sessionId);
+    return this.readMeta().deleted.includes(sessionId);
   }
 
-  rename(sessionId: string, title: string): void {
+  rename(sessionId: string, title: string): Thenable<void> | void {
     const trimmed = title.trim();
     if (!trimmed) {
       return;
     }
-    this.meta.titles[sessionId] = trimmed;
-    this.save();
+    const titles = this.readTitles();
+    titles[sessionId] = trimmed;
+    return this.storage.update(TITLES_STORAGE_KEY, titles);
   }
 
   getTitle(sessionId: string): string | undefined {
-    return this.meta.titles[sessionId];
+    const titles = this.readTitles();
+    if (Object.hasOwn(titles, sessionId)) {
+      return titles[sessionId];
+    }
+    const legacy = this.readMeta().titles;
+    return legacy && Object.hasOwn(legacy, sessionId)
+      ? legacy[sessionId]
+      : undefined;
   }
 
-  private save(): void {
-    void this.storage.update(STORAGE_KEY, this.meta);
+  private readMeta(): PersistedMeta {
+    const saved = this.storage.get<Partial<PersistedMeta>>(STORAGE_KEY);
+    return {
+      archived: Array.isArray(saved?.archived) ? [...saved.archived] : [],
+      deleted: Array.isArray(saved?.deleted) ? [...saved.deleted] : [],
+      titles:
+        saved?.titles && typeof saved.titles === "object"
+          ? { ...saved.titles }
+          : undefined,
+    };
+  }
+
+  private writeMeta(meta: PersistedMeta): Thenable<void> {
+    const payload: PersistedMeta = {
+      archived: meta.archived,
+      deleted: meta.deleted,
+    };
+    if (meta.titles && Object.keys(meta.titles).length > 0) {
+      payload.titles = meta.titles;
+    }
+    return this.storage.update(STORAGE_KEY, payload);
+  }
+
+  private readTitles(): Record<string, string> {
+    const saved = this.storage.get<Record<string, string>>(TITLES_STORAGE_KEY);
+    return saved && typeof saved === "object" ? { ...saved } : {};
   }
 }
 
@@ -305,7 +343,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
   discardSession(sessionId: string): void {
     this.draftIds.delete(sessionId);
-    this.store.delete(sessionId);
+    void this.store.delete(sessionId);
     this.localSessions.delete(sessionId);
     this.serverSessions = this.serverSessions.filter(
       (item) => item.sessionId !== sessionId,
@@ -376,6 +414,12 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     return this.store.getTitle(sessionId);
   }
 
+  syncFromStorage(): void {
+    if (this.hasLoaded) {
+      this.postSessions();
+    }
+  }
+
   private async handleMessage(msg: SidebarToHostMessage): Promise<void> {
     switch (msg.type) {
       case "ready":
@@ -409,20 +453,20 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         return;
       }
       case "archiveSession":
-        this.store.archive(msg.sessionId);
+        await this.store.archive(msg.sessionId);
         this.postSessions();
         return;
       case "unarchiveSession":
-        this.store.unarchive(msg.sessionId);
+        await this.store.unarchive(msg.sessionId);
         this.postSessions();
         return;
       case "renameSession":
-        this.store.rename(msg.sessionId, msg.title);
+        await this.store.rename(msg.sessionId, msg.title);
         this.actions.onSessionRenamed?.(msg.sessionId, msg.title.trim());
         this.postSessions();
         return;
       case "deleteSession":
-        this.store.delete(msg.sessionId);
+        await this.store.delete(msg.sessionId);
         this.localSessions.delete(msg.sessionId);
         this.actions.onSessionDeleted?.(msg.sessionId);
         this.postSessions();

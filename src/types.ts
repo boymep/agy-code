@@ -99,9 +99,12 @@ export interface PermissionPrompt {
   options: PermissionOption[];
 }
 
+export type NoticeTone = "success" | "error";
+
 export interface ChatMessage {
   id: string;
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "notice";
+  tone?: NoticeTone;
   text: string;
   thoughts?: string;
   attachments?: Attachment[];

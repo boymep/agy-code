@@ -586,4 +586,68 @@ test.describe("Chat webview", () => {
 
     errors.assertClean();
   });
+
+  test("renders italic success and error notice messages for slash commands", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    const now = Date.now();
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        messages: [
+          { id: "u-1", role: "user", text: "/compact", timestamp: now },
+          {
+            id: "n-1",
+            role: "notice",
+            tone: "success",
+            text: "Context compacted (48K → 12.3K)",
+            timestamp: now + 1,
+          },
+          { id: "u-2", role: "user", text: "/compact", timestamp: now + 2 },
+          {
+            id: "n-2",
+            role: "notice",
+            tone: "error",
+            text: "/compact failed: Nothing to compact",
+            timestamp: now + 3,
+          },
+        ],
+      }),
+    });
+
+    const notices = page.locator(".msg-notice");
+    await expect(notices).toHaveCount(2);
+    await expect(page.locator(".error-banner")).toHaveCount(0);
+
+    const successNotice = notices.nth(0);
+    await expect(successNotice).toHaveAttribute("role", "status");
+    await expect(successNotice).not.toHaveClass(/is-error/);
+    await expect(successNotice).toHaveText("Context compacted (48K → 12.3K)");
+
+    const errorNotice = notices.nth(1);
+    await expect(errorNotice).toHaveAttribute("role", "alert");
+    await expect(errorNotice).toHaveClass(/is-error/);
+    await expect(errorNotice).toHaveText("/compact failed: Nothing to compact");
+
+    const successStyle = await successNotice
+      .locator(".notice-text")
+      .evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { fontStyle: cs.fontStyle, color: cs.color };
+      });
+    const errorStyle = await errorNotice
+      .locator(".notice-text")
+      .evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { fontStyle: cs.fontStyle, color: cs.color };
+      });
+
+    expect(successStyle.fontStyle).toBe("italic");
+    expect(errorStyle.fontStyle).toBe("italic");
+    expect(errorStyle.color).not.toBe(successStyle.color);
+
+    errors.assertClean();
+  });
 });

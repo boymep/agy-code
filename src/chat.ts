@@ -40,6 +40,7 @@ import type {
   HostToChatMessage,
   LoadableModalKind,
   ModalData,
+  NoticeTone,
   SelectionContext,
   SessionSummary,
   SlashCommand,
@@ -295,6 +296,66 @@ function parseSlashCommands(raw: unknown): SlashCommand[] {
   return commands;
 }
 
+export function parseSlashCommand(text: string): string | undefined {
+  const match = text.trim().match(/^\/([a-zA-Z0-9_-]+)(?:\s|$)/);
+  return match ? `/${match[1].toLowerCase()}` : undefined;
+}
+
+export function formatTokens(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  }
+  if (tokens >= 1_000) {
+    const k = tokens / 1_000;
+    return `${k >= 100 ? Math.round(k) : k.toFixed(1).replace(/\.0$/, "")}K`;
+  }
+  return `${Math.round(tokens)}`;
+}
+
+export function formatSlashNotice(
+  command: string,
+  opts: {
+    stopReason?: string;
+    usageBefore?: number;
+    usageAfter?: number;
+    error?: string;
+  },
+): { text: string; tone: NoticeTone } {
+  if (opts.error) {
+    return { text: `${command} failed: ${opts.error}`, tone: "error" };
+  }
+  if (opts.stopReason === "cancelled") {
+    return { text: `${command} cancelled`, tone: "success" };
+  }
+  if (command === "/compact") {
+    const { usageBefore, usageAfter } = opts;
+    const hasBefore = usageBefore !== undefined && Number.isFinite(usageBefore);
+    const hasAfter = usageAfter !== undefined && Number.isFinite(usageAfter);
+    if (hasBefore && hasAfter && usageAfter !== usageBefore) {
+      return {
+        text: `Context compacted (${formatTokens(usageBefore)} → ${formatTokens(usageAfter)})`,
+        tone: "success",
+      };
+    }
+    if (hasAfter) {
+      return {
+        text: `Context compacted (${formatTokens(usageAfter)})`,
+        tone: "success",
+      };
+    }
+    return { text: "Context compacted", tone: "success" };
+  }
+  return { text: `${command} completed`, tone: "success" };
+}
+
+function isEmptyAssistant(msg: ChatMessage): boolean {
+  return (
+    !msg.text.trim() &&
+    !msg.thoughts?.trim() &&
+    (!msg.tools || msg.tools.length === 0)
+  );
+}
+
 function deriveTitle(text: string): string {
   const singleLine = text.replace(/\s+/g, " ").trim();
   if (!singleLine) {
@@ -541,6 +602,17 @@ export class ChatController implements vscode.Disposable {
     tab.state.title = title;
     tab.panel.title = title;
     this.post(tab, { type: "state", state: tab.state });
+  }
+
+  syncTabTitles(): void {
+    for (const [sessionId, tab] of this.tabs) {
+      const customTitle = this.sidebar.getCustomTitle(sessionId);
+      if (customTitle && customTitle !== tab.state.title) {
+        tab.state.title = customTitle;
+        tab.panel.title = customTitle;
+        this.post(tab, { type: "state", state: tab.state });
+      }
+    }
   }
 
   closeTab(sessionId: string): void {
@@ -1140,6 +1212,9 @@ export class ChatController implements vscode.Disposable {
 
     this.sidebar.setRunning(tab.state.sessionId, true);
 
+    const slashCommand = parseSlashCommand(text);
+    const usageBefore = tab.state.usage?.used;
+
     try {
       const { blocks, maskedCategories } = await this.buildPromptBlocks(
         text,
@@ -1162,6 +1237,24 @@ export class ChatController implements vscode.Disposable {
       tab.activeAssistantId = undefined;
       this.sidebar.setRunning(tab.state.sessionId, false);
       this.sidebar.touchSession(tab.state.sessionId);
+      if (isEmptyAssistant(assistantMessage)) {
+        if (slashCommand) {
+          const notice = formatSlashNotice(slashCommand, {
+            stopReason: res.stopReason,
+            usageBefore,
+            usageAfter: tab.state.usage?.used,
+          });
+          assistantMessage.role = "notice";
+          assistantMessage.text = notice.text;
+          assistantMessage.tone = notice.tone;
+        } else {
+          const idx = tab.state.messages.indexOf(assistantMessage);
+          if (idx >= 0) {
+            tab.state.messages.splice(idx, 1);
+          }
+        }
+        this.post(tab, { type: "state", state: tab.state });
+      }
       this.post(tab, {
         type: "turnDone",
         messageId: assistantMessage.id,
@@ -1177,8 +1270,26 @@ export class ChatController implements vscode.Disposable {
       tab.activeAssistantId = undefined;
       this.sidebar.setRunning(tab.state.sessionId, false);
       const message = err instanceof Error ? err.message : String(err);
-      tab.state.error = message;
-      this.post(tab, { type: "error", message });
+      if (slashCommand && isEmptyAssistant(assistantMessage)) {
+        const notice = formatSlashNotice(slashCommand, { error: message });
+        assistantMessage.role = "notice";
+        assistantMessage.text = notice.text;
+        assistantMessage.tone = notice.tone;
+        tab.state.error = undefined;
+        this.post(tab, { type: "state", state: tab.state });
+      } else {
+        if (isEmptyAssistant(assistantMessage)) {
+          const idx = tab.state.messages.indexOf(assistantMessage);
+          if (idx >= 0) {
+            tab.state.messages.splice(idx, 1);
+          }
+          tab.state.error = message;
+          this.post(tab, { type: "state", state: tab.state });
+        } else {
+          tab.state.error = message;
+        }
+        this.post(tab, { type: "error", message });
+      }
       this.post(tab, { type: "turnDone", messageId: assistantMessage.id });
       void this.drainQueue(tab);
     }

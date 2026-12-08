@@ -2,6 +2,14 @@
 
 All notable changes to **Agy Code** will be documented in this file.
 
+## 0.1.3
+
+### Added
+- Inline italic status and error notices in chat for slash commands (e.g., `/compact` token delta and failure messages).
+
+### Fixed
+- Persist renamed chat titles in a dedicated `globalState` key with read-merge-write and cross-window focus sync so custom titles are never overwritten by other VS Code windows or unused tab closes.
+
 ## 0.1.2
 
 ### Fixed

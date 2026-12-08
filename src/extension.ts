@@ -105,6 +105,12 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
       void sidebar.refresh();
     }),
+    vscode.window.onDidChangeWindowState((event) => {
+      if (event.focused) {
+        sidebar.syncFromStorage();
+        chat.syncTabTitles();
+      }
+    }),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("agyCode")) {
         output.appendLine(

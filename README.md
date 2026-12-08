@@ -1,5 +1,10 @@
 # Agy Code
 
+[![Visual Studio Marketplace Version](https://img.shields.io/visual-studio-marketplace/v/boymep.agy-code?label=VS%20Marketplace)](https://marketplace.visualstudio.com/items?itemName=boymep.agy-code)
+[![Visual Studio Marketplace Installs](https://img.shields.io/visual-studio-marketplace/i/boymep.agy-code)](https://marketplace.visualstudio.com/items?itemName=boymep.agy-code)
+[![CI](https://github.com/boymep/agy-code/actions/workflows/ci.yml/badge.svg)](https://github.com/boymep/agy-code/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Native multi-tab chat, session manager, and quota monitor for the Antigravity CLI (`agy`) inside VS Code.
 
 > **Disclaimer:** Unofficial community extension for Antigravity CLI (`agy`). Not affiliated with or endorsed by Google.
@@ -17,6 +22,14 @@ Native multi-tab chat, session manager, and quota monitor for the Antigravity CL
 - **Built-in slash command panels** — Manage permissions, MCP servers, plugins, models, quota usage, settings, and shortcuts without leaving chat.
 - **Optional client-side PII & secret masking** — Redact API keys, tokens, private keys, and sensitive personal data before prompts or attached files leave your machine.
 - **Optional proxy environment file** — Load `HTTP_PROXY` / `HTTPS_PROXY` variables from a configurable `.env` file with custom `NO_PROXY` hosts when starting the ACP server.
+
+## Install
+
+Install from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=boymep.agy-code) or from the command line:
+
+```bash
+code --install-extension boymep.agy-code
+```
 
 ## Requirements
 
@@ -56,7 +69,7 @@ Native multi-tab chat, session manager, and quota monitor for the Antigravity CL
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `agyCode.binaryPath` | `string` | `""` | Path to the `agy` CLI binary. Leave empty to auto-detect `agy` on `PATH` (falls back to `~/.local/bin/agy`). |
+| `agyCode.binaryPath` | `string` | `""` | Path to the `agy` CLI binary. Leave empty to auto-detect `agy` on `PATH` and standard macOS, Linux, and Windows (including WinGet) install locations. |
 | `agyCode.defaultMode` | `string` | `"auto"` | Default permission mode for new sessions (`default`, `accept-edits`, `auto`, `plan`). |
 | `agyCode.maskSensitiveData` | `boolean` | `false` | Mask secrets and personal data before sending prompts or attached files. |
 | `agyCode.useProxy` | `boolean` | `false` | Load proxy environment variables from `agyCode.proxyEnvPath` when starting the ACP server. |

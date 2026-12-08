@@ -1,0 +1,70 @@
+# Agy Code
+
+Native multi-tab chat, session manager, and quota monitor for the Antigravity CLI (`agy`) inside VS Code.
+
+> **Disclaimer:** Unofficial community extension for Antigravity CLI (`agy`). Not affiliated with or endorsed by Google.
+
+## Features
+
+- **Multi-tab chat in VS Code editor tabs** — Run multiple independent `agy` ACP sessions side by side with streaming responses, collapsible thought traces, tool call status, and inline permission prompts.
+- **Workspace-scoped Session Manager** — Browse, open, inline-rename, archive, unarchive, and delete sessions from the Activity Bar sidebar.
+- **Live 5h & weekly quota limits** — Track remaining quota across model groups right in the sidebar and in the `/usage` modal.
+- **Files, images & drag-and-drop** — Paste screenshots from the clipboard, drag and drop files into the composer, or pick files and images via the attach menu.
+- **Active editor selection context** — Automatically shows a dismissible context chip for the current editor selection and attaches it to your prompt.
+- **Native diff viewer** — Click any file edit tool card to inspect changes directly in VS Code's built-in diff editor.
+- **Built-in slash command panels** — Manage permissions, MCP servers, plugins, models, quota usage, settings, and shortcuts without leaving chat.
+- **Optional client-side PII & secret masking** — Redact API keys, tokens, private keys, and sensitive personal data before prompts or attached files leave your machine.
+- **Optional proxy environment file** — Load `HTTP_PROXY` / `HTTPS_PROXY` variables from a configurable `.env` file with custom `NO_PROXY` hosts when starting the ACP server.
+
+## Requirements
+
+- [Antigravity CLI (`agy`)](https://antigravity.google) installed and signed in.
+- VS Code `>= 1.96.0`.
+
+## Built-in Slash Commands
+
+| Command | Aliases | Description |
+| --- | --- | --- |
+| `/permissions` | — | Switch session permission mode, toggle global flags, and edit allow/ask/deny rules |
+| `/mcp` | — | View, toggle, add, or remove MCP servers (`stdio` or `http`) |
+| `/plugins` | `/plugin` | View and toggle installed CLI plugins |
+| `/models` | `/model` | Search and switch active model and thinking level |
+| `/usage` | `/quota` | Inspect session context window usage and 5h/weekly account limits |
+| `/settings` | `/config` | Adjust extension settings and open CLI or VS Code config files |
+| `/help` | — | View built-in panels, keyboard shortcuts, and discovered agent skills |
+| `/new` | `/clear` | Start a new session immediately |
+
+## Keyboard Shortcuts
+
+| Shortcut (macOS) | Shortcut (Windows / Linux) | Action |
+| --- | --- | --- |
+| `Cmd+Esc` | `Ctrl+Esc` | Focus or unfocus the active Agy Code chat |
+| `Cmd+Shift+L` | `Ctrl+Shift+L` | Open a new Agy Code session |
+| `Shift+Tab` | `Shift+Tab` | Cycle permission mode (`Default` → `Accept edits` → `Auto` → `Plan`) |
+| `Shift+Enter` | `Shift+Enter` | Insert a newline in the composer |
+| `Esc` | `Esc` | Close active modal, dismiss menu, or stop generation |
+
+## Configuration
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `agyCode.binaryPath` | `string` | `""` | Path to the `agy` CLI binary. Leave empty to auto-detect `agy` on `PATH` (falls back to `~/.local/bin/agy`). |
+| `agyCode.defaultMode` | `string` | `"auto"` | Default permission mode for new sessions (`default`, `accept-edits`, `auto`, `plan`). |
+| `agyCode.maskSensitiveData` | `boolean` | `false` | Mask secrets and personal data before sending prompts or attached files. |
+| `agyCode.useProxy` | `boolean` | `false` | Load proxy environment variables from `agyCode.proxyEnvPath` when starting the ACP server. |
+| `agyCode.proxyEnvPath` | `string` | `""` | Path to an optional proxy `.env` file loaded when starting ACP. |
+| `agyCode.noProxy` | `string` | `"localhost,127.0.0.1,::1"` | Comma-separated list of hosts that bypass the proxy. |
+
+## Development & Testing
+
+```bash
+npm install
+npm run build
+npm test
+npm run test:e2e
+npm run package
+```
+
+## License
+
+[MIT](LICENSE) © 2026 [boymep](https://github.com/boymep/agy-code)

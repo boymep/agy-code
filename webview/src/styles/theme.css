@@ -1,0 +1,404 @@
+:root {
+  --agy-bg: var(--vscode-editor-background, #1e1e1e);
+  --agy-bg-sidebar: var(--vscode-sideBar-background, #181818);
+  --agy-surface-1: color-mix(in srgb, var(--vscode-foreground, #cccccc) 4%, var(--agy-bg));
+  --agy-surface-2: color-mix(in srgb, var(--vscode-foreground, #cccccc) 7%, var(--agy-bg));
+  --agy-surface-hover: color-mix(in srgb, var(--vscode-foreground, #cccccc) 9%, transparent);
+  --agy-surface-active: color-mix(in srgb, var(--vscode-foreground, #cccccc) 13%, transparent);
+  --agy-border: color-mix(in srgb, var(--vscode-foreground, #cccccc) 11%, transparent);
+  --agy-border-strong: color-mix(in srgb, var(--vscode-foreground, #cccccc) 20%, transparent);
+  --agy-border-focus: color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 75%, transparent);
+  --agy-fg: var(--vscode-foreground, #cccccc);
+  --agy-fg-muted: color-mix(in srgb, var(--vscode-foreground, #cccccc) 68%, transparent);
+  --agy-fg-subtle: color-mix(in srgb, var(--vscode-foreground, #cccccc) 46%, transparent);
+  --agy-accent: var(--vscode-button-background, #0e639c);
+  --agy-accent-hover: var(--vscode-button-hoverBackground, #1177bb);
+  --agy-accent-fg: var(--vscode-button-foreground, #ffffff);
+  --agy-link: var(--vscode-textLink-foreground, #3794ff);
+  --agy-danger: var(--vscode-errorForeground, #f14c4c);
+  --agy-success: var(--vscode-testing-iconPassed, #73c991);
+  --agy-menu-bg: var(--vscode-menu-background, var(--vscode-editorWidget-background, #252526));
+  --agy-font: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  --agy-mono: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, Menlo, monospace);
+  --agy-ctrl-h: 26px;
+  --agy-chat-width: clamp(min(100%, 540px), 80%, 1080px);
+  --agy-r-sm: 4px;
+  --agy-r-md: 6px;
+  --agy-r-lg: 10px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--agy-bg);
+  color: var(--agy-fg);
+  font-family: var(--agy-font);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 1px solid var(--agy-border-focus);
+  outline-offset: -1px;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--vscode-scrollbarSlider-background, rgba(128, 128, 128, 0.24));
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--vscode-scrollbarSlider-hoverBackground, rgba(128, 128, 128, 0.44));
+}
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--agy-ctrl-h);
+  height: var(--agy-ctrl-h);
+  border-radius: var(--agy-r-md);
+  color: var(--agy-fg-muted);
+  transition: background 120ms ease, color 120ms ease;
+  flex-shrink: 0;
+}
+
+.icon-btn:hover:not(:disabled),
+.icon-btn.active {
+  background: var(--agy-surface-hover);
+  color: var(--agy-fg);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--agy-ctrl-h);
+  padding: 0 10px;
+  border-radius: var(--agy-r-md);
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--agy-border);
+  background: var(--agy-surface-2);
+  color: var(--agy-fg);
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.btn:disabled {
+  opacity: 0.45;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--agy-surface-active);
+  border-color: var(--agy-border-strong);
+}
+
+.btn-primary {
+  background: var(--agy-accent);
+  border-color: transparent;
+  color: var(--agy-accent-fg);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--agy-accent-hover);
+  border-color: transparent;
+}
+
+.btn-danger {
+  background: transparent;
+  color: var(--agy-danger);
+  border-color: color-mix(in srgb, var(--agy-danger) 35%, transparent);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--agy-danger) 12%, transparent);
+  border-color: color-mix(in srgb, var(--agy-danger) 50%, transparent);
+}
+
+.popover {
+  position: absolute;
+  z-index: 40;
+  min-width: 176px;
+  max-width: 280px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--agy-menu-bg);
+  border: 1px solid var(--agy-border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24), 0 1px 4px rgba(0, 0, 0, 0.12);
+}
+
+.popover-section {
+  padding: 5px 8px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--agy-fg-subtle);
+}
+
+.popover-sep {
+  height: 1px;
+  margin: 4px;
+  background: var(--agy-border);
+}
+
+.popover-item {
+  width: 100%;
+  min-height: var(--agy-ctrl-h);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--agy-r-sm);
+  text-align: left;
+  font-size: 12px;
+  color: var(--agy-fg);
+  transition: background 100ms ease;
+}
+
+.popover-item:hover,
+.popover-item.selected {
+  background: var(--agy-surface-hover);
+}
+
+.popover-item-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.popover-item-desc {
+  display: block;
+  font-size: 11px;
+  color: var(--agy-fg-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pulse-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--agy-link);
+  flex-shrink: 0;
+  animation: agy-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes agy-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+.md {
+  color: var(--agy-fg);
+  font-size: 13px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.md > *:first-child {
+  margin-top: 0;
+}
+
+.md > *:last-child {
+  margin-bottom: 0;
+}
+
+.md p {
+  margin: 0.55em 0;
+}
+
+.md h1,
+.md h2,
+.md h3,
+.md h4 {
+  color: var(--agy-fg);
+  font-weight: 600;
+  line-height: 1.35;
+  margin: 0.9em 0 0.4em;
+}
+
+.md h1 {
+  font-size: 1.2em;
+}
+
+.md h2 {
+  font-size: 1.1em;
+}
+
+.md h3 {
+  font-size: 1.02em;
+}
+
+.md ul,
+.md ol {
+  margin: 0.5em 0;
+  padding-left: 1.4em;
+}
+
+.md li {
+  margin: 0.2em 0;
+}
+
+.md a {
+  color: var(--agy-link);
+  text-decoration: none;
+}
+
+.md a:hover {
+  text-decoration: underline;
+}
+
+.md blockquote {
+  margin: 0.6em 0;
+  padding: 4px 10px;
+  border-left: 2px solid var(--agy-border-strong);
+  background: var(--agy-surface-1);
+  color: var(--agy-fg-muted);
+  border-radius: 0 var(--agy-r-sm) var(--agy-r-sm) 0;
+}
+
+.md hr {
+  border: none;
+  border-top: 1px solid var(--agy-border);
+  margin: 0.9em 0;
+}
+
+.md code {
+  font-family: var(--agy-mono);
+  font-size: 0.9em;
+  padding: 1px 5px;
+  border-radius: var(--agy-r-sm);
+  background: var(--agy-surface-2);
+}
+
+.md-code {
+  margin: 0.7em 0;
+  border: 1px solid var(--agy-border);
+  border-radius: 8px;
+  background: var(--agy-surface-1);
+  overflow: hidden;
+}
+
+.md-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 28px;
+  padding: 0 6px 0 10px;
+  border-bottom: 1px solid var(--agy-border);
+  font-size: 11px;
+  color: var(--agy-fg-subtle);
+}
+
+.md-code-lang {
+  font-family: var(--agy-mono);
+  text-transform: lowercase;
+}
+
+.md-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--agy-r-sm);
+  font-size: 11px;
+  color: var(--agy-fg-muted);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.md-copy-btn:hover {
+  background: var(--agy-surface-hover);
+  color: var(--agy-fg);
+}
+
+.md-code pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-family: var(--agy-mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.md-code pre code {
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
+  font-size: inherit;
+}
+
+.md table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.7em 0;
+  font-size: 12px;
+}
+
+.md th,
+.md td {
+  border: 1px solid var(--agy-border);
+  padding: 5px 8px;
+  text-align: left;
+}
+
+.md th {
+  background: var(--agy-surface-1);
+  font-weight: 600;
+}
+
+.md img {
+  max-width: 100%;
+  border-radius: var(--agy-r-sm);
+}

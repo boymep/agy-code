@@ -1,0 +1,589 @@
+import { expect, test, type Page } from "@playwright/test";
+import type { ChatState, ChatToHostMessage } from "../src/types";
+import {
+  attachErrorGuards,
+  clearPosted,
+  getPosted,
+  mountWebview,
+  sendHostMessage,
+} from "./harness";
+
+const ONE_PIXEL_PNG = [
+  137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0,
+  0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120,
+  156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0,
+  0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+function makeChatState(overrides: Partial<ChatState> = {}): ChatState {
+  return {
+    sessionId: "session-1",
+    title: "Implement E2E suite",
+    cwd: "/Users/alice/project",
+    messages: [],
+    queued: [],
+    running: false,
+    configOptions: [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        currentValue: "gemini-2.5-pro",
+        options: [
+          { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+          { value: "claude-sonnet-4", name: "Claude Sonnet 4" },
+        ],
+      },
+      {
+        id: "thought_level",
+        name: "Thinking Level",
+        category: "thought_level",
+        currentValue: "medium",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ],
+    modes: [
+      { id: "default", name: "Ask", description: "Ask before actions" },
+      { id: "accept-edits", name: "Accept edits", description: "Auto edits" },
+      { id: "auto", name: "Auto", description: "Full auto" },
+      { id: "plan", name: "Plan", description: "Plan only" },
+    ],
+    currentModeId: "auto",
+    commands: [
+      { name: "review", description: "Review staged changes" },
+      { name: "plan", description: "Create implementation plan", inputHint: "<goal>" },
+      { name: "compact", description: "Compact conversation" },
+    ],
+    ...overrides,
+  };
+}
+
+async function pastePng(page: Page, name: string): Promise<void> {
+  await page.evaluate(
+    ({ bytes, fileName }) => {
+      const textarea = document.querySelector("textarea");
+      if (!textarea) {
+        throw new Error("textarea missing");
+      }
+      const dt = new DataTransfer();
+      const file = new File([new Uint8Array(bytes)], fileName, {
+        type: "image/png",
+      });
+      dt.items.add(file);
+      const event = new ClipboardEvent("paste", {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(event);
+    },
+    { bytes: ONE_PIXEL_PNG, fileName: name }
+  );
+}
+
+async function dropTextFile(
+  page: Page,
+  name: string,
+  content: string
+): Promise<void> {
+  await page.evaluate(
+    ({ fileName, text }) => {
+      const target = document.querySelector(".composer-wrap");
+      if (!target) {
+        throw new Error("composer-wrap missing");
+      }
+      const dt = new DataTransfer();
+      dt.items.add(new File([text], fileName, { type: "text/plain" }));
+      target.dispatchEvent(
+        new DragEvent("dragenter", {
+          dataTransfer: dt,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      target.dispatchEvent(
+        new DragEvent("dragover", {
+          dataTransfer: dt,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      target.dispatchEvent(
+        new DragEvent("drop", {
+          dataTransfer: dt,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    },
+    { fileName: name, text: content }
+  );
+}
+
+test.describe("Chat webview", () => {
+  test.beforeEach(async ({ page }) => {
+    await page.setViewportSize({ width: 900, height: 700 });
+  });
+
+  test("renders empty state and handles Shift+Enter newline and Enter send", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+    await clearPosted(page);
+
+    await expect(page.locator(".empty-state .brand-mark")).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Agy Code" })
+    ).toBeVisible();
+    await expect(page.locator(".brand-hint kbd")).toHaveText(["Shift", "Tab"]);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.click();
+    await input.type("First line");
+    await input.press("Shift+Enter");
+    await input.type("Second line");
+    await expect(input).toHaveValue("First line\nSecond line");
+    expect(await getPosted(page)).toEqual([]);
+
+    await input.press("Enter");
+    await expect(input).toHaveValue("");
+    const posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toContainEqual({
+      type: "send",
+      text: "First line\nSecond line",
+      attachments: [],
+    });
+    await expect(page.locator(".user-text")).toHaveText(
+      "First line\nSecond line"
+    );
+
+    errors.assertClean();
+  });
+
+  test("supports mid-turn follow-up sending and stopping while running", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        running: true,
+        messages: [
+          { id: "u-1", role: "user", text: "Start work", timestamp: Date.now() },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    const stopBtn = page.getByRole("button", { name: "Stop generation" });
+    const followUpBtn = page.getByRole("button", { name: "Send follow-up" });
+    await expect(stopBtn).toBeVisible();
+    await expect(followUpBtn).toHaveCount(0);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.fill("Also update tests");
+    await expect(stopBtn).toBeVisible();
+    await expect(followUpBtn).toBeVisible();
+
+    await input.press("Enter");
+    let posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toContainEqual({
+      type: "send",
+      text: "Also update tests",
+      attachments: [],
+    });
+    await expect(stopBtn).toBeVisible();
+
+    await clearPosted(page);
+    await stopBtn.click();
+    posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "cancel" });
+
+    errors.assertClean();
+  });
+
+  test("renders and removes queued prompts for pending sessions", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({ sessionId: "pending-1" }),
+    });
+    await clearPosted(page);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.fill("Queued question");
+    await input.press("Enter");
+
+    const queuedList = page.getByLabel("Queued messages");
+    await expect(queuedList).toBeVisible();
+    await expect(queuedList).toContainText("Queued");
+    await expect(queuedList).toContainText("Queued question");
+
+    await clearPosted(page);
+    await page.getByRole("button", { name: "Remove queued message" }).click();
+    await expect(queuedList).toHaveCount(0);
+    const posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({ type: "removeQueued" });
+
+    errors.assertClean();
+  });
+
+  test("handles pasted images, dropped files, and attach menu without DataCloneError", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+    await clearPosted(page);
+
+    await pastePng(page, "shot.png");
+    const preview = page.locator(".att-pill-img img.att-preview");
+    await expect(preview).toBeVisible();
+    await expect(preview).toHaveAttribute("src", /^data:image\/png;base64,/);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.fill("Check screenshot");
+    await input.press("Enter");
+
+    await expect(page.locator(".error-banner")).toHaveCount(0);
+    let posted = await getPosted<ChatToHostMessage>(page);
+    const imgSend = posted.find((m) => m.type === "send");
+    expect(imgSend).toBeDefined();
+    if (imgSend && imgSend.type === "send") {
+      expect(imgSend.attachments).toHaveLength(1);
+      expect(imgSend.attachments[0]).toMatchObject({
+        name: "shot.png",
+        kind: "image",
+        mimeType: "image/png",
+      });
+      expect(imgSend.attachments[0].content?.length).toBeGreaterThan(10);
+    }
+
+    await sendHostMessage(page, { type: "turnDone" });
+    await clearPosted(page);
+    await dropTextFile(page, "notes.txt", "hello from drag and drop");
+    await expect(page.locator(".att-pill", { hasText: "notes.txt" })).toBeVisible();
+    await page.getByRole("button", { name: "Remove notes.txt" }).click();
+    await expect(page.locator(".att-pill")).toHaveCount(0);
+
+    await dropTextFile(page, "notes.txt", "second drop content");
+    await expect(page.locator(".att-pill", { hasText: "notes.txt" })).toBeVisible();
+    await page.getByRole("button", { name: /Send/ }).click();
+
+    await expect(page.locator(".error-banner")).toHaveCount(0);
+    posted = await getPosted<ChatToHostMessage>(page);
+    const fileSend = posted.find((m) => m.type === "send");
+    expect(fileSend).toBeDefined();
+    if (fileSend && fileSend.type === "send") {
+      expect(fileSend.attachments).toHaveLength(1);
+      expect(fileSend.attachments[0]).toMatchObject({
+        name: "notes.txt",
+        kind: "file",
+        content: "second drop content",
+      });
+    }
+
+    await clearPosted(page);
+    await page.getByRole("button", { name: "Attach" }).click();
+    await page.getByRole("button", { name: "Attach files..." }).click();
+    await page.getByRole("button", { name: "Attach" }).click();
+    await page.getByRole("button", { name: "Attach image..." }).click();
+    posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toEqual([{ type: "pickFiles" }, { type: "pickImages" }]);
+
+    errors.assertClean();
+  });
+
+  test("renders editor selection chip, sends selection, and dismisses it", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+    await clearPosted(page);
+
+    const selection = {
+      filePath: "/Users/alice/project/BA.txt",
+      fileName: "BA.txt",
+      startLine: 10,
+      endLine: 12,
+      lineCount: 3,
+      text: "line 10\nline 11\nline 12",
+      languageId: "plaintext",
+    };
+    await sendHostMessage(page, { type: "selectionChanged", selection });
+
+    const chip = page.locator(".composer-wrap .sel-chip");
+    await expect(chip).toBeVisible();
+    await expect(chip).toContainText("BA.txt · 3 lines");
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.fill("Explain this");
+    await input.press("Enter");
+
+    let posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toContainEqual({
+      type: "send",
+      text: "Explain this",
+      attachments: [],
+      selection,
+    });
+
+    await clearPosted(page);
+    await page.getByRole("button", { name: "Dismiss selection" }).click();
+    await expect(chip).toHaveCount(0);
+    posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toEqual([{ type: "dismissSelection" }]);
+
+    errors.assertClean();
+  });
+
+  test("navigates slash commands, model config, and mode switching", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+    await clearPosted(page);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await page.getByRole("button", { name: "Slash commands" }).click();
+    const listbox = page.getByRole("listbox", { name: "Slash commands" });
+    await expect(listbox).toBeVisible();
+    await expect(listbox.getByRole("option")).toHaveCount(11);
+
+    await input.fill("/comp");
+    await expect(listbox.getByRole("option")).toHaveCount(1);
+    await expect(listbox).toContainText("/compact");
+
+    await input.fill("/pl");
+    await expect(listbox.getByRole("option")).toHaveCount(2);
+    await input.press("ArrowDown");
+    await expect(listbox.getByRole("option").nth(1)).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
+    await input.press("Enter");
+    await expect(input).toHaveValue("/plan ");
+    await expect(listbox).toBeHidden();
+
+    await input.fill("/");
+    await expect(listbox).toBeVisible();
+    await input.press("Escape");
+    await expect(listbox).toBeHidden();
+    await expect(input).toHaveValue("");
+
+    await page.locator(".model-pill").click();
+    await page.getByRole("button", { name: "Claude Sonnet 4" }).click();
+    await page.locator(".model-pill").click();
+    await page.getByRole("button", { name: "High" }).click();
+    let posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toEqual([
+      { type: "setConfig", configId: "model", value: "claude-sonnet-4" },
+      { type: "setConfig", configId: "thought_level", value: "high" },
+    ]);
+    await expect(page.locator(".model-name")).toHaveText("Claude Sonnet 4");
+    await expect(page.locator(".thought-name")).toHaveText("High");
+
+    await clearPosted(page);
+    await page.locator(".mode-pill").click();
+    await page.locator(".popover").getByRole("button", { name: /Plan/ }).click();
+    await expect(page.locator(".mode-pill")).toHaveClass(/is-plan/);
+
+    await input.focus();
+    await input.press("Shift+Tab");
+    await input.press("Shift+Tab");
+    posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toEqual([
+      { type: "setMode", modeId: "plan" },
+      { type: "setMode", modeId: "default" },
+      { type: "setMode", modeId: "accept-edits" },
+    ]);
+
+    errors.assertClean();
+  });
+
+  test("streams thoughts, tools, markdown with XSS protection, permissions, and masked badge", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        messages: [
+          {
+            id: "u-1",
+            role: "user",
+            text: "Check [EMAIL_1] with [SECRET_1]",
+            masked: ["EMAIL", "SECRET"],
+            timestamp: Date.now(),
+          },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    await expect(page.locator(".masked-pill")).toContainText(
+      "Masked: EMAIL, SECRET"
+    );
+
+    await sendHostMessage(page, {
+      type: "thoughtDelta",
+      messageId: "a-1",
+      delta: "Checking global config first.",
+    });
+    await expect(page.locator(".stream-label")).toHaveText("Thinking…");
+
+    const thoughtToggle = page.locator(".thought-toggle");
+    await expect(thoughtToggle).toHaveAttribute("aria-expanded", "false");
+    await thoughtToggle.click();
+    await expect(thoughtToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(page.locator(".thought-body")).toHaveText(
+      "Checking global config first."
+    );
+    await thoughtToggle.click();
+    await expect(page.locator(".thought-body")).toHaveCount(0);
+
+    const diff = {
+      path: "/Users/alice/.gemini/config/GEMINI.md",
+      oldText: "old line",
+      newText: "new line",
+    };
+    await sendHostMessage(page, {
+      type: "toolUpdate",
+      messageId: "a-1",
+      tool: {
+        id: "t-1",
+        title: "File /Users/alice/.gemini/config/GEMINI.md",
+        status: "in_progress",
+        input: '{"path":"/Users/alice/.gemini/config/GEMINI.md"}',
+        output: "Read 42 lines",
+        locations: [{ path: "/Users/alice/.gemini/config/GEMINI.md", line: 12 }],
+        diff,
+      },
+    });
+    await expect(page.locator(".stream-label")).toHaveText("Working…");
+    await expect(page.locator(".tool-title")).toHaveText(
+      "File ~/.gemini/config/GEMINI.md"
+    );
+
+    await page.locator(".loc-btn").click();
+    await page.getByRole("button", { name: "View diff" }).click();
+    let posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toEqual([
+      {
+        type: "openFile",
+        path: "/Users/alice/.gemini/config/GEMINI.md",
+        line: 12,
+      },
+      { type: "openDiff", diff },
+    ]);
+
+    await page.locator(".tool-main").click();
+    await expect(page.locator(".tool-body")).toContainText("Input");
+    await expect(page.locator(".tool-body")).toContainText("Read 42 lines");
+
+    await sendHostMessage(page, {
+      type: "toolUpdate",
+      messageId: "a-1",
+      tool: {
+        id: "t-1",
+        title: "File /Users/alice/.gemini/config/GEMINI.md",
+        status: "completed",
+        input: '{"path":"/Users/alice/.gemini/config/GEMINI.md"}',
+        output: "Read 42 lines",
+        locations: [{ path: "/Users/alice/.gemini/config/GEMINI.md", line: 12 }],
+        diff,
+      },
+    });
+
+    await sendHostMessage(page, {
+      type: "streamDelta",
+      messageId: "a-1",
+      delta:
+        'Done:\n\n```ts\nconst answer = 42;\n```\n\n<script>window.__xss=1</script><img src=x onerror="window.__xss=2">',
+    });
+    await expect(page.locator(".stream-label")).toHaveText("Writing…");
+
+    await sendHostMessage(page, { type: "turnDone", messageId: "a-1" });
+    await expect(page.locator(".stream-indicator")).toHaveCount(0);
+
+    await expect(page.locator(".md pre code")).toHaveText("const answer = 42;");
+    await expect(page.locator(".md script")).toHaveCount(0);
+    const xss = await page.evaluate(
+      () => (window as unknown as { __xss?: unknown }).__xss
+    );
+    expect(xss).toBeUndefined();
+
+    await clearPosted(page);
+    const copyBtn = page.locator("[data-copy-code]");
+    await copyBtn.click();
+    await expect(copyBtn).toHaveText("Copied");
+    posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toEqual([{ type: "copyText", text: "const answer = 42;" }]);
+
+    await clearPosted(page);
+    const options = [
+      { optionId: "allow", name: "Allow", kind: "allow_once" },
+      { optionId: "deny", name: "Deny", kind: "reject_once" },
+    ];
+    await sendHostMessage(page, {
+      type: "permissionRequest",
+      prompt: {
+        requestId: "req-1",
+        sessionId: "session-1",
+        title: "Run tests",
+        detail: "npm test",
+        options,
+      },
+    });
+    await expect(page.locator(".perm-card")).toBeVisible();
+    await page.getByRole("button", { name: "Allow" }).click();
+    await expect(page.locator(".perm-card")).toHaveCount(0);
+
+    await sendHostMessage(page, {
+      type: "permissionRequest",
+      prompt: {
+        requestId: "req-2",
+        sessionId: "session-1",
+        title: "Delete temp file",
+        options,
+      },
+    });
+    await page.getByRole("button", { name: "Deny" }).click();
+
+    await sendHostMessage(page, {
+      type: "permissionRequest",
+      prompt: {
+        requestId: "req-3",
+        sessionId: "session-1",
+        title: "Write config",
+        options,
+      },
+    });
+    await expect(page.locator(".perm-card")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".perm-card")).toHaveCount(0);
+
+    posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toEqual([
+      { type: "resolvePermission", requestId: "req-1", optionId: "allow" },
+      { type: "resolvePermission", requestId: "req-2", optionId: "deny" },
+      { type: "resolvePermission", requestId: "req-3", cancelled: true },
+    ]);
+
+    errors.assertClean();
+  });
+});

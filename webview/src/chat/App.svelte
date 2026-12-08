@@ -1,0 +1,1091 @@
+<script lang="ts">
+  import type {
+    Attachment,
+    BuiltinModalKind,
+    ChatMessage,
+    ChatState,
+    ChatToHostMessage,
+    ExtensionSettings,
+    HostToChatMessage,
+    LoadableModalKind,
+    McpServer,
+    PermissionOption,
+    PermissionRuleBucket,
+    PermissionsConfig,
+    PluginEntry,
+    QueuedPrompt,
+    QuotaGroup,
+    ToolDiff,
+  } from "../../../src/types";
+  import { getVsCodeApi } from "../vscode";
+  import Composer from "./Composer.svelte";
+  import Message from "./Message.svelte";
+  import Modal from "./Modal.svelte";
+
+  const vscode = getVsCodeApi<ChatToHostMessage, unknown>();
+
+  const BUILTIN_ALIASES: Record<string, BuiltinModalKind | "new"> = {
+    permissions: "permissions",
+    mcp: "mcp",
+    plugin: "plugins",
+    plugins: "plugins",
+    model: "models",
+    models: "models",
+    usage: "usage",
+    quota: "usage",
+    settings: "settings",
+    config: "settings",
+    help: "help",
+    new: "new",
+    clear: "new",
+  };
+
+  function emptyState(): ChatState {
+    return {
+      sessionId: "",
+      title: "",
+      cwd: "",
+      messages: [],
+      queued: [],
+      running: false,
+      configOptions: [],
+      modes: [],
+      currentModeId: "",
+      commands: [],
+    };
+  }
+
+  let chat = $state<ChatState>(emptyState());
+  let attachments = $state<Attachment[]>([]);
+  let errorBanner = $state<string | null>(null);
+  let focusTick = $state(0);
+  let userScrolledUp = $state(false);
+  let streamEl = $state<HTMLElement | null>(null);
+  let activeModal = $state<BuiltinModalKind | null>(null);
+  let modalLoading = $state(false);
+  let modalError = $state<string | null>(null);
+  let permissionsData = $state<PermissionsConfig | null>(null);
+  let mcpData = $state<{ servers: McpServer[]; configPath: string } | null>(null);
+  let pluginsData = $state<PluginEntry[] | null>(null);
+  let usageData = $state<QuotaGroup[] | null>(null);
+  let settingsData = $state<{
+    settings: ExtensionSettings;
+    settingsPath: string;
+    mcpConfigPath: string;
+  } | null>(null);
+
+  function ensureAssistantMessage(messageId: string): ChatMessage {
+    const existing = chat.messages.find((m) => m.id === messageId);
+    if (existing) {
+      return existing;
+    }
+    const created: ChatMessage = {
+      id: messageId,
+      role: "assistant",
+      text: "",
+      timestamp: Date.now(),
+      streaming: true,
+    };
+    chat.messages = [...chat.messages, created];
+    return created;
+  }
+
+  function handleHostMessage(event: MessageEvent<HostToChatMessage>): void {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || !("type" in msg)) {
+      return;
+    }
+    switch (msg.type) {
+      case "init":
+      case "state":
+        chat = msg.state;
+        errorBanner = msg.state.error ?? null;
+        break;
+      case "streamDelta": {
+        const target = ensureAssistantMessage(msg.messageId);
+        target.text += msg.delta;
+        target.streaming = true;
+        chat.running = true;
+        break;
+      }
+      case "thoughtDelta": {
+        const target = ensureAssistantMessage(msg.messageId);
+        target.thoughts = (target.thoughts ?? "") + msg.delta;
+        target.streaming = true;
+        chat.running = true;
+        break;
+      }
+      case "toolUpdate": {
+        const target = ensureAssistantMessage(msg.messageId);
+        const tools = target.tools ? [...target.tools] : [];
+        const idx = tools.findIndex((t) => t.id === msg.tool.id);
+        if (idx >= 0) {
+          tools[idx] = msg.tool;
+        } else {
+          tools.push(msg.tool);
+        }
+        target.tools = tools;
+        break;
+      }
+      case "permissionRequest":
+        chat.pendingPermission = msg.prompt;
+        break;
+      case "permissionResolved":
+        if (chat.pendingPermission?.requestId === msg.requestId) {
+          chat.pendingPermission = undefined;
+        }
+        break;
+      case "selectionChanged":
+        chat.selection = msg.selection ?? undefined;
+        break;
+      case "attachmentAdded": {
+        const existingIds = new Set(attachments.map((a) => a.id));
+        const next = msg.attachments.filter((a) => !existingIds.has(a.id));
+        if (next.length > 0) {
+          attachments = [...attachments, ...next];
+        }
+        break;
+      }
+      case "commandsUpdated":
+        chat.commands = msg.commands;
+        break;
+      case "configUpdated":
+        chat.configOptions = msg.configOptions;
+        if (msg.modes !== undefined) {
+          chat.modes = msg.modes;
+        }
+        if (msg.currentModeId !== undefined) {
+          chat.currentModeId = msg.currentModeId;
+        }
+        break;
+      case "usageUpdated":
+        chat.usage = msg.usage;
+        break;
+      case "focusComposer":
+        focusTick += 1;
+        break;
+      case "error":
+        errorBanner = msg.message;
+        chat.running = false;
+        for (const m of chat.messages) {
+          if (m.streaming) {
+            m.streaming = false;
+          }
+        }
+        break;
+      case "turnDone":
+        chat.running = false;
+        for (const m of chat.messages) {
+          if (!msg.messageId || m.id === msg.messageId) {
+            if (m.streaming) {
+              m.streaming = false;
+            }
+          }
+        }
+        break;
+      case "modalData": {
+        const data = msg.data;
+        switch (data.kind) {
+          case "permissions":
+            permissionsData = data.permissions;
+            break;
+          case "mcp":
+            mcpData = { servers: data.servers, configPath: data.configPath };
+            break;
+          case "plugins":
+            pluginsData = data.plugins;
+            break;
+          case "usage":
+            usageData = data.groups;
+            break;
+          case "settings":
+            settingsData = {
+              settings: data.settings,
+              settingsPath: data.settingsPath,
+              mcpConfigPath: data.mcpConfigPath,
+            };
+            break;
+        }
+        if (activeModal === data.kind) {
+          modalLoading = false;
+          modalError = null;
+        }
+        break;
+      }
+      case "modalError":
+        if (activeModal === msg.kind) {
+          modalLoading = false;
+          modalError = msg.message;
+        }
+        break;
+    }
+  }
+
+  $effect(() => {
+    window.addEventListener("message", handleHostMessage);
+    vscode.postMessage({ type: "ready" });
+    return () => window.removeEventListener("message", handleHostMessage);
+  });
+
+  $effect(() => {
+    const prompt = chat.pendingPermission;
+    if (!prompt) {
+      return;
+    }
+    function handleEsc(event: KeyboardEvent): void {
+      if (event.key === "Escape" && !activeModal) {
+        event.preventDefault();
+        resolvePermission(prompt!.requestId, undefined, true);
+      }
+    }
+    window.addEventListener("keydown", handleEsc);
+    return () => window.removeEventListener("keydown", handleEsc);
+  });
+
+  function scrollToBottom(): void {
+    if (!streamEl) {
+      return;
+    }
+    streamEl.scrollTop = streamEl.scrollHeight;
+  }
+
+  const scrollTrigger = $derived.by(() => {
+    const last = chat.messages[chat.messages.length - 1];
+    return [
+      chat.messages.length,
+      last?.text.length ?? 0,
+      last?.thoughts?.length ?? 0,
+      last?.tools?.length ?? 0,
+      chat.queued.length,
+      chat.pendingPermission?.requestId ?? "",
+    ].join(":");
+  });
+
+  $effect(() => {
+    scrollTrigger;
+    if (!userScrolledUp) {
+      queueMicrotask(scrollToBottom);
+    }
+  });
+
+  function handleScroll(): void {
+    if (!streamEl) {
+      return;
+    }
+    const distance =
+      streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight;
+    userScrolledUp = distance > 40;
+  }
+
+  function handleSend(text: string): void {
+    const sentAttachments = [...attachments];
+    const sentSelection = chat.selection;
+    errorBanner = null;
+
+    try {
+      vscode.postMessage({
+        type: "send",
+        text,
+        attachments: sentAttachments,
+        selection: sentSelection,
+      });
+    } catch (err) {
+      errorBanner = err instanceof Error ? err.message : String(err);
+      return;
+    }
+
+    attachments = [];
+
+    if (!chat.sessionId || chat.sessionId.startsWith("pending-")) {
+      chat.queued = [
+        ...chat.queued,
+        {
+          id: `local-queued-${Date.now()}`,
+          text,
+          attachments: sentAttachments,
+          selection: sentSelection,
+        },
+      ];
+    } else {
+      userScrolledUp = false;
+      chat.messages = [
+        ...chat.messages,
+        {
+          id: `local-${Date.now()}`,
+          role: "user",
+          text,
+          attachments: sentAttachments.length > 0 ? sentAttachments : undefined,
+          selection: sentSelection,
+          timestamp: Date.now(),
+        },
+      ];
+      chat.running = true;
+    }
+  }
+
+  function handleRemoveQueued(id: string): void {
+    chat.queued = chat.queued.filter((entry) => entry.id !== id);
+    vscode.postMessage({ type: "removeQueued", id });
+  }
+
+  function queuedLabel(entry: QueuedPrompt): string {
+    const collapsed = entry.text.replace(/\s+/g, " ").trim();
+    if (collapsed) {
+      return collapsed;
+    }
+    if (entry.attachments.length === 1) {
+      return entry.attachments[0].name;
+    }
+    if (entry.attachments.length > 1) {
+      return `${entry.attachments.length} attachments`;
+    }
+    return "Empty message";
+  }
+
+  function handleCancel(): void {
+    vscode.postMessage({ type: "cancel" });
+  }
+
+  function handlePickFiles(): void {
+    vscode.postMessage({ type: "pickFiles" });
+  }
+
+  function handlePickImages(): void {
+    vscode.postMessage({ type: "pickImages" });
+  }
+
+  function handleAddAttachments(items: Attachment[]): void {
+    attachments = [...attachments, ...items];
+  }
+
+  function handleRemoveAttachment(id: string): void {
+    attachments = attachments.filter((a) => a.id !== id);
+  }
+
+  function handleDismissSelection(): void {
+    chat.selection = undefined;
+    vscode.postMessage({ type: "dismissSelection" });
+  }
+
+  function handleOpenFile(path: string, line?: number): void {
+    vscode.postMessage({ type: "openFile", path, line });
+  }
+
+  function handleOpenDiff(diff: ToolDiff): void {
+    vscode.postMessage({ type: "openDiff", diff });
+  }
+
+  function handleCopy(text: string): void {
+    vscode.postMessage({ type: "copyText", text });
+  }
+
+  function handleSetConfig(configId: string, value: string): void {
+    chat.configOptions = chat.configOptions.map((opt) =>
+      opt.id === configId ? { ...opt, currentValue: value } : opt
+    );
+    vscode.postMessage({ type: "setConfig", configId, value });
+  }
+
+  function handleSetMode(modeId: string): void {
+    chat.currentModeId = modeId;
+    vscode.postMessage({ type: "setMode", modeId });
+  }
+
+  function isLoadableModal(kind: BuiltinModalKind): kind is LoadableModalKind {
+    return kind !== "models" && kind !== "help";
+  }
+
+  function requestModalLoad(kind: LoadableModalKind): void {
+    modalLoading = true;
+    modalError = null;
+    vscode.postMessage({ type: "loadModal", kind });
+  }
+
+  function openBuiltinCommand(raw: string): void {
+    const key = raw.replace(/^\/+/, "").trim().toLowerCase();
+    const target = BUILTIN_ALIASES[key];
+    if (!target) {
+      return;
+    }
+    if (target === "new") {
+      activeModal = null;
+      modalLoading = false;
+      modalError = null;
+      vscode.postMessage({ type: "newSession" });
+      return;
+    }
+    activeModal = target;
+    modalError = null;
+    if (isLoadableModal(target)) {
+      requestModalLoad(target);
+    } else {
+      modalLoading = false;
+    }
+  }
+
+  function closeModal(): void {
+    activeModal = null;
+    modalLoading = false;
+    modalError = null;
+    focusTick += 1;
+  }
+
+  function refreshActiveModal(): void {
+    if (activeModal && isLoadableModal(activeModal)) {
+      requestModalLoad(activeModal);
+    }
+  }
+
+  function handleAddPermissionRule(
+    bucket: PermissionRuleBucket,
+    rule: string
+  ): void {
+    vscode.postMessage({ type: "addPermissionRule", bucket, rule });
+  }
+
+  function handleRemovePermissionRule(
+    bucket: PermissionRuleBucket,
+    rule: string
+  ): void {
+    vscode.postMessage({ type: "removePermissionRule", bucket, rule });
+  }
+
+  function handleSetPermissionFlag(
+    flag: "allowNonWorkspaceAccess" | "enableTerminalSandbox",
+    value: boolean
+  ): void {
+    if (permissionsData) {
+      permissionsData = { ...permissionsData, [flag]: value };
+    }
+    vscode.postMessage({ type: "setPermissionFlag", flag, value });
+  }
+
+  function handleToggleMcp(name: string, enabled: boolean): void {
+    if (mcpData) {
+      mcpData = {
+        ...mcpData,
+        servers: mcpData.servers.map((s) =>
+          s.name === name ? { ...s, enabled } : s
+        ),
+      };
+    }
+    vscode.postMessage({ type: "toggleMcp", name, enabled });
+  }
+
+  function handleAddMcp(
+    name: string,
+    transport: "stdio" | "http",
+    target: string,
+    args: string[]
+  ): void {
+    vscode.postMessage({ type: "addMcp", name, transport, target, args });
+  }
+
+  function handleRemoveMcp(name: string): void {
+    vscode.postMessage({ type: "removeMcp", name });
+  }
+
+  function handleTogglePlugin(name: string, enabled: boolean): void {
+    if (pluginsData) {
+      pluginsData = pluginsData.map((p) =>
+        p.name === name ? { ...p, enabled } : p
+      );
+    }
+    vscode.postMessage({ type: "togglePlugin", name, enabled });
+  }
+
+  function handleUpdateSetting(
+    key: "defaultMode" | "maskSensitiveData" | "useProxy",
+    value: string | boolean
+  ): void {
+    if (settingsData) {
+      settingsData = {
+        ...settingsData,
+        settings: { ...settingsData.settings, [key]: value },
+      };
+    }
+    vscode.postMessage({ type: "updateSetting", key, value });
+  }
+
+  function handleOpenVsCodeSettings(): void {
+    vscode.postMessage({ type: "openVsCodeSettings" });
+  }
+
+  function handleRestartServer(): void {
+    vscode.postMessage({ type: "restartServer" });
+  }
+
+  function resolvePermission(
+    requestId: string,
+    optionId?: string,
+    cancelled?: boolean
+  ): void {
+    chat.pendingPermission = undefined;
+    vscode.postMessage({
+      type: "resolvePermission",
+      requestId,
+      optionId,
+      cancelled,
+    });
+  }
+
+  function permissionButtonClass(option: PermissionOption): string {
+    const kind = option.kind.toLowerCase();
+    if (kind.includes("allow_once") || kind === "allow") {
+      return "btn btn-primary";
+    }
+    if (kind.includes("reject") || kind.includes("deny")) {
+      return "btn btn-danger";
+    }
+    return "btn";
+  }
+</script>
+
+<div class="chat-shell">
+  {#if chat.messages.length > 0 && chat.title}
+    <header class="chat-head">
+      <span class="chat-title" title={chat.title}>{chat.title}</span>
+      <button
+        type="button"
+        class="icon-btn"
+        title="New session"
+        aria-label="New session"
+        onclick={() => vscode.postMessage({ type: "newSession" })}
+      >
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+          <path
+            d="M8 3.5v9M3.5 8h9"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+          />
+        </svg>
+      </button>
+    </header>
+  {/if}
+
+  {#if chat.messages.length === 0}
+    <main class="empty-state">
+      <div class="empty-inner">
+        <svg
+          class="brand-mark"
+          width="28"
+          height="28"
+          viewBox="0 0 24 24"
+          fill="none"
+          aria-hidden="true"
+        >
+          <path
+            d="M12 2.5C12.7 8.1 15.9 11.3 21.5 12C15.9 12.7 12.7 15.9 12 21.5C11.3 15.9 8.1 12.7 2.5 12C8.1 11.3 11.3 8.1 12 2.5Z"
+            fill="currentColor"
+          />
+        </svg>
+        <h1 class="brand-name">Agy Code</h1>
+        <p class="brand-hint">
+          Press <kbd>Shift</kbd> + <kbd>Tab</kbd> to switch modes
+        </p>
+      </div>
+    </main>
+  {:else}
+    <div class="stream-wrap">
+      <main class="stream" bind:this={streamEl} onscroll={handleScroll}>
+        <div class="stream-inner">
+          {#each chat.messages as msg (msg.id)}
+            <Message
+              message={msg}
+              onOpenFile={handleOpenFile}
+              onOpenDiff={handleOpenDiff}
+              onCopy={handleCopy}
+            />
+          {/each}
+        </div>
+      </main>
+
+      {#if userScrolledUp}
+        <button
+          type="button"
+          class="scroll-bottom"
+          aria-label="Scroll to bottom"
+          onclick={() => {
+            userScrolledUp = false;
+            scrollToBottom();
+          }}
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <path
+              d="M8 3.5v9M4.5 9 8 12.5 11.5 9"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      {/if}
+    </div>
+  {/if}
+
+  {#if errorBanner}
+    <div class="banner-wrap">
+      <div class="error-banner" role="alert">
+        <span class="error-text">{errorBanner}</span>
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Dismiss error"
+          onclick={() => (errorBanner = null)}
+        >
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+            <path
+              d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+            />
+          </svg>
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  {#if chat.pendingPermission}
+    {@const perm = chat.pendingPermission}
+    <div class="banner-wrap">
+      <section class="perm-card" aria-label="Permission request">
+        <div class="perm-head">
+          <div class="perm-title-row">
+            <svg
+              class="perm-icon"
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M8 1.8 2.8 4v3.8c0 3.2 2.2 5.6 5.2 6.4 3-.8 5.2-3.2 5.2-6.4V4L8 1.8Z"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="perm-title">{perm.title}</span>
+          </div>
+          <button
+            type="button"
+            class="icon-btn"
+            title="Cancel (Esc)"
+            aria-label="Cancel permission request"
+            onclick={() => resolvePermission(perm.requestId, undefined, true)}
+          >
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+              <path
+                d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+
+        {#if perm.detail}
+          <pre class="perm-detail">{perm.detail}</pre>
+        {/if}
+
+        <div class="perm-actions">
+          {#each perm.options as option (option.optionId)}
+            <button
+              type="button"
+              class={permissionButtonClass(option)}
+              onclick={() => resolvePermission(perm.requestId, option.optionId)}
+            >
+              {option.name}
+            </button>
+          {/each}
+        </div>
+      </section>
+    </div>
+  {/if}
+
+  {#if chat.queued.length > 0}
+    <div class="banner-wrap">
+      <div class="queued-list" aria-label="Queued messages">
+        {#each chat.queued as entry (entry.id)}
+          <div class="queued-row">
+            <span class="queued-badge">
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5" />
+                <path
+                  d="M8 5v3.2l2.2 1.3"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <span>Queued</span>
+            </span>
+            <span class="queued-text" title={queuedLabel(entry)}>
+              {queuedLabel(entry)}
+            </span>
+            {#if entry.attachments.length > 0 && entry.text.trim()}
+              <span class="queued-att">+{entry.attachments.length}</span>
+            {/if}
+            <button
+              type="button"
+              class="queued-remove"
+              title="Remove queued message"
+              aria-label="Remove queued message"
+              onclick={() => handleRemoveQueued(entry.id)}
+            >
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
+  <Composer
+    running={chat.running}
+    configOptions={chat.configOptions}
+    modes={chat.modes}
+    currentModeId={chat.currentModeId}
+    commands={chat.commands}
+    usage={chat.usage}
+    selection={chat.selection}
+    {attachments}
+    {focusTick}
+    onSend={handleSend}
+    onCancel={handleCancel}
+    onPickFiles={handlePickFiles}
+    onPickImages={handlePickImages}
+    onAddAttachments={handleAddAttachments}
+    onRemoveAttachment={handleRemoveAttachment}
+    onDismissSelection={handleDismissSelection}
+    onOpenFile={handleOpenFile}
+    onSetConfig={handleSetConfig}
+    onSetMode={handleSetMode}
+    onBuiltinCommand={openBuiltinCommand}
+  />
+
+  {#if activeModal}
+    <Modal
+      kind={activeModal}
+      loading={modalLoading}
+      error={modalError}
+      modes={chat.modes}
+      currentModeId={chat.currentModeId}
+      configOptions={chat.configOptions}
+      commands={chat.commands}
+      usage={chat.usage}
+      permissions={permissionsData}
+      mcp={mcpData}
+      plugins={pluginsData}
+      usageGroups={usageData}
+      settings={settingsData}
+      onClose={closeModal}
+      onRefresh={refreshActiveModal}
+      onOpenBuiltin={openBuiltinCommand}
+      onOpenFile={handleOpenFile}
+      onOpenVsCodeSettings={handleOpenVsCodeSettings}
+      onRestartServer={handleRestartServer}
+      onSetMode={handleSetMode}
+      onSetConfig={handleSetConfig}
+      onAddPermissionRule={handleAddPermissionRule}
+      onRemovePermissionRule={handleRemovePermissionRule}
+      onSetPermissionFlag={handleSetPermissionFlag}
+      onToggleMcp={handleToggleMcp}
+      onAddMcp={handleAddMcp}
+      onRemoveMcp={handleRemoveMcp}
+      onTogglePlugin={handleTogglePlugin}
+      onUpdateSetting={handleUpdateSetting}
+    />
+  {/if}
+</div>
+
+<style>
+  .chat-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    width: 100%;
+    background: var(--agy-bg);
+    overflow: hidden;
+  }
+
+  .chat-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    height: 34px;
+    padding: 0 10px 0 14px;
+    border-bottom: 1px solid var(--agy-border);
+    flex-shrink: 0;
+  }
+
+  .chat-title {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--agy-fg-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .empty-state {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 0 40px;
+    min-height: 0;
+  }
+
+  .empty-inner {
+    width: var(--agy-chat-width);
+    margin-inline: auto;
+    padding: 0 14px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 8px;
+  }
+
+  .brand-mark {
+    color: var(--agy-fg-muted);
+  }
+
+  .brand-name {
+    font-size: 15px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    color: var(--agy-fg);
+  }
+
+  .brand-hint {
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--agy-fg-subtle);
+  }
+
+  .brand-hint kbd {
+    display: inline-block;
+    padding: 1px 5px;
+    border-radius: var(--agy-r-sm);
+    border: 1px solid var(--agy-border);
+    background: var(--agy-surface-2);
+    font-family: var(--agy-mono);
+    font-size: 11px;
+    line-height: 1.3;
+    color: var(--agy-fg-muted);
+  }
+
+  .stream-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .stream {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    overflow-y: auto;
+    padding: 16px 0 0;
+  }
+
+  .stream-inner {
+    width: var(--agy-chat-width);
+    margin-inline: auto;
+    padding: 0 14px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .scroll-bottom {
+    position: absolute;
+    bottom: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 10;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    background: var(--agy-menu-bg);
+    border: 1px solid var(--agy-border);
+    color: var(--agy-fg-muted);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .scroll-bottom:hover {
+    background: var(--agy-surface-2);
+    border-color: var(--agy-border-strong);
+    color: var(--agy-fg);
+  }
+
+  .banner-wrap {
+    width: max(90%, min(100%, 540px));
+    margin-inline: auto;
+    padding: 0 14px 4px;
+  }
+
+  .error-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px 6px 10px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--agy-danger) 35%, transparent);
+    background: color-mix(in srgb, var(--agy-danger) 8%, transparent);
+    color: var(--agy-danger);
+    font-size: 12px;
+  }
+
+  .error-text {
+    word-break: break-word;
+  }
+
+  .perm-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--agy-surface-1);
+    border: 1px solid var(--agy-border);
+  }
+
+  .perm-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .perm-title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    color: var(--agy-fg);
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+
+  .perm-icon {
+    flex-shrink: 0;
+    color: var(--agy-fg-muted);
+  }
+
+  .perm-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .perm-detail {
+    font-family: var(--agy-mono);
+    font-size: 11.5px;
+    line-height: 1.45;
+    padding: 6px 8px;
+    border-radius: var(--agy-r-md);
+    background: var(--agy-surface-2);
+    border: 1px solid var(--agy-border);
+    color: var(--agy-fg-muted);
+    max-height: 140px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .perm-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .queued-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .queued-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 28px;
+    padding: 0 4px 0 8px;
+    border-radius: var(--agy-r-md);
+    background: var(--agy-surface-1);
+    border: 1px solid var(--agy-border);
+    font-size: 12px;
+  }
+
+  .queued-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: var(--agy-r-sm);
+    background: var(--agy-surface-2);
+    color: var(--agy-fg-subtle);
+    font-size: 11px;
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  .queued-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--agy-fg);
+  }
+
+  .queued-att {
+    font-size: 11px;
+    font-family: var(--agy-mono);
+    color: var(--agy-fg-subtle);
+    flex-shrink: 0;
+  }
+
+  .queued-remove {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: var(--agy-r-sm);
+    color: var(--agy-fg-subtle);
+    flex-shrink: 0;
+    transition: background 100ms ease, color 100ms ease;
+  }
+
+  .queued-remove:hover {
+    background: var(--agy-surface-hover);
+    color: var(--agy-fg);
+  }
+</style>

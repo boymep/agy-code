@@ -1,0 +1,161 @@
+{
+  "name": "agy-code",
+  "displayName": "Agy Code",
+  "description": "Unofficial VS Code extension for Antigravity CLI (agy) — multi-tab chat, session manager, quota limits, attachments, and built-in slash command panels.",
+  "publisher": "boymep",
+  "version": "0.1.0",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/boymep/agy-code.git"
+  },
+  "homepage": "https://github.com/boymep/agy-code#readme",
+  "bugs": {
+    "url": "https://github.com/boymep/agy-code/issues"
+  },
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Other"
+  ],
+  "keywords": [
+    "antigravity",
+    "agy",
+    "gemini",
+    "ai",
+    "chat",
+    "acp",
+    "agent"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onView:agyCode.sessions",
+    "onCommand:agyCode.newSession"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agyCode",
+          "title": "Agy Code",
+          "icon": "media/agy-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "agyCode": [
+        {
+          "type": "webview",
+          "id": "agyCode.sessions",
+          "name": "Sessions"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "agyCode.newSession",
+        "title": "Agy Code: New Session",
+        "icon": {
+          "light": "media/agy-tab-light.svg",
+          "dark": "media/agy-tab-dark.svg"
+        }
+      },
+      {
+        "command": "agyCode.toggleFocus",
+        "title": "Agy Code: Focus or Unfocus Chat"
+      },
+      {
+        "command": "agyCode.refreshSessions",
+        "title": "Agy Code: Refresh Sessions",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "agyCode.restartServer",
+        "title": "Agy Code: Restart ACP Server"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "agyCode.newSession",
+          "group": "navigation@1"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "agyCode.toggleFocus",
+        "key": "ctrl+escape",
+        "mac": "cmd+escape"
+      },
+      {
+        "command": "agyCode.newSession",
+        "key": "ctrl+shift+l",
+        "mac": "cmd+shift+l"
+      }
+    ],
+    "configuration": {
+      "title": "Agy Code",
+      "properties": {
+        "agyCode.binaryPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the agy CLI binary. Leave empty to auto-detect agy on PATH (falls back to ~/.local/bin/agy)."
+        },
+        "agyCode.defaultMode": {
+          "type": "string",
+          "enum": [
+            "default",
+            "accept-edits",
+            "auto",
+            "plan"
+          ],
+          "default": "auto",
+          "description": "Default permission mode for new sessions."
+        },
+        "agyCode.maskSensitiveData": {
+          "type": "boolean",
+          "default": false,
+          "description": "Mask secrets (API keys, tokens, passwords, private keys) and personal data (cards, emails, phones, SNILS, INN, passports, Russian full names) before sending prompts or files to the model."
+        },
+        "agyCode.useProxy": {
+          "type": "boolean",
+          "default": false,
+          "description": "Load proxy environment variables when starting the ACP server."
+        },
+        "agyCode.proxyEnvPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to a proxy environment file loaded when starting ACP."
+        },
+        "agyCode.noProxy": {
+          "type": "string",
+          "default": "localhost,127.0.0.1,::1",
+          "description": "Comma-separated list of hosts that bypass the proxy."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build:host": "node esbuild.mjs",
+    "build:webview": "npm --prefix webview run build",
+    "build": "npm run build:host && npm run build:webview",
+    "typecheck": "tsc --noEmit && npm --prefix webview run typecheck",
+    "test": "vitest run --reporter=dot",
+    "test:e2e": "playwright test --reporter=line",
+    "package": "npm run build && npx @vscode/vsce package"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.96.0",
+    "@vscode/vsce": "^3.2.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

@@ -1,0 +1,256 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("vscode", () => ({}));
+
+import {
+  addPermissionRule,
+  parseMcpListOutput,
+  parsePluginListOutput,
+  readPermissionsConfig,
+  removePermissionRule,
+  setPermissionFlag,
+} from "../panels";
+
+describe("parseMcpListOutput", () => {
+  it("parses stdio, disabled, and http rows from agy mcp list table", () => {
+    const raw = [
+      "NAME        TYPE   STATUS    COMMAND/URL",
+      "acme-chat   stdio  enabled   /usr/bin/env npx -y @acme/chat-mcp",
+      "figma       http   disabled  https://mcp.figma.example/sse",
+      "git-tools   stdio  enabled   /usr/local/bin/git-mcp",
+    ].join("\n");
+
+    expect(parseMcpListOutput(raw)).toEqual([
+      {
+        name: "acme-chat",
+        type: "stdio",
+        enabled: true,
+        target: "/usr/bin/env npx -y @acme/chat-mcp",
+      },
+      {
+        name: "figma",
+        type: "http",
+        enabled: false,
+        target: "https://mcp.figma.example/sse",
+      },
+      {
+        name: "git-tools",
+        type: "stdio",
+        enabled: true,
+        target: "/usr/local/bin/git-mcp",
+      },
+    ]);
+  });
+
+  it("returns empty array for empty output, header-only, or empty-state message", () => {
+    expect(parseMcpListOutput("")).toEqual([]);
+    expect(parseMcpListOutput("No MCP servers configured.\n")).toEqual([]);
+    expect(
+      parseMcpListOutput("NAME        TYPE   STATUS   COMMAND/URL\n"),
+    ).toEqual([]);
+  });
+
+  it("skips malformed or log lines", () => {
+    const raw = [
+      "[info] loading config",
+      "NAME  TYPE  STATUS  COMMAND/URL",
+      "onlytwo columns",
+      "badrow stdio unknown /bin/true",
+      "valid  http  enabled https://example.test/mcp",
+    ].join("\n");
+
+    expect(parseMcpListOutput(raw)).toEqual([
+      {
+        name: "valid",
+        type: "http",
+        enabled: true,
+        target: "https://example.test/mcp",
+      },
+    ]);
+  });
+});
+
+describe("parsePluginListOutput", () => {
+  it("parses empty and populated JSON arrays", () => {
+    expect(parsePluginListOutput("[]")).toEqual([]);
+
+    const raw = JSON.stringify([
+      {
+        name: "code-review",
+        displayName: "Code Review",
+        version: "1.2.0",
+        description: "Automated PR checks",
+        enabled: true,
+      },
+      {
+        name: "minimal",
+        enabled: false,
+      },
+      {
+        name: "",
+        enabled: true,
+      },
+    ]);
+
+    expect(parsePluginListOutput(raw)).toEqual([
+      {
+        name: "code-review",
+        displayName: "Code Review",
+        version: "1.2.0",
+        description: "Automated PR checks",
+        enabled: true,
+      },
+      {
+        name: "minimal",
+        enabled: false,
+      },
+    ]);
+  });
+
+  it("extracts JSON array wrapped in log lines", () => {
+    const raw =
+      '[info] initializing\n[{"name":"alpha","enabled":1,"version":"0.1.0"}]\n[info] done\n';
+
+    expect(parsePluginListOutput(raw)).toEqual([
+      {
+        name: "alpha",
+        version: "0.1.0",
+        enabled: true,
+      },
+    ]);
+  });
+
+  it("returns empty array for malformed or non-array payloads", () => {
+    expect(parsePluginListOutput("")).toEqual([]);
+    expect(parsePluginListOutput("not json")).toEqual([]);
+    expect(parsePluginListOutput("{ broken")).toEqual([]);
+    expect(parsePluginListOutput('{"name":"not-an-array"}')).toEqual([]);
+  });
+});
+
+describe("permissions settings helpers", () => {
+  const dirs: string[] = [];
+
+  async function makeTempDir(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "agy-panels-test-"));
+    dirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    await Promise.all(
+      dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
+    );
+  });
+
+  it("returns empty defaults when settings file does not exist", async () => {
+    const dir = await makeTempDir();
+    const settingsPath = join(dir, "missing", "settings.json");
+
+    expect(await readPermissionsConfig(settingsPath)).toEqual({
+      allow: [],
+      ask: [],
+      deny: [],
+      allowNonWorkspaceAccess: false,
+      enableTerminalSandbox: false,
+      settingsPath,
+    });
+  });
+
+  it("adds, deduplicates, and removes rules while preserving unknown keys", async () => {
+    const dir = await makeTempDir();
+    const settingsPath = join(dir, "settings.json");
+    const initial = {
+      theme: "dark",
+      model: "gemini-2.5-pro",
+      permissions: {
+        allow: ["Read(*)"],
+        customKey: { nested: true },
+      },
+      extraFlag: 42,
+    };
+    await writeFile(settingsPath, JSON.stringify(initial, null, 2), "utf8");
+
+    const afterAdd = await addPermissionRule(
+      settingsPath,
+      "allow",
+      "  Bash(git status)  ",
+    );
+    expect(afterAdd).toEqual({
+      allow: ["Read(*)", "Bash(git status)"],
+      ask: [],
+      deny: [],
+      allowNonWorkspaceAccess: false,
+      enableTerminalSandbox: false,
+      settingsPath,
+    });
+
+    const afterDup = await addPermissionRule(
+      settingsPath,
+      "allow",
+      "Bash(git status)",
+    );
+    expect(afterDup.allow).toEqual(["Read(*)", "Bash(git status)"]);
+
+    const afterEmpty = await addPermissionRule(settingsPath, "deny", "   ");
+    expect(afterEmpty.deny).toEqual([]);
+
+    const afterRemove = await removePermissionRule(
+      settingsPath,
+      "allow",
+      "Read(*)",
+    );
+    expect(afterRemove.allow).toEqual(["Bash(git status)"]);
+
+    const persisted = JSON.parse(await readFile(settingsPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(persisted.theme).toBe("dark");
+    expect(persisted.model).toBe("gemini-2.5-pro");
+    expect(persisted.extraFlag).toBe(42);
+    expect((persisted.permissions as Record<string, unknown>).customKey).toEqual(
+      { nested: true },
+    );
+  });
+
+  it("creates parent directories and updates permission flags while preserving existing keys", async () => {
+    const dir = await makeTempDir();
+    const settingsPath = join(dir, "nested", "dir", "settings.json");
+
+    const added = await addPermissionRule(settingsPath, "ask", "Edit(*)");
+    expect(added.ask).toEqual(["Edit(*)"]);
+
+    const withWorkspace = await setPermissionFlag(
+      settingsPath,
+      "allowNonWorkspaceAccess",
+      true,
+    );
+    expect(withWorkspace.allowNonWorkspaceAccess).toBe(true);
+    expect(withWorkspace.enableTerminalSandbox).toBe(false);
+    expect(withWorkspace.ask).toEqual(["Edit(*)"]);
+
+    const withSandbox = await setPermissionFlag(
+      settingsPath,
+      "enableTerminalSandbox",
+      true,
+    );
+    expect(withSandbox.allowNonWorkspaceAccess).toBe(true);
+    expect(withSandbox.enableTerminalSandbox).toBe(true);
+
+    const persisted = JSON.parse(await readFile(settingsPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    expect(persisted).toEqual({
+      permissions: {
+        ask: ["Edit(*)"],
+      },
+      allowNonWorkspaceAccess: true,
+      enableTerminalSandbox: true,
+    });
+  });
+});

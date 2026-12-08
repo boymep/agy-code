@@ -1,0 +1,263 @@
+import { expect, test } from "@playwright/test";
+import type {
+  QuotaGroup,
+  SidebarSession,
+  SidebarToHostMessage,
+} from "../src/types";
+import {
+  attachErrorGuards,
+  clearPosted,
+  getPosted,
+  mountWebview,
+  sendHostMessage,
+} from "./harness";
+
+function makeSessions(count: number, archivedCount = 2): SidebarSession[] {
+  const now = Date.now();
+  const active: SidebarSession[] = Array.from({ length: count }, (_, idx) => ({
+    sessionId: `s-${idx + 1}`,
+    title: `Refactor module ${idx + 1} with long title for overflow check`,
+    updatedAt: new Date(now - idx * 3_600_000).toISOString(),
+    active: idx === 0,
+    running: idx === 1,
+    archived: false,
+  }));
+  const archived: SidebarSession[] = Array.from(
+    { length: archivedCount },
+    (_, idx) => ({
+      sessionId: `arch-${idx + 1}`,
+      title: `Archived conversation ${idx + 1}`,
+      updatedAt: new Date(now - (idx + 5) * 86_400_000).toISOString(),
+      active: false,
+      running: false,
+      archived: true,
+    })
+  );
+  return [...active, ...archived];
+}
+
+function makeQuotaGroups(): QuotaGroup[] {
+  const reset = new Date(Date.now() + 3 * 3_600_000).toISOString();
+  return [
+    {
+      name: "Gemini Models",
+      buckets: [
+        { id: "g-5h", window: "5h", remainingPercent: 85, resetTime: reset },
+        { id: "g-wk", window: "weekly", remainingPercent: 35, resetTime: reset },
+      ],
+    },
+    {
+      name: "Claude and GPT Models",
+      buckets: [
+        { id: "c-5h", window: "5h", remainingPercent: 12, resetTime: reset },
+        { id: "c-wk", window: "weekly", remainingPercent: 64, resetTime: reset },
+      ],
+    },
+  ];
+}
+
+test.describe("Sidebar webview", () => {
+  test.beforeEach(async ({ page }) => {
+    await page.setViewportSize({ width: 280, height: 600 });
+  });
+
+  test("shows initial loading spinner then transitions to empty state", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "sidebar", "dark");
+
+    await expect(
+      page.getByRole("status", { name: "Loading sessions" })
+    ).toBeVisible();
+    await expect(page.getByText("Loading sessions…")).toBeVisible();
+    await expect(page.getByText("No sessions yet")).toBeHidden();
+
+    await sendHostMessage(page, {
+      type: "sessions",
+      sessions: [],
+      loading: false,
+    });
+
+    await expect(page.getByText("Loading sessions…")).toBeHidden();
+    await expect(page.getByText("No sessions yet")).toBeVisible();
+
+    errors.assertClean();
+  });
+
+  test("preserves row height on hover and supports session actions", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "sidebar", "dark");
+    await sendHostMessage(page, {
+      type: "sessions",
+      sessions: makeSessions(15, 2),
+      loading: false,
+    });
+    await clearPosted(page);
+
+    const rows = page.locator(".session-list .session-row");
+    await expect(rows).toHaveCount(15);
+
+    const row0 = rows.nth(0);
+    const row1 = rows.nth(1);
+    const before0 = await row0.boundingBox();
+    const before1 = await row1.boundingBox();
+    expect(before0).not.toBeNull();
+    expect(before1).not.toBeNull();
+
+    await row0.hover();
+    await expect(row0.locator(".session-actions")).toBeVisible();
+
+    const during0 = await row0.boundingBox();
+    const during1 = await row1.boundingBox();
+    expect(during0).not.toBeNull();
+    expect(during1).not.toBeNull();
+    expect(Math.abs(before0!.height - during0!.height)).toBeLessThan(0.5);
+    expect(Math.abs(before1!.height - during1!.height)).toBeLessThan(0.5);
+    expect(Math.abs(before1!.y - during1!.y)).toBeLessThan(0.5);
+
+    await row0.locator(".session-main").click();
+    let posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "openSession", sessionId: "s-1" });
+
+    await clearPosted(page);
+    await row0.hover();
+    await row0.getByRole("button", { name: "Rename session" }).click();
+    const renameInput = page.getByRole("textbox", { name: "Rename session" });
+    await expect(renameInput).toBeVisible();
+    await renameInput.fill("Renamed session");
+    await renameInput.press("Enter");
+    posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({
+      type: "renameSession",
+      sessionId: "s-1",
+      title: "Renamed session",
+    });
+
+    await clearPosted(page);
+    await row1.hover();
+    await row1.getByRole("button", { name: "Rename session" }).click();
+    await expect(renameInput).toBeVisible();
+    await renameInput.fill("Cancelled rename");
+    await renameInput.press("Escape");
+    await expect(renameInput).toBeHidden();
+    posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted.some((m) => m.type === "renameSession")).toBe(false);
+
+    await clearPosted(page);
+    await row0.hover();
+    await row0.getByRole("button", { name: "Archive session" }).click();
+    posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({
+      type: "archiveSession",
+      sessionId: "s-1",
+    });
+
+    await clearPosted(page);
+    await page.getByRole("button", { name: /Archived sessions/ }).click();
+    const archivedRows = page.locator(".archived-list .session-row");
+    await expect(archivedRows).toHaveCount(2);
+    await archivedRows.nth(0).hover();
+    await archivedRows
+      .nth(0)
+      .getByRole("button", { name: "Unarchive session" })
+      .click();
+    posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({
+      type: "unarchiveSession",
+      sessionId: "arch-1",
+    });
+
+    await clearPosted(page);
+    await row0.hover();
+    await row0.getByRole("button", { name: "Delete session" }).click();
+    posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "deleteSession", sessionId: "s-1" });
+
+    await clearPosted(page);
+    await page.getByRole("button", { name: "New session" }).click();
+    posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "newSession" });
+
+    errors.assertClean();
+  });
+
+  test("renders quota limits loading, populated, refresh, and error states", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "sidebar", "dark");
+    await clearPosted(page);
+
+    await sendHostMessage(page, { type: "quota", groups: [], loading: true });
+    await expect(page.getByText("Loading limits...")).toHaveCount(0);
+    const refreshBtn = page.getByRole("button", { name: "Refresh limits" });
+    await expect(refreshBtn).toBeDisabled();
+    await expect(refreshBtn).toHaveClass(/spinning/);
+
+    await sendHostMessage(page, {
+      type: "quota",
+      groups: makeQuotaGroups(),
+      loading: false,
+    });
+    await expect(page.getByText("Gemini")).toBeVisible();
+    await expect(page.getByText("Claude / GPT")).toBeVisible();
+    await expect(page.locator(".quota-window")).toHaveText([
+      "5h",
+      "7d",
+      "5h",
+      "7d",
+    ]);
+    await expect(page.locator(".quota-pct")).toHaveText([
+      "85%",
+      "35%",
+      "12%",
+      "64%",
+    ]);
+    await expect(page.locator(".quota-fill.is-warn")).toHaveCount(1);
+    await expect(page.locator(".quota-fill.is-danger")).toHaveCount(1);
+
+    await expect(refreshBtn).toBeEnabled();
+    await refreshBtn.click();
+    const posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "refreshQuota" });
+
+    await sendHostMessage(page, {
+      type: "quota",
+      groups: [],
+      loading: false,
+      error: "Quota endpoint unreachable",
+    });
+    await expect(page.getByText("Limits unavailable")).toBeVisible();
+
+    errors.assertClean();
+  });
+
+  test("shows error status banner and triggers restartServer", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "sidebar", "dark");
+    await clearPosted(page);
+
+    await sendHostMessage(page, {
+      type: "status",
+      status: "error",
+      message: "ACP server crashed",
+    });
+    const alert = page.getByRole("alert");
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText("ACP server crashed");
+
+    await page.getByRole("button", { name: "Restart" }).click();
+    const posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "restartServer" });
+
+    await sendHostMessage(page, { type: "status", status: "ready" });
+    await expect(alert).toBeHidden();
+
+    errors.assertClean();
+  });
+});

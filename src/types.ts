@@ -1,0 +1,310 @@
+export interface ConfigChoice {
+  value: string;
+  name: string;
+  description?: string;
+}
+
+export interface ConfigOption {
+  id: string;
+  name: string;
+  category?: string;
+  description?: string;
+  type?: string;
+  currentValue: string;
+  options: ConfigChoice[];
+}
+
+export interface ModeOption {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface SlashCommand {
+  name: string;
+  description?: string;
+  inputHint?: string;
+}
+
+export interface Usage {
+  used: number;
+  size: number;
+  costAmount?: number;
+  costCurrency?: string;
+}
+
+export interface SessionSummary {
+  sessionId: string;
+  cwd: string;
+  title: string;
+  updatedAt: string;
+}
+
+export interface Attachment {
+  id: string;
+  name: string;
+  path?: string;
+  mimeType: string;
+  kind: "file" | "image";
+  content?: string;
+  size?: number;
+}
+
+export interface SelectionContext {
+  filePath: string;
+  fileName: string;
+  startLine: number;
+  endLine: number;
+  lineCount: number;
+  text: string;
+  languageId: string;
+}
+
+export interface ToolLocation {
+  path: string;
+  line?: number;
+}
+
+export interface ToolDiff {
+  path: string;
+  oldText?: string;
+  newText: string;
+}
+
+export type ToolStatus = "pending" | "in_progress" | "completed" | "failed";
+
+export interface ToolCall {
+  id: string;
+  title: string;
+  kind?: string;
+  status: ToolStatus;
+  input?: string;
+  output?: string;
+  locations?: ToolLocation[];
+  diff?: ToolDiff;
+}
+
+export interface PermissionOption {
+  optionId: string;
+  name: string;
+  kind: string;
+}
+
+export interface PermissionPrompt {
+  requestId: string;
+  sessionId: string;
+  toolCallId?: string;
+  title: string;
+  detail?: string;
+  options: PermissionOption[];
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  thoughts?: string;
+  attachments?: Attachment[];
+  selection?: SelectionContext;
+  masked?: string[];
+  tools?: ToolCall[];
+  timestamp: number;
+  streaming?: boolean;
+}
+
+export interface SidebarSession {
+  sessionId: string;
+  title: string;
+  updatedAt: string;
+  active: boolean;
+  running: boolean;
+  archived: boolean;
+}
+
+export interface QueuedPrompt {
+  id: string;
+  text: string;
+  attachments: Attachment[];
+  selection?: SelectionContext;
+}
+
+export interface ChatState {
+  sessionId: string;
+  title: string;
+  cwd: string;
+  messages: ChatMessage[];
+  queued: QueuedPrompt[];
+  running: boolean;
+  configOptions: ConfigOption[];
+  modes: ModeOption[];
+  currentModeId: string;
+  commands: SlashCommand[];
+  usage?: Usage;
+  selection?: SelectionContext;
+  pendingPermission?: PermissionPrompt;
+  error?: string;
+}
+
+export type ServerStatus = "idle" | "starting" | "ready" | "error";
+
+export type HostToChatMessage =
+  | { type: "init"; state: ChatState }
+  | { type: "state"; state: ChatState }
+  | { type: "streamDelta"; messageId: string; delta: string }
+  | { type: "thoughtDelta"; messageId: string; delta: string }
+  | { type: "toolUpdate"; messageId: string; tool: ToolCall }
+  | { type: "permissionRequest"; prompt: PermissionPrompt }
+  | { type: "permissionResolved"; requestId: string }
+  | { type: "selectionChanged"; selection: SelectionContext | null }
+  | { type: "attachmentAdded"; attachments: Attachment[] }
+  | { type: "commandsUpdated"; commands: SlashCommand[] }
+  | {
+      type: "configUpdated";
+      configOptions: ConfigOption[];
+      modes?: ModeOption[];
+      currentModeId?: string;
+    }
+  | { type: "usageUpdated"; usage: Usage }
+  | { type: "focusComposer" }
+  | { type: "error"; message: string }
+  | { type: "turnDone"; messageId?: string; stopReason?: string }
+  | { type: "modalData"; data: ModalData }
+  | { type: "modalError"; kind: BuiltinModalKind; message: string };
+
+export type BuiltinModalKind =
+  | "permissions"
+  | "mcp"
+  | "plugins"
+  | "models"
+  | "usage"
+  | "settings"
+  | "help";
+
+export type LoadableModalKind = Exclude<BuiltinModalKind, "models" | "help">;
+
+export type PermissionRuleBucket = "allow" | "ask" | "deny";
+
+export interface PermissionsConfig {
+  allow: string[];
+  ask: string[];
+  deny: string[];
+  allowNonWorkspaceAccess: boolean;
+  enableTerminalSandbox: boolean;
+  settingsPath: string;
+}
+
+export interface McpServer {
+  name: string;
+  type: string;
+  enabled: boolean;
+  target: string;
+}
+
+export interface PluginEntry {
+  name: string;
+  displayName?: string;
+  version?: string;
+  description?: string;
+  enabled: boolean;
+}
+
+export interface ExtensionSettings {
+  defaultMode: string;
+  maskSensitiveData: boolean;
+  useProxy: boolean;
+  proxyEnvPath: string;
+  binaryPath: string;
+}
+
+export type ModalData =
+  | { kind: "permissions"; permissions: PermissionsConfig }
+  | { kind: "mcp"; servers: McpServer[]; configPath: string }
+  | { kind: "plugins"; plugins: PluginEntry[] }
+  | { kind: "usage"; groups: QuotaGroup[] }
+  | {
+      kind: "settings";
+      settings: ExtensionSettings;
+      settingsPath: string;
+      mcpConfigPath: string;
+    };
+
+export type ChatToHostMessage =
+  | { type: "ready" }
+  | {
+      type: "send";
+      text: string;
+      attachments: Attachment[];
+      selection?: SelectionContext;
+    }
+  | { type: "cancel" }
+  | { type: "setConfig"; configId: string; value: string }
+  | { type: "setMode"; modeId: string }
+  | {
+      type: "resolvePermission";
+      requestId: string;
+      optionId?: string;
+      cancelled?: boolean;
+    }
+  | { type: "pickFiles" }
+  | { type: "pickImages" }
+  | { type: "openFile"; path: string; line?: number }
+  | { type: "openDiff"; diff: ToolDiff }
+  | { type: "newSession" }
+  | { type: "copyText"; text: string }
+  | { type: "dismissSelection" }
+  | { type: "removeQueued"; id: string }
+  | { type: "loadModal"; kind: LoadableModalKind }
+  | { type: "addPermissionRule"; bucket: PermissionRuleBucket; rule: string }
+  | { type: "removePermissionRule"; bucket: PermissionRuleBucket; rule: string }
+  | {
+      type: "setPermissionFlag";
+      flag: "allowNonWorkspaceAccess" | "enableTerminalSandbox";
+      value: boolean;
+    }
+  | { type: "toggleMcp"; name: string; enabled: boolean }
+  | {
+      type: "addMcp";
+      name: string;
+      transport: "stdio" | "http";
+      target: string;
+      args: string[];
+    }
+  | { type: "removeMcp"; name: string }
+  | { type: "togglePlugin"; name: string; enabled: boolean }
+  | {
+      type: "updateSetting";
+      key: "defaultMode" | "maskSensitiveData" | "useProxy";
+      value: string | boolean;
+    }
+  | { type: "openVsCodeSettings" }
+  | { type: "restartServer" };
+
+export interface QuotaBucket {
+  id: string;
+  window: "5h" | "weekly" | string;
+  remainingPercent: number;
+  resetTime?: string;
+  description?: string;
+}
+
+export interface QuotaGroup {
+  name: string;
+  buckets: QuotaBucket[];
+}
+
+export type HostToSidebarMessage =
+  | { type: "sessions"; sessions: SidebarSession[]; loading?: boolean }
+  | { type: "quota"; groups: QuotaGroup[]; loading?: boolean; error?: string }
+  | { type: "error"; message: string }
+  | { type: "status"; status: ServerStatus; message?: string };
+
+export type SidebarToHostMessage =
+  | { type: "ready" }
+  | { type: "newSession" }
+  | { type: "openSession"; sessionId: string }
+  | { type: "archiveSession"; sessionId: string }
+  | { type: "unarchiveSession"; sessionId: string }
+  | { type: "renameSession"; sessionId: string; title: string }
+  | { type: "deleteSession"; sessionId: string }
+  | { type: "restartServer" }
+  | { type: "refreshQuota" };

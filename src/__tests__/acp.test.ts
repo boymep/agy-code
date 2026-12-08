@@ -1,0 +1,374 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  AcpClient,
+  parseJsonRpcLine,
+  type AcpSessionUpdateEvent,
+  type AcpTransport,
+  type JsonRpcMessage,
+} from "../acp";
+import type { ServerStatus } from "../types";
+
+interface MockServer {
+  transport: AcpTransport;
+  received: JsonRpcMessage[];
+  sendToClient: (msg: JsonRpcMessage) => void;
+  waitForResponse: (id: string | number) => Promise<JsonRpcMessage>;
+  onClientMessage: (handler: (msg: JsonRpcMessage) => void) => void;
+}
+
+function createMockServer(): MockServer {
+  const clientToServer = new PassThrough();
+  const serverToClient = new PassThrough();
+  const received: JsonRpcMessage[] = [];
+  const handlers: Array<(msg: JsonRpcMessage) => void> = [];
+  const responseWaiters = new Map<string, (msg: JsonRpcMessage) => void>();
+  let buffer = "";
+
+  clientToServer.setEncoding("utf8");
+  clientToServer.on("data", (chunk: string) => {
+    buffer += chunk;
+    let idx = buffer.indexOf("\n");
+    while (idx !== -1) {
+      const line = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 1);
+      const msg = parseJsonRpcLine(line);
+      if (msg) {
+        received.push(msg);
+        if (msg.id !== undefined && !msg.method) {
+          const key = String(msg.id);
+          const waiter = responseWaiters.get(key);
+          if (waiter) {
+            responseWaiters.delete(key);
+            waiter(msg);
+          }
+        }
+        for (const handler of handlers) {
+          handler(msg);
+        }
+      }
+      idx = buffer.indexOf("\n");
+    }
+  });
+
+  const sendToClient = (msg: JsonRpcMessage) => {
+    serverToClient.write(`${JSON.stringify(msg)}\n`);
+  };
+
+  const waitForResponse = (id: string | number) =>
+    new Promise<JsonRpcMessage>((resolve) => {
+      responseWaiters.set(String(id), resolve);
+    });
+
+  return {
+    transport: {
+      input: serverToClient,
+      output: clientToServer,
+      close: () => {
+        clientToServer.end();
+        serverToClient.end();
+      },
+    },
+    received,
+    sendToClient,
+    waitForResponse,
+    onClientMessage: (handler) => handlers.push(handler),
+  };
+}
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("parseJsonRpcLine", () => {
+  it("parses valid JSON objects and rejects invalid lines", () => {
+    expect(parseJsonRpcLine("")).toBeNull();
+    expect(parseJsonRpcLine("not json")).toBeNull();
+    expect(parseJsonRpcLine("[1, 2, 3]")).toBeNull();
+    expect(parseJsonRpcLine('{"jsonrpc":"2.0","id":1}')).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+    });
+  });
+});
+
+describe("AcpClient", () => {
+  it("handles initialize, session/new, session/list, and status updates", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { protocolVersion: 1 },
+        });
+      } else if (msg.method === "session/new") {
+        server.sendToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessionId: "sess-1",
+            modes: {
+              currentModeId: "default",
+              availableModes: [
+                { id: "default", name: "Default" },
+                { id: "auto", name: "Auto" },
+              ],
+            },
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: "gemini-2.5-pro",
+                options: [
+                  { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+                ],
+              },
+            ],
+          },
+        });
+      } else if (msg.method === "session/list") {
+        server.sendToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessions: [
+              {
+                sessionId: "sess-1",
+                cwd: "/repo",
+                title: "Fix bug",
+                updatedAt: "2026-12-04T12:00:00Z",
+              },
+            ],
+          },
+        });
+      }
+    });
+
+    const statuses: ServerStatus[] = [];
+    const client = new AcpClient({ createTransport: () => server.transport });
+    client.onStatus((s) => statuses.push(s));
+
+    const created = await client.newSession("/repo");
+    expect(created.sessionId).toBe("sess-1");
+    expect(created.currentModeId).toBe("default");
+    expect(created.modes).toHaveLength(2);
+    expect(created.configOptions[0].currentValue).toBe("gemini-2.5-pro");
+
+    const listed = await client.listSessions("/repo");
+    expect(listed).toEqual([
+      {
+        sessionId: "sess-1",
+        cwd: "/repo",
+        title: "Fix bug",
+        updatedAt: "2026-12-04T12:00:00Z",
+      },
+    ]);
+
+    const initMsg = server.received.find((m) => m.method === "initialize");
+    expect(initMsg?.params).toEqual({
+      protocolVersion: 1,
+      clientCapabilities: {
+        fs: { readTextFile: true, writeTextFile: true },
+        terminal: true,
+      },
+    });
+    expect(statuses).toEqual(["starting", "ready"]);
+    client.dispose();
+  });
+
+  it("streams session/update notifications, handles prompt and cancel", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else if (msg.method === "session/prompt") {
+        server.sendToClient({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "sess-2",
+            update: {
+              sessionUpdate: "agent_thought_chunk",
+              content: { type: "text", text: "Thinking..." },
+            },
+          },
+        });
+        server.sendToClient({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "sess-2",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Hello!" },
+            },
+          },
+        });
+        server.sendToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { stopReason: "end_turn" },
+        });
+      }
+    });
+
+    const updates: AcpSessionUpdateEvent[] = [];
+    const client = new AcpClient({ createTransport: () => server.transport });
+    client.onUpdate((e) => updates.push(e));
+
+    const res = await client.prompt("sess-2", [{ type: "text", text: "Hi" }]);
+    expect(res.stopReason).toBe("end_turn");
+    expect(updates).toHaveLength(2);
+    expect(updates[0].update.sessionUpdate).toBe("agent_thought_chunk");
+    expect(updates[1].update.sessionUpdate).toBe("agent_message_chunk");
+
+    client.cancel("sess-2");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const cancelMsg = server.received.find((m) => m.method === "session/cancel");
+    expect(cancelMsg).toEqual({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId: "sess-2" },
+    });
+    expect(cancelMsg?.id).toBeUndefined();
+    client.dispose();
+  });
+
+  it("round-trips session/request_permission, fs/read_text_file, fs/write_text_file, and unknown method -32601", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const client = new AcpClient({ createTransport: () => server.transport });
+    client.onPermission((req) => {
+      if (req.requestId === "perm-1") {
+        req.resolve({ outcome: "selected", optionId: "allow_once" });
+      } else {
+        req.resolve({ outcome: "cancelled" });
+      }
+    });
+
+    await client.ensureStarted();
+
+    const permPromise = server.waitForResponse("perm-1");
+    server.sendToClient({
+      jsonrpc: "2.0",
+      id: "perm-1",
+      method: "session/request_permission",
+      params: {
+        sessionId: "sess-3",
+        toolCall: { toolCallId: "tc-1", title: "Run shell command" },
+        options: [
+          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+        ],
+      },
+    });
+    const permRes = await permPromise;
+    expect(permRes.result).toEqual({
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+
+    const cancelPermPromise = server.waitForResponse("perm-2");
+    server.sendToClient({
+      jsonrpc: "2.0",
+      id: "perm-2",
+      method: "session/request_permission",
+      params: {
+        sessionId: "sess-3",
+        title: "Write file",
+        options: [],
+      },
+    });
+    const cancelPermRes = await cancelPermPromise;
+    expect(cancelPermRes.result).toEqual({
+      outcome: { outcome: "cancelled" },
+    });
+
+    const dir = mkdtempSync(join(tmpdir(), "agy-acp-fs-"));
+    tempDirs.push(dir);
+    const readTarget = join(dir, "sample.txt");
+    writeFileSync(readTarget, "line1\nline2\nline3\nline4", "utf8");
+
+    const readPromise = server.waitForResponse("fs-read");
+    server.sendToClient({
+      jsonrpc: "2.0",
+      id: "fs-read",
+      method: "fs/read_text_file",
+      params: { path: readTarget, line: 2, limit: 2 },
+    });
+    const readRes = await readPromise;
+    expect(readRes.result).toEqual({ content: "line2\nline3" });
+
+    const writeTarget = join(dir, "nested", "out.txt");
+    const writePromise = server.waitForResponse("fs-write");
+    server.sendToClient({
+      jsonrpc: "2.0",
+      id: "fs-write",
+      method: "fs/write_text_file",
+      params: { path: writeTarget, content: "saved!" },
+    });
+    const writeRes = await writePromise;
+    expect(writeRes.result).toEqual({});
+    expect(readFileSync(writeTarget, "utf8")).toBe("saved!");
+
+    const unknownPromise = server.waitForResponse("unk-1");
+    server.sendToClient({
+      jsonrpc: "2.0",
+      id: "unk-1",
+      method: "unknown/method",
+      params: {},
+    });
+    const unknownRes = await unknownPromise;
+    expect(unknownRes.error?.code).toBe(-32601);
+
+    client.dispose();
+  });
+
+  it("falls back to session/resume if session/load fails", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else if (msg.method === "session/load") {
+        server.sendToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32601, message: "not supported" },
+        });
+      } else if (msg.method === "session/resume") {
+        server.sendToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            modes: {
+              currentModeId: "auto",
+              availableModes: [{ id: "auto", name: "Auto" }],
+            },
+          },
+        });
+      }
+    });
+
+    const client = new AcpClient({ createTransport: () => server.transport });
+    const loaded = await client.loadSession("sess-old", "/repo");
+    expect(loaded.sessionId).toBe("sess-old");
+    expect(loaded.currentModeId).toBe("auto");
+    client.dispose();
+  });
+});

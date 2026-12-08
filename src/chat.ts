@@ -1,0 +1,1668 @@
+import { randomUUID } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, extname, isAbsolute, resolve } from "node:path";
+import * as vscode from "vscode";
+import {
+  normalizeConfigOptions,
+  type AcpClient,
+  type AcpPermissionRequest,
+  type AcpSessionUpdateEvent,
+  type ContentBlock,
+  type PermissionOutcome,
+} from "./acp";
+import {
+  DEFAULT_MCP_CONFIG_PATH,
+  DEFAULT_SETTINGS_PATH,
+  addMcpServer,
+  addPermissionRule,
+  listMcpServers,
+  listPlugins,
+  readExtensionSettings,
+  readPermissionsConfig,
+  removeMcpServer,
+  removePermissionRule,
+  setPermissionFlag,
+  toggleMcpServer,
+  togglePlugin,
+  updateExtensionSetting,
+} from "./panels";
+import { evaluatePermission, pickAllowOption } from "./permissions";
+import { expandHome } from "./proxy";
+import { fetchQuota } from "./quota";
+import { maskSensitiveText } from "./redact";
+import { buildWebviewHtml, getWorkspaceCwd } from "./sessions";
+import type {
+  Attachment,
+  ChatMessage,
+  ChatState,
+  ChatToHostMessage,
+  HostToChatMessage,
+  LoadableModalKind,
+  ModalData,
+  SelectionContext,
+  SessionSummary,
+  SlashCommand,
+  ToolCall,
+  ToolDiff,
+  ToolLocation,
+  ToolStatus,
+  Usage,
+} from "./types";
+
+export const DIFF_SCHEME = "agy-code-diff";
+
+const MAX_SELECTION_BYTES = 32 * 1024;
+const MAX_TEXT_FILE_BYTES = 512 * 1024;
+const MAX_DIFF_ENTRIES = 60;
+
+const IMAGE_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+};
+
+export class DiffContentProvider implements vscode.TextDocumentContentProvider {
+  private readonly contents = new Map<string, string>();
+  private counter = 0;
+
+  register(fileName: string, side: "before" | "after", text: string): vscode.Uri {
+    const id = ++this.counter;
+    const safeName = basename(fileName) || "diff.txt";
+    const uri = vscode.Uri.from({
+      scheme: DIFF_SCHEME,
+      path: `/${id}/${side}/${safeName}`,
+    });
+    this.contents.set(uri.toString(), text);
+    if (this.contents.size > MAX_DIFF_ENTRIES) {
+      const oldest = this.contents.keys().next().value;
+      if (oldest) {
+        this.contents.delete(oldest);
+      }
+    }
+    return uri;
+  }
+
+  provideTextDocumentContent(uri: vscode.Uri): string {
+    return this.contents.get(uri.toString()) ?? "";
+  }
+}
+
+export interface ChatSidebarBridge {
+  upsertSession: (summary: SessionSummary) => void;
+  markDraft: (sessionId: string) => void;
+  discardSession: (sessionId: string) => void;
+  updateSessionTitle: (sessionId: string, title: string) => void;
+  touchSession: (sessionId: string) => void;
+  setActiveSession: (sessionId?: string) => void;
+  setRunning: (sessionId: string, running: boolean) => void;
+  getCustomTitle: (sessionId: string) => string | undefined;
+}
+
+interface ChatTab {
+  panel: vscode.WebviewPanel;
+  state: ChatState;
+  ready: boolean;
+  disposed: boolean;
+  shouldFocusComposer: boolean;
+  replayMode: boolean;
+  persisted: boolean;
+  turnToken: number;
+  activeAssistantId?: string;
+  pendingPermissions: Map<string, (outcome: PermissionOutcome) => void>;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function isBinaryBuffer(buf: Buffer): boolean {
+  const sample = buf.subarray(0, 8192);
+  return sample.includes(0);
+}
+
+function stripDataUrlPrefix(value: string): string {
+  const match = value.match(/^data:[^;]+;base64,(.*)$/s);
+  return match ? match[1] : value;
+}
+
+function extractUpdateText(update: Record<string, unknown>): string {
+  const content = update.content;
+  if (typeof content === "string") {
+    return content;
+  }
+  if (content && typeof content === "object") {
+    if (Array.isArray(content)) {
+      return content
+        .map((part) => {
+          if (!part || typeof part !== "object") {
+            return "";
+          }
+          const rec = part as Record<string, unknown>;
+          return typeof rec.text === "string" ? rec.text : "";
+        })
+        .join("");
+    }
+    const text = (content as Record<string, unknown>).text;
+    if (typeof text === "string") {
+      return text;
+    }
+  }
+  return typeof update.text === "string" ? update.text : "";
+}
+
+function normalizeToolStatus(raw: unknown): ToolStatus {
+  if (
+    raw === "pending" ||
+    raw === "in_progress" ||
+    raw === "completed" ||
+    raw === "failed"
+  ) {
+    return raw;
+  }
+  return "in_progress";
+}
+
+function formatPayload(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw === "string") {
+    return raw;
+  }
+  try {
+    return JSON.stringify(raw, null, 2);
+  } catch {
+    return String(raw);
+  }
+}
+
+function formatPermissionDetail(raw?: string): string | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) {
+    return raw;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const commandLine = asString((parsed as Record<string, unknown>).CommandLine);
+      if (commandLine) {
+        return commandLine;
+      }
+    }
+  } catch {
+    return raw;
+  }
+  return raw;
+}
+
+function parseLocations(raw: unknown): ToolLocation[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const result: ToolLocation[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const obj = entry as Record<string, unknown>;
+    const filePath = asString(obj.path);
+    if (!filePath) {
+      continue;
+    }
+    result.push({
+      path: filePath,
+      line: asNumber(obj.line),
+    });
+  }
+  return result.length > 0 ? result : undefined;
+}
+
+function parseToolContent(raw: unknown): { text?: string; diff?: ToolDiff } {
+  if (!Array.isArray(raw)) {
+    return {};
+  }
+  const texts: string[] = [];
+  let diff: ToolDiff | undefined;
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const obj = entry as Record<string, unknown>;
+    if (obj.type === "diff") {
+      const filePath = asString(obj.path);
+      const newText = asString(obj.newText);
+      if (filePath && newText !== undefined) {
+        diff = {
+          path: filePath,
+          oldText: asString(obj.oldText),
+          newText,
+        };
+      }
+      continue;
+    }
+    if (obj.type === "content" && obj.content && typeof obj.content === "object") {
+      const innerText = asString((obj.content as Record<string, unknown>).text);
+      if (innerText) {
+        texts.push(innerText);
+      }
+      continue;
+    }
+    const directText = asString(obj.text);
+    if (directText) {
+      texts.push(directText);
+    }
+  }
+  return {
+    text: texts.length > 0 ? texts.join("\n") : undefined,
+    diff,
+  };
+}
+
+function parseSlashCommands(raw: unknown): SlashCommand[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const commands: SlashCommand[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const obj = entry as Record<string, unknown>;
+    const name = asString(obj.name);
+    if (!name) {
+      continue;
+    }
+    const inputObj =
+      obj.input && typeof obj.input === "object"
+        ? (obj.input as Record<string, unknown>)
+        : undefined;
+    commands.push({
+      name,
+      description: asString(obj.description),
+      inputHint: asString(inputObj?.hint) ?? asString(obj.inputHint),
+    });
+  }
+  return commands;
+}
+
+function deriveTitle(text: string): string {
+  const singleLine = text.replace(/\s+/g, " ").trim();
+  if (!singleLine) {
+    return "New Session";
+  }
+  return singleLine.length > 48 ? `${singleLine.slice(0, 48)}…` : singleLine;
+}
+
+function extractSelection(editor: vscode.TextEditor): SelectionContext | null {
+  const { document, selection } = editor;
+  if (
+    selection.isEmpty ||
+    (document.uri.scheme !== "file" && document.uri.scheme !== "untitled")
+  ) {
+    return null;
+  }
+  const startLine = selection.start.line + 1;
+  let endLine = selection.end.line + 1;
+  if (selection.end.character === 0 && selection.end.line > selection.start.line) {
+    endLine = selection.end.line;
+  }
+  const rawText = document.getText(selection);
+  const text =
+    Buffer.byteLength(rawText, "utf8") > MAX_SELECTION_BYTES
+      ? Buffer.from(rawText, "utf8").subarray(0, MAX_SELECTION_BYTES).toString("utf8")
+      : rawText;
+  const filePath = document.uri.fsPath || document.fileName;
+  return {
+    filePath,
+    fileName: basename(filePath) || "untitled",
+    startLine,
+    endLine,
+    lineCount: Math.max(1, endLine - startLine + 1),
+    text,
+    languageId: document.languageId,
+  };
+}
+
+export class ChatController implements vscode.Disposable {
+  private readonly extensionUri: vscode.Uri;
+  private readonly acp: AcpClient;
+  private readonly diffProvider: DiffContentProvider;
+  private readonly sidebar: ChatSidebarBridge;
+  private readonly output?: vscode.OutputChannel;
+  private readonly onRestartServer?: () => Promise<void>;
+  private readonly tabs = new Map<string, ChatTab>();
+  private readonly disposables: vscode.Disposable[] = [];
+  private readonly unsubscribes: Array<() => void> = [];
+  private pendingCounter = 0;
+  private lastFocusedSessionId?: string;
+  private lastTextEditor?: vscode.TextEditor;
+  private currentSelection: SelectionContext | null = null;
+
+  constructor(
+    extensionUri: vscode.Uri,
+    acp: AcpClient,
+    diffProvider: DiffContentProvider,
+    sidebar: ChatSidebarBridge,
+    output?: vscode.OutputChannel,
+    onRestartServer?: () => Promise<void>,
+  ) {
+    this.extensionUri = extensionUri;
+    this.acp = acp;
+    this.diffProvider = diffProvider;
+    this.sidebar = sidebar;
+    this.output = output;
+    this.onRestartServer = onRestartServer;
+
+    const initialEditor = vscode.window.activeTextEditor;
+    if (initialEditor) {
+      this.lastTextEditor = initialEditor;
+      this.currentSelection = extractSelection(initialEditor);
+    }
+
+    this.disposables.push(
+      vscode.window.onDidChangeActiveTextEditor((editor) => {
+        if (!editor) {
+          return;
+        }
+        this.lastTextEditor = editor;
+        this.updateSelection(extractSelection(editor));
+      }),
+      vscode.window.onDidChangeTextEditorSelection((event) => {
+        this.lastTextEditor = event.textEditor;
+        this.updateSelection(extractSelection(event.textEditor));
+      }),
+    );
+
+    this.unsubscribes.push(
+      this.acp.onUpdate((event) => this.handleSessionUpdate(event)),
+      this.acp.onPermission((req) => {
+        void this.handlePermissionRequest(req);
+      }),
+    );
+  }
+
+  dispose(): void {
+    for (const unsub of this.unsubscribes) {
+      unsub();
+    }
+    for (const disposable of this.disposables) {
+      disposable.dispose();
+    }
+    for (const tab of this.tabs.values()) {
+      tab.panel.dispose();
+    }
+    this.tabs.clear();
+  }
+
+  async openNewSession(): Promise<void> {
+    const cwd = this.resolveDefaultCwd();
+    const pendingId = `pending-${++this.pendingCounter}`;
+    const tab = this.createTab(pendingId, "New Session", cwd, false, false);
+    tab.shouldFocusComposer = true;
+    this.tabs.set(pendingId, tab);
+
+    try {
+      const created = await this.acp.newSession(cwd);
+      if (tab.disposed) {
+        this.sidebar.discardSession(created.sessionId);
+        return;
+      }
+      this.tabs.delete(pendingId);
+      tab.state.sessionId = created.sessionId;
+      tab.state.configOptions = created.configOptions;
+      tab.state.modes = created.modes;
+      tab.state.currentModeId = created.currentModeId;
+      this.tabs.set(created.sessionId, tab);
+
+      await this.applyDefaultMode(tab);
+
+      if (this.lastFocusedSessionId === pendingId || tab.panel.active) {
+        this.lastFocusedSessionId = created.sessionId;
+      }
+      this.sidebar.markDraft(created.sessionId);
+      if (tab.panel.active) {
+        this.sidebar.setActiveSession(undefined);
+      }
+      this.post(tab, { type: "init", state: tab.state });
+      this.post(tab, { type: "focusComposer" });
+      void this.drainQueue(tab);
+    } catch (err) {
+      if (tab.disposed) {
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      tab.state.error = message;
+      this.post(tab, { type: "init", state: tab.state });
+      this.post(tab, { type: "error", message });
+    }
+  }
+
+  async openExistingSession(
+    sessionId: string,
+    title?: string,
+    cwd?: string,
+  ): Promise<void> {
+    const existing = this.tabs.get(sessionId);
+    if (existing) {
+      existing.panel.reveal(existing.panel.viewColumn ?? vscode.ViewColumn.Active);
+      this.lastFocusedSessionId = sessionId;
+      this.sidebar.setActiveSession(sessionId);
+      this.post(existing, { type: "focusComposer" });
+      return;
+    }
+
+    const sessionCwd = cwd || this.resolveDefaultCwd();
+    const initialTitle =
+      this.sidebar.getCustomTitle(sessionId) ?? (title || "Agy Code");
+    const tab = this.createTab(sessionId, initialTitle, sessionCwd, true, true);
+    tab.shouldFocusComposer = true;
+    this.tabs.set(sessionId, tab);
+
+    try {
+      const loaded = await this.acp.loadSession(sessionId, sessionCwd);
+      if (tab.disposed) {
+        return;
+      }
+      tab.replayMode = false;
+      for (const message of tab.state.messages) {
+        message.streaming = false;
+      }
+      tab.activeAssistantId = undefined;
+
+      if (loaded.configOptions.length > 0) {
+        tab.state.configOptions = loaded.configOptions;
+      }
+      if (loaded.modes.length > 0) {
+        tab.state.modes = loaded.modes;
+      }
+      if (loaded.currentModeId) {
+        tab.state.currentModeId = loaded.currentModeId;
+      }
+      await this.applyDefaultMode(tab);
+      this.sidebar.setActiveSession(sessionId);
+      this.post(tab, { type: "init", state: tab.state });
+      this.post(tab, { type: "focusComposer" });
+      void this.drainQueue(tab);
+    } catch (err) {
+      if (tab.disposed) {
+        return;
+      }
+      tab.replayMode = false;
+      const message = err instanceof Error ? err.message : String(err);
+      tab.state.error = message;
+      this.post(tab, { type: "init", state: tab.state });
+      this.post(tab, { type: "error", message });
+    }
+  }
+
+  async toggleFocus(): Promise<void> {
+    const activeTab = Array.from(this.tabs.values()).find((t) => t.panel.active);
+    if (activeTab) {
+      if (this.lastTextEditor && !this.lastTextEditor.document.isClosed) {
+        await vscode.window.showTextDocument(this.lastTextEditor.document, {
+          viewColumn: this.lastTextEditor.viewColumn,
+          preserveFocus: false,
+        });
+        return;
+      }
+      await vscode.commands.executeCommand("workbench.action.focusFirstEditorGroup");
+      return;
+    }
+
+    const target =
+      (this.lastFocusedSessionId
+        ? this.tabs.get(this.lastFocusedSessionId)
+        : undefined) ?? Array.from(this.tabs.values()).at(-1);
+
+    if (target) {
+      target.panel.reveal(target.panel.viewColumn ?? vscode.ViewColumn.Active);
+      this.post(target, { type: "focusComposer" });
+      return;
+    }
+
+    await this.openNewSession();
+  }
+
+  renameTab(sessionId: string, title: string): void {
+    const tab = this.tabs.get(sessionId);
+    if (!tab || !title) {
+      return;
+    }
+    tab.state.title = title;
+    tab.panel.title = title;
+    this.post(tab, { type: "state", state: tab.state });
+  }
+
+  closeTab(sessionId: string): void {
+    const tab = this.tabs.get(sessionId);
+    tab?.panel.dispose();
+  }
+
+  private async applyDefaultMode(tab: ChatTab): Promise<void> {
+    const defaultMode =
+      vscode.workspace.getConfiguration("agyCode").get<string>("defaultMode") ||
+      "auto";
+    if (
+      defaultMode === tab.state.currentModeId ||
+      !tab.state.modes.some((mode) => mode.id === defaultMode)
+    ) {
+      return;
+    }
+    const previousMode = tab.state.currentModeId;
+    try {
+      await this.acp.setMode(tab.state.sessionId, defaultMode);
+      tab.state.currentModeId = defaultMode;
+      tab.state.configOptions = tab.state.configOptions.map((opt) =>
+        opt.id === "mode" || opt.category === "mode"
+          ? { ...opt, currentValue: defaultMode }
+          : opt,
+      );
+    } catch {
+      tab.state.currentModeId = previousMode;
+    }
+  }
+
+  private resolveDefaultCwd(): string {
+    const workspaceCwd = getWorkspaceCwd();
+    if (workspaceCwd) {
+      return workspaceCwd;
+    }
+    const activeFile = vscode.window.activeTextEditor?.document.uri.fsPath;
+    if (activeFile) {
+      return dirname(activeFile);
+    }
+    return homedir();
+  }
+
+  private createTab(
+    sessionId: string,
+    title: string,
+    cwd: string,
+    replayMode: boolean,
+    persisted: boolean,
+  ): ChatTab {
+    const panel = vscode.window.createWebviewPanel(
+      "agyCode.chat",
+      title,
+      vscode.ViewColumn.Active,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [
+          vscode.Uri.joinPath(this.extensionUri, "dist", "webview"),
+          vscode.Uri.joinPath(this.extensionUri, "media"),
+        ],
+      },
+    );
+    panel.iconPath = {
+      light: vscode.Uri.joinPath(this.extensionUri, "media", "agy-tab-light.svg"),
+      dark: vscode.Uri.joinPath(this.extensionUri, "media", "agy-tab-dark.svg"),
+    };
+    panel.webview.html = buildWebviewHtml(
+      panel.webview,
+      this.extensionUri,
+      "chat",
+      title,
+    );
+
+    const tab: ChatTab = {
+      panel,
+      state: {
+        sessionId,
+        title,
+        cwd,
+        messages: [],
+        queued: [],
+        running: false,
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+        commands: [],
+        selection: this.currentSelection ?? undefined,
+      },
+      ready: false,
+      disposed: false,
+      shouldFocusComposer: false,
+      replayMode,
+      persisted,
+      turnToken: 0,
+      pendingPermissions: new Map(),
+    };
+
+    this.lastFocusedSessionId = sessionId;
+
+    panel.webview.onDidReceiveMessage((msg: ChatToHostMessage) => {
+      void this.handleWebviewMessage(tab, msg);
+    });
+
+    panel.onDidChangeViewState((event) => {
+      if (event.webviewPanel.active) {
+        this.lastFocusedSessionId = tab.state.sessionId;
+        if (tab.persisted && !tab.state.sessionId.startsWith("pending-")) {
+          this.sidebar.setActiveSession(tab.state.sessionId);
+        } else {
+          this.sidebar.setActiveSession(undefined);
+        }
+      }
+    });
+
+    panel.onDidDispose(() => {
+      tab.disposed = true;
+      for (const resolvePerm of tab.pendingPermissions.values()) {
+        resolvePerm({ outcome: "cancelled" });
+      }
+      tab.pendingPermissions.clear();
+      this.tabs.delete(tab.state.sessionId);
+      if (this.lastFocusedSessionId === tab.state.sessionId) {
+        this.lastFocusedSessionId = undefined;
+      }
+      this.sidebar.setRunning(tab.state.sessionId, false);
+      if (!tab.persisted && !tab.state.sessionId.startsWith("pending-")) {
+        this.sidebar.discardSession(tab.state.sessionId);
+      }
+      const nextActive = Array.from(this.tabs.values()).find((t) => t.panel.active);
+      this.sidebar.setActiveSession(
+        nextActive?.persisted ? nextActive.state.sessionId : undefined,
+      );
+    });
+
+    return tab;
+  }
+
+  private post(tab: ChatTab, message: HostToChatMessage): void {
+    if (tab.disposed || !tab.ready) {
+      return;
+    }
+    void tab.panel.webview.postMessage(message);
+  }
+
+  private updateSelection(selection: SelectionContext | null): void {
+    this.currentSelection = selection;
+    for (const tab of this.tabs.values()) {
+      tab.state.selection = selection ?? undefined;
+      this.post(tab, { type: "selectionChanged", selection });
+    }
+  }
+
+  private async handleWebviewMessage(
+    tab: ChatTab,
+    msg: ChatToHostMessage,
+  ): Promise<void> {
+    switch (msg.type) {
+      case "ready":
+        tab.ready = true;
+        this.post(tab, { type: "init", state: tab.state });
+        if (tab.shouldFocusComposer) {
+          tab.shouldFocusComposer = false;
+          this.post(tab, { type: "focusComposer" });
+        }
+        return;
+      case "send":
+        await this.handleSend(tab, msg.text, msg.attachments, msg.selection);
+        return;
+      case "cancel":
+        this.handleCancel(tab);
+        return;
+      case "setConfig":
+        await this.handleSetConfig(tab, msg.configId, msg.value);
+        return;
+      case "setMode":
+        await this.handleSetMode(tab, msg.modeId);
+        return;
+      case "resolvePermission":
+        this.handleResolvePermission(
+          tab,
+          msg.requestId,
+          msg.optionId,
+          msg.cancelled,
+        );
+        return;
+      case "pickFiles":
+        await this.handlePickFiles(tab, false);
+        return;
+      case "pickImages":
+        await this.handlePickFiles(tab, true);
+        return;
+      case "openFile":
+        await this.handleOpenFile(tab, msg.path, msg.line);
+        return;
+      case "openDiff":
+        await this.handleOpenDiff(msg.diff);
+        return;
+      case "newSession":
+        await this.openNewSession();
+        return;
+      case "copyText":
+        await vscode.env.clipboard.writeText(msg.text);
+        return;
+      case "dismissSelection":
+        tab.state.selection = undefined;
+        this.post(tab, { type: "selectionChanged", selection: null });
+        return;
+      case "removeQueued":
+        this.handleRemoveQueued(tab, msg.id);
+        return;
+      case "loadModal":
+        await this.handleLoadModal(tab, msg.kind);
+        return;
+      case "addPermissionRule":
+        await this.runModalTask(tab, "permissions", async () => ({
+          kind: "permissions",
+          permissions: await addPermissionRule(
+            DEFAULT_SETTINGS_PATH,
+            msg.bucket,
+            msg.rule,
+          ),
+        }));
+        return;
+      case "removePermissionRule":
+        await this.runModalTask(tab, "permissions", async () => ({
+          kind: "permissions",
+          permissions: await removePermissionRule(
+            DEFAULT_SETTINGS_PATH,
+            msg.bucket,
+            msg.rule,
+          ),
+        }));
+        return;
+      case "setPermissionFlag":
+        await this.runModalTask(tab, "permissions", async () => ({
+          kind: "permissions",
+          permissions: await setPermissionFlag(
+            DEFAULT_SETTINGS_PATH,
+            msg.flag,
+            msg.value,
+          ),
+        }));
+        return;
+      case "toggleMcp":
+        await this.runModalTask(tab, "mcp", async () => ({
+          kind: "mcp",
+          servers: await toggleMcpServer(msg.name, msg.enabled, this.output),
+          configPath: DEFAULT_MCP_CONFIG_PATH,
+        }));
+        return;
+      case "addMcp":
+        await this.runModalTask(tab, "mcp", async () => ({
+          kind: "mcp",
+          servers: await addMcpServer(
+            msg.name,
+            msg.transport,
+            msg.target,
+            msg.args,
+            this.output,
+          ),
+          configPath: DEFAULT_MCP_CONFIG_PATH,
+        }));
+        return;
+      case "removeMcp":
+        await this.runModalTask(tab, "mcp", async () => ({
+          kind: "mcp",
+          servers: await removeMcpServer(msg.name, this.output),
+          configPath: DEFAULT_MCP_CONFIG_PATH,
+        }));
+        return;
+      case "togglePlugin":
+        await this.runModalTask(tab, "plugins", async () => ({
+          kind: "plugins",
+          plugins: await togglePlugin(msg.name, msg.enabled, this.output),
+        }));
+        return;
+      case "updateSetting":
+        await this.runModalTask(tab, "settings", async () => ({
+          kind: "settings",
+          settings: await updateExtensionSetting(msg.key, msg.value),
+          settingsPath: DEFAULT_SETTINGS_PATH,
+          mcpConfigPath: DEFAULT_MCP_CONFIG_PATH,
+        }));
+        return;
+      case "openVsCodeSettings":
+        await vscode.commands.executeCommand(
+          "workbench.action.openSettings",
+          "@ext:boymep.agy-code",
+        );
+        return;
+      case "restartServer":
+        try {
+          await this.onRestartServer?.();
+        } catch (err) {
+          this.post(tab, {
+            type: "error",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+    }
+  }
+
+  private async runModalTask(
+    tab: ChatTab,
+    kind: LoadableModalKind,
+    loader: () => Promise<ModalData>,
+  ): Promise<void> {
+    try {
+      const data = await loader();
+      this.post(tab, { type: "modalData", data });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post(tab, { type: "modalError", kind, message });
+    }
+  }
+
+  private async handleLoadModal(
+    tab: ChatTab,
+    kind: LoadableModalKind,
+  ): Promise<void> {
+    await this.runModalTask(tab, kind, async () => {
+      switch (kind) {
+        case "permissions":
+          return {
+            kind: "permissions",
+            permissions: await readPermissionsConfig(DEFAULT_SETTINGS_PATH),
+          };
+        case "mcp":
+          return {
+            kind: "mcp",
+            servers: await listMcpServers(this.output),
+            configPath: DEFAULT_MCP_CONFIG_PATH,
+          };
+        case "plugins":
+          return {
+            kind: "plugins",
+            plugins: await listPlugins(this.output),
+          };
+        case "usage":
+          return {
+            kind: "usage",
+            groups: await fetchQuota(this.output),
+          };
+        case "settings":
+          return {
+            kind: "settings",
+            settings: readExtensionSettings(),
+            settingsPath: DEFAULT_SETTINGS_PATH,
+            mcpConfigPath: DEFAULT_MCP_CONFIG_PATH,
+          };
+      }
+    });
+  }
+
+  private handleRemoveQueued(tab: ChatTab, id: string): void {
+    const next = tab.state.queued.filter((entry) => entry.id !== id);
+    if (next.length === tab.state.queued.length) {
+      return;
+    }
+    tab.state.queued = next;
+    this.post(tab, { type: "state", state: tab.state });
+  }
+
+  private async handleSend(
+    tab: ChatTab,
+    text: string,
+    attachments: Attachment[],
+    selection?: SelectionContext,
+  ): Promise<void> {
+    if (tab.replayMode || tab.state.sessionId.startsWith("pending-")) {
+      tab.state.queued.push({
+        id: randomUUID(),
+        text,
+        attachments,
+        selection,
+      });
+      this.post(tab, { type: "state", state: tab.state });
+      return;
+    }
+    await this.runPrompt(tab, text, attachments, selection);
+  }
+
+  private async drainQueue(tab: ChatTab): Promise<void> {
+    if (
+      tab.disposed ||
+      tab.state.running ||
+      tab.replayMode ||
+      tab.state.sessionId.startsWith("pending-") ||
+      tab.state.queued.length === 0
+    ) {
+      return;
+    }
+    const next = tab.state.queued.shift();
+    if (!next) {
+      return;
+    }
+    await this.runPrompt(tab, next.text, next.attachments, next.selection);
+  }
+
+  private shouldMaskSensitive(): boolean {
+    return vscode.workspace
+      .getConfiguration("agyCode")
+      .get<boolean>("maskSensitiveData", false);
+  }
+
+  private async buildPromptBlocks(
+    text: string,
+    attachments: Attachment[],
+    selection: SelectionContext | undefined,
+    maskSensitive: boolean,
+  ): Promise<{ blocks: ContentBlock[]; maskedCategories: string[] }> {
+    const blocks: ContentBlock[] = [];
+    const extraNotes: string[] = [];
+    const categories = new Set<string>();
+
+    const applyMask = (raw: string): string => {
+      if (!maskSensitive) {
+        return raw;
+      }
+      const res = maskSensitiveText(raw);
+      for (const category of res.categories) {
+        categories.add(category);
+      }
+      return res.text;
+    };
+
+    if (selection) {
+      const selText = applyMask(selection.text);
+      blocks.push({
+        type: "resource",
+        resource: {
+          uri: vscode.Uri.file(selection.filePath).toString(),
+          mimeType: "text/plain",
+          text: `Lines ${selection.startLine}-${selection.endLine} of ${selection.filePath}:\n${selText}`,
+        },
+      });
+    }
+
+    for (const att of attachments) {
+      if (att.kind === "image") {
+        let base64 = att.content ? stripDataUrlPrefix(att.content) : undefined;
+        if (!base64 && att.path) {
+          try {
+            const buf = await readFile(att.path);
+            base64 = buf.toString("base64");
+          } catch {
+            extraNotes.push(`[Image unreadable: ${att.path}]`);
+          }
+        }
+        if (base64) {
+          blocks.push({
+            type: "image",
+            data: base64,
+            mimeType: att.mimeType || "image/png",
+          });
+        }
+        continue;
+      }
+
+      let fileText = att.content;
+      if (fileText === undefined && att.path) {
+        try {
+          const info = await stat(att.path);
+          if (info.size <= MAX_TEXT_FILE_BYTES) {
+            const buf = await readFile(att.path);
+            if (!isBinaryBuffer(buf)) {
+              fileText = buf.toString("utf8");
+            }
+          }
+        } catch {
+          extraNotes.push(`[File unreadable: ${att.path}]`);
+        }
+      }
+
+      if (fileText !== undefined) {
+        const uri = att.path
+          ? vscode.Uri.file(att.path).toString()
+          : `file:///${encodeURIComponent(att.name)}`;
+        blocks.push({
+          type: "resource",
+          resource: {
+            uri,
+            mimeType: att.mimeType || "text/plain",
+            text: applyMask(fileText),
+          },
+        });
+      } else {
+        extraNotes.push(`[Attached binary file: ${att.path ?? att.name}]`);
+      }
+    }
+
+    const maskedText = applyMask(text);
+    const combinedText = [maskedText, ...extraNotes].filter(Boolean).join("\n\n");
+    if (combinedText || blocks.length === 0) {
+      blocks.push({ type: "text", text: combinedText });
+    }
+
+    return {
+      blocks,
+      maskedCategories: Array.from(categories).sort(),
+    };
+  }
+
+  private async runPrompt(
+    tab: ChatTab,
+    text: string,
+    attachments: Attachment[],
+    selection?: SelectionContext,
+  ): Promise<void> {
+    const token = ++tab.turnToken;
+    if (tab.activeAssistantId) {
+      const prevIndex = tab.state.messages.findIndex(
+        (m) => m.id === tab.activeAssistantId,
+      );
+      if (prevIndex >= 0) {
+        const prev = tab.state.messages[prevIndex];
+        prev.streaming = false;
+        const hasContent =
+          Boolean(prev.text) ||
+          Boolean(prev.thoughts) ||
+          Boolean(prev.tools && prev.tools.length > 0);
+        if (!hasContent) {
+          tab.state.messages.splice(prevIndex, 1);
+        }
+      }
+    }
+    const maskSensitive = this.shouldMaskSensitive();
+    const initialMask = maskSensitive
+      ? maskSensitiveText(text)
+      : { text, categories: [], count: 0 };
+    const displayText = initialMask.text;
+    const displaySelection =
+      selection && maskSensitive
+        ? { ...selection, text: maskSensitiveText(selection.text).text }
+        : selection;
+    const displayAttachments =
+      attachments.length > 0
+        ? attachments.map((att) =>
+            att.kind === "file" && att.content && maskSensitive
+              ? { ...att, content: maskSensitiveText(att.content).text }
+              : att,
+          )
+        : undefined;
+    const now = Date.now();
+    const userMessage: ChatMessage = {
+      id: randomUUID(),
+      role: "user",
+      text: displayText,
+      attachments: displayAttachments,
+      selection: displaySelection,
+      masked:
+        initialMask.categories.length > 0 ? initialMask.categories : undefined,
+      timestamp: now,
+    };
+    const assistantMessage: ChatMessage = {
+      id: randomUUID(),
+      role: "assistant",
+      text: "",
+      timestamp: now,
+      streaming: true,
+    };
+
+    tab.state.messages.push(userMessage, assistantMessage);
+    tab.activeAssistantId = assistantMessage.id;
+    tab.state.running = true;
+    tab.state.error = undefined;
+
+    let titleUpdated = false;
+    if (
+      (tab.state.title === "New Session" || tab.state.title === "Untitled") &&
+      !this.sidebar.getCustomTitle(tab.state.sessionId)
+    ) {
+      const nextTitle = deriveTitle(
+        displayText || attachments[0]?.name || "Session",
+      );
+      tab.state.title = nextTitle;
+      tab.panel.title = nextTitle;
+      titleUpdated = true;
+    }
+
+    if (!tab.persisted) {
+      tab.persisted = true;
+      this.sidebar.upsertSession({
+        sessionId: tab.state.sessionId,
+        cwd: tab.state.cwd,
+        title: tab.state.title,
+        updatedAt: new Date().toISOString(),
+      });
+      if (tab.panel.active) {
+        this.sidebar.setActiveSession(tab.state.sessionId);
+      }
+    } else if (titleUpdated) {
+      this.sidebar.updateSessionTitle(tab.state.sessionId, tab.state.title);
+    }
+
+    this.sidebar.setRunning(tab.state.sessionId, true);
+
+    try {
+      const { blocks, maskedCategories } = await this.buildPromptBlocks(
+        text,
+        attachments,
+        selection,
+        maskSensitive,
+      );
+      if (tab.disposed || tab.turnToken !== token) {
+        return;
+      }
+      userMessage.masked =
+        maskedCategories.length > 0 ? maskedCategories : undefined;
+      this.post(tab, { type: "state", state: tab.state });
+      const res = await this.acp.prompt(tab.state.sessionId, blocks);
+      if (tab.disposed || tab.turnToken !== token) {
+        return;
+      }
+      assistantMessage.streaming = false;
+      tab.state.running = false;
+      tab.activeAssistantId = undefined;
+      this.sidebar.setRunning(tab.state.sessionId, false);
+      this.sidebar.touchSession(tab.state.sessionId);
+      this.post(tab, {
+        type: "turnDone",
+        messageId: assistantMessage.id,
+        stopReason: res.stopReason,
+      });
+      void this.drainQueue(tab);
+    } catch (err) {
+      if (tab.disposed || tab.turnToken !== token) {
+        return;
+      }
+      assistantMessage.streaming = false;
+      tab.state.running = false;
+      tab.activeAssistantId = undefined;
+      this.sidebar.setRunning(tab.state.sessionId, false);
+      const message = err instanceof Error ? err.message : String(err);
+      tab.state.error = message;
+      this.post(tab, { type: "error", message });
+      this.post(tab, { type: "turnDone", messageId: assistantMessage.id });
+      void this.drainQueue(tab);
+    }
+  }
+
+  private handleCancel(tab: ChatTab): void {
+    tab.turnToken += 1;
+    for (const [requestId, resolvePerm] of tab.pendingPermissions) {
+      resolvePerm({ outcome: "cancelled" });
+      this.post(tab, { type: "permissionResolved", requestId });
+    }
+    tab.pendingPermissions.clear();
+    tab.state.pendingPermission = undefined;
+    if (!tab.state.sessionId.startsWith("pending-")) {
+      this.acp.cancel(tab.state.sessionId);
+    }
+    const activeId = tab.activeAssistantId;
+    for (const msg of tab.state.messages) {
+      if (msg.streaming) {
+        msg.streaming = false;
+      }
+    }
+    tab.activeAssistantId = undefined;
+    tab.state.running = false;
+    this.sidebar.setRunning(tab.state.sessionId, false);
+    this.post(tab, {
+      type: "turnDone",
+      messageId: activeId,
+      stopReason: "cancelled",
+    });
+    this.post(tab, { type: "state", state: tab.state });
+  }
+
+  private async handleSetConfig(
+    tab: ChatTab,
+    configId: string,
+    value: string,
+  ): Promise<void> {
+    if (tab.state.sessionId.startsWith("pending-")) {
+      return;
+    }
+    try {
+      const updated = await this.acp.setConfigOption(
+        tab.state.sessionId,
+        configId,
+        value,
+      );
+      if (updated.length > 0) {
+        tab.state.configOptions = updated;
+      } else {
+        tab.state.configOptions = tab.state.configOptions.map((opt) =>
+          opt.id === configId ? { ...opt, currentValue: value } : opt,
+        );
+      }
+      this.post(tab, {
+        type: "configUpdated",
+        configOptions: tab.state.configOptions,
+      });
+    } catch (err) {
+      this.post(tab, {
+        type: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleSetMode(tab: ChatTab, modeId: string): Promise<void> {
+    if (tab.state.sessionId.startsWith("pending-")) {
+      return;
+    }
+    try {
+      await this.acp.setMode(tab.state.sessionId, modeId);
+      tab.state.currentModeId = modeId;
+      this.post(tab, {
+        type: "configUpdated",
+        configOptions: tab.state.configOptions,
+        modes: tab.state.modes,
+        currentModeId: modeId,
+      });
+    } catch (err) {
+      this.post(tab, {
+        type: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private handleResolvePermission(
+    tab: ChatTab,
+    requestId: string,
+    optionId?: string,
+    cancelled?: boolean,
+  ): void {
+    const resolvePerm = tab.pendingPermissions.get(requestId);
+    if (!resolvePerm) {
+      return;
+    }
+    tab.pendingPermissions.delete(requestId);
+    if (tab.state.pendingPermission?.requestId === requestId) {
+      tab.state.pendingPermission = undefined;
+    }
+    const outcome: PermissionOutcome =
+      cancelled || !optionId
+        ? { outcome: "cancelled" }
+        : { outcome: "selected", optionId };
+    resolvePerm(outcome);
+    this.post(tab, { type: "permissionResolved", requestId });
+  }
+
+  private async handlePickFiles(tab: ChatTab, imagesOnly: boolean): Promise<void> {
+    const uris = await vscode.window.showOpenDialog({
+      canSelectMany: true,
+      canSelectFiles: true,
+      canSelectFolders: false,
+      filters: imagesOnly
+        ? { Images: ["png", "jpg", "jpeg", "gif", "webp"] }
+        : undefined,
+    });
+    if (!uris || uris.length === 0) {
+      return;
+    }
+
+    const attachments: Attachment[] = [];
+    for (const uri of uris) {
+      const filePath = uri.fsPath;
+      const name = basename(filePath);
+      const ext = extname(filePath).toLowerCase();
+      const imageMime = IMAGE_MIME[ext];
+
+      try {
+        const info = await stat(filePath);
+        if (imageMime || imagesOnly) {
+          const buf = await readFile(filePath);
+          attachments.push({
+            id: randomUUID(),
+            name,
+            path: filePath,
+            mimeType: imageMime ?? "image/png",
+            kind: "image",
+            content: buf.toString("base64"),
+            size: info.size,
+          });
+          continue;
+        }
+
+        let content: string | undefined;
+        let mimeType = "application/octet-stream";
+        if (info.size <= MAX_TEXT_FILE_BYTES) {
+          const buf = await readFile(filePath);
+          if (!isBinaryBuffer(buf)) {
+            content = buf.toString("utf8");
+            mimeType = "text/plain";
+          }
+        }
+        attachments.push({
+          id: randomUUID(),
+          name,
+          path: filePath,
+          mimeType,
+          kind: "file",
+          content,
+          size: info.size,
+        });
+      } catch (err) {
+        this.post(tab, {
+          type: "error",
+          message: `Failed to read ${name}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        });
+      }
+    }
+
+    if (attachments.length > 0) {
+      this.post(tab, { type: "attachmentAdded", attachments });
+    }
+  }
+
+  private async handleOpenFile(
+    tab: ChatTab,
+    filePath: string,
+    line?: number,
+  ): Promise<void> {
+    const expanded = expandHome(filePath);
+    const resolved = isAbsolute(expanded)
+      ? expanded
+      : resolve(tab.state.cwd, expanded);
+    try {
+      const uri = vscode.Uri.file(resolved);
+      const doc = await vscode.workspace.openTextDocument(uri);
+      const lineIndex = line && line > 0 ? line - 1 : 0;
+      const selection = line
+        ? new vscode.Range(lineIndex, 0, lineIndex, 0)
+        : undefined;
+      await vscode.window.showTextDocument(doc, {
+        preview: false,
+        selection,
+      });
+    } catch (err) {
+      this.post(tab, {
+        type: "error",
+        message: `Could not open ${resolved}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      });
+    }
+  }
+
+  private async handleOpenDiff(diff: ToolDiff): Promise<void> {
+    const fileName = basename(diff.path) || diff.path;
+    const leftUri = this.diffProvider.register(
+      fileName,
+      "before",
+      diff.oldText ?? "",
+    );
+    const rightUri = this.diffProvider.register(fileName, "after", diff.newText);
+    await vscode.commands.executeCommand(
+      "vscode.diff",
+      leftUri,
+      rightUri,
+      `${fileName} (Agy Code Diff)`,
+    );
+  }
+
+  private async handlePermissionRequest(req: AcpPermissionRequest): Promise<void> {
+    const tab = this.tabs.get(req.sessionId);
+    if (!tab || tab.disposed) {
+      req.resolve({ outcome: "cancelled" });
+      return;
+    }
+
+    let decision: "allow" | "deny" | "ask" = "ask";
+    try {
+      const config = await readPermissionsConfig(DEFAULT_SETTINGS_PATH);
+      decision = evaluatePermission(req.title, req.detail, config);
+    } catch {
+      decision = "ask";
+    }
+
+    if (tab.disposed) {
+      req.resolve({ outcome: "cancelled" });
+      return;
+    }
+
+    if (decision === "allow") {
+      const option = pickAllowOption(req.options);
+      if (option) {
+        req.resolve({ outcome: "selected", optionId: option.optionId });
+        return;
+      }
+    }
+
+    if (decision === "deny") {
+      req.resolve({ outcome: "cancelled" });
+      return;
+    }
+
+    tab.pendingPermissions.set(req.requestId, req.resolve);
+    tab.state.pendingPermission = {
+      requestId: req.requestId,
+      sessionId: req.sessionId,
+      toolCallId: req.toolCallId,
+      title: req.title,
+      detail: formatPermissionDetail(req.detail),
+      options: req.options,
+    };
+    this.post(tab, {
+      type: "permissionRequest",
+      prompt: tab.state.pendingPermission,
+    });
+  }
+
+  private handleSessionUpdate(event: AcpSessionUpdateEvent): void {
+    const tab = this.tabs.get(event.sessionId);
+    if (!tab || tab.disposed) {
+      return;
+    }
+    const update = event.update;
+    const kind = asString(update.sessionUpdate);
+    if (!kind) {
+      return;
+    }
+
+    switch (kind) {
+      case "user_message_chunk": {
+        const delta = extractUpdateText(update);
+        if (!delta) {
+          return;
+        }
+        tab.activeAssistantId = undefined;
+        const last = tab.state.messages.at(-1);
+        if (last && last.role === "user") {
+          last.text += delta;
+        } else {
+          tab.state.messages.push({
+            id: randomUUID(),
+            role: "user",
+            text: delta,
+            timestamp: Date.now(),
+          });
+        }
+        return;
+      }
+      case "agent_message_chunk": {
+        const delta = extractUpdateText(update);
+        if (!delta) {
+          return;
+        }
+        const msg = this.ensureAssistantMessage(tab);
+        msg.text += delta;
+        if (!tab.replayMode) {
+          this.post(tab, { type: "streamDelta", messageId: msg.id, delta });
+        }
+        return;
+      }
+      case "agent_thought_chunk": {
+        const delta = extractUpdateText(update);
+        if (!delta) {
+          return;
+        }
+        const msg = this.ensureAssistantMessage(tab);
+        msg.thoughts = (msg.thoughts ?? "") + delta;
+        if (!tab.replayMode) {
+          this.post(tab, { type: "thoughtDelta", messageId: msg.id, delta });
+        }
+        return;
+      }
+      case "tool_call":
+      case "tool_call_update": {
+        const msg = this.ensureAssistantMessage(tab);
+        const tool = this.upsertToolCall(msg, update, kind === "tool_call_update");
+        if (!tab.replayMode) {
+          this.post(tab, { type: "toolUpdate", messageId: msg.id, tool });
+        }
+        return;
+      }
+      case "available_commands_update": {
+        const commands = parseSlashCommands(update.availableCommands);
+        tab.state.commands = commands;
+        if (!tab.replayMode) {
+          this.post(tab, { type: "commandsUpdated", commands });
+        }
+        return;
+      }
+      case "current_mode_update": {
+        const modeId =
+          asString(update.currentModeId) ?? asString(update.modeId);
+        if (!modeId) {
+          return;
+        }
+        tab.state.currentModeId = modeId;
+        if (!tab.replayMode) {
+          this.post(tab, {
+            type: "configUpdated",
+            configOptions: tab.state.configOptions,
+            modes: tab.state.modes,
+            currentModeId: modeId,
+          });
+        }
+        return;
+      }
+      case "config_option_update": {
+        const configOptions = normalizeConfigOptions(update.configOptions);
+        tab.state.configOptions = configOptions;
+        if (!tab.replayMode) {
+          this.post(tab, { type: "configUpdated", configOptions });
+        }
+        return;
+      }
+      case "usage_update": {
+        const used = asNumber(update.used) ?? 0;
+        const size = asNumber(update.size) ?? 0;
+        const cost =
+          update.cost && typeof update.cost === "object"
+            ? (update.cost as Record<string, unknown>)
+            : undefined;
+        const usage: Usage = {
+          used,
+          size,
+          costAmount: asNumber(cost?.amount),
+          costCurrency: asString(cost?.currency),
+        };
+        tab.state.usage = usage;
+        if (!tab.replayMode) {
+          this.post(tab, { type: "usageUpdated", usage });
+        }
+        return;
+      }
+      case "session_info_update": {
+        const title = asString(update.title);
+        if (title && !this.sidebar.getCustomTitle(event.sessionId)) {
+          tab.state.title = title;
+          tab.panel.title = title;
+          this.sidebar.updateSessionTitle(event.sessionId, title);
+        } else if (asString(update.updatedAt)) {
+          this.sidebar.touchSession(event.sessionId);
+        }
+        return;
+      }
+    }
+  }
+
+  private ensureAssistantMessage(tab: ChatTab): ChatMessage {
+    if (tab.activeAssistantId) {
+      const active = tab.state.messages.find(
+        (m) => m.id === tab.activeAssistantId,
+      );
+      if (active) {
+        return active;
+      }
+    }
+    const last = tab.state.messages.at(-1);
+    if (last && last.role === "assistant" && (tab.replayMode || last.streaming)) {
+      tab.activeAssistantId = last.id;
+      return last;
+    }
+    const msg: ChatMessage = {
+      id: randomUUID(),
+      role: "assistant",
+      text: "",
+      timestamp: Date.now(),
+      streaming: !tab.replayMode,
+    };
+    tab.state.messages.push(msg);
+    tab.activeAssistantId = msg.id;
+    return msg;
+  }
+
+  private upsertToolCall(
+    msg: ChatMessage,
+    update: Record<string, unknown>,
+    isPatch: boolean,
+  ): ToolCall {
+    if (!msg.tools) {
+      msg.tools = [];
+    }
+    const id =
+      asString(update.toolCallId) ?? asString(update.id) ?? randomUUID();
+    const existing = msg.tools.find((t) => t.id === id);
+    const parsedContent = parseToolContent(update.content);
+    const locations = parseLocations(update.locations);
+    const rawInput = formatPayload(update.rawInput);
+    const rawOutput = formatPayload(update.rawOutput) ?? parsedContent.text;
+
+    if (existing) {
+      const title = asString(update.title);
+      if (title) {
+        existing.title = title;
+      }
+      const kind = asString(update.kind);
+      if (kind) {
+        existing.kind = kind;
+      }
+      if (update.status !== undefined) {
+        existing.status = normalizeToolStatus(update.status);
+      }
+      if (rawInput !== undefined) {
+        existing.input = rawInput;
+      }
+      if (rawOutput !== undefined) {
+        existing.output = rawOutput;
+      }
+      if (locations) {
+        existing.locations = locations;
+      }
+      if (parsedContent.diff) {
+        existing.diff = parsedContent.diff;
+      }
+      return { ...existing };
+    }
+
+    const tool: ToolCall = {
+      id,
+      title: asString(update.title) ?? asString(update.kind) ?? "Tool",
+      kind: asString(update.kind),
+      status: isPatch
+        ? normalizeToolStatus(update.status)
+        : normalizeToolStatus(update.status ?? "pending"),
+      input: rawInput,
+      output: rawOutput,
+      locations,
+      diff: parsedContent.diff,
+    };
+    msg.tools.push(tool);
+    return { ...tool };
+  }
+}

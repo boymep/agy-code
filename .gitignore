@@ -1,0 +1,8 @@
+node_modules/
+webview/node_modules/
+dist/
+*.vsix
+.DS_Store
+test-results/
+playwright-report/
+.scratch/

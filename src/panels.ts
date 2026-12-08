@@ -1,0 +1,384 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { promisify } from "node:util";
+import * as vscode from "vscode";
+import {
+  buildAgyEnv,
+  DEFAULT_NO_PROXY,
+  expandHome,
+  resolveAgyBinary,
+} from "./proxy";
+import type {
+  ExtensionSettings,
+  McpServer,
+  PermissionRuleBucket,
+  PermissionsConfig,
+  PluginEntry,
+} from "./types";
+
+const execFileAsync = promisify(execFile);
+
+const CLI_TIMEOUT_MS = 15_000;
+const CLI_MAX_BUFFER = 1024 * 1024;
+
+export const DEFAULT_SETTINGS_PATH = expandHome(
+  "~/.gemini/antigravity-cli/settings.json",
+);
+export const DEFAULT_MCP_CONFIG_PATH = expandHome(
+  "~/.gemini/config/mcp_config.json",
+);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function toStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter((entry): entry is string => typeof entry === "string");
+}
+
+function toPermissionsConfig(
+  raw: Record<string, unknown>,
+  settingsPath: string,
+): PermissionsConfig {
+  const perms = isRecord(raw.permissions) ? raw.permissions : undefined;
+  return {
+    allow: toStringArray(perms?.allow),
+    ask: toStringArray(perms?.ask),
+    deny: toStringArray(perms?.deny),
+    allowNonWorkspaceAccess: Boolean(raw.allowNonWorkspaceAccess),
+    enableTerminalSandbox: Boolean(raw.enableTerminalSandbox),
+    settingsPath,
+  };
+}
+
+async function readRawSettings(
+  settingsPath: string,
+): Promise<Record<string, unknown>> {
+  let content: string;
+  try {
+    content = await readFile(settingsPath, "utf8");
+  } catch (err) {
+    if (
+      err &&
+      typeof err === "object" &&
+      "code" in err &&
+      err.code === "ENOENT"
+    ) {
+      return {};
+    }
+    throw err;
+  }
+
+  const trimmed = content.trim();
+  if (!trimmed) {
+    return {};
+  }
+
+  const parsed: unknown = JSON.parse(trimmed);
+  if (!isRecord(parsed)) {
+    throw new Error(`Expected JSON object in ${settingsPath}`);
+  }
+  return parsed;
+}
+
+async function writeRawSettings(
+  settingsPath: string,
+  data: Record<string, unknown>,
+): Promise<void> {
+  await mkdir(dirname(settingsPath), { recursive: true });
+  const tmpPath = `${settingsPath}.${randomUUID()}.tmp`;
+  const payload = `${JSON.stringify(data, null, 2)}\n`;
+  try {
+    await writeFile(tmpPath, payload, "utf8");
+    await rename(tmpPath, settingsPath);
+  } catch (err) {
+    try {
+      await unlink(tmpPath);
+    } catch {
+      return Promise.reject(err);
+    }
+    throw err;
+  }
+}
+
+export function parseMcpListOutput(raw: string): McpServer[] {
+  const servers: McpServer[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    if (
+      /^NAME\s+TYPE\s+STATUS(?:\s|$)/i.test(line) ||
+      /^no\s+mcp\s+servers\b/i.test(line)
+    ) {
+      continue;
+    }
+    const match = line.match(/^(\S+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$/);
+    if (!match) {
+      continue;
+    }
+    const [, name, type, rawStatus, rawTarget] = match;
+    const status = rawStatus.toLowerCase();
+    if (status !== "enabled" && status !== "disabled") {
+      continue;
+    }
+    servers.push({
+      name,
+      type,
+      enabled: status === "enabled",
+      target: (rawTarget ?? "").trim(),
+    });
+  }
+  return servers;
+}
+
+function parseJsonArray(raw: string): unknown[] | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    for (
+      let start = trimmed.indexOf("[");
+      start >= 0;
+      start = trimmed.indexOf("[", start + 1)
+    ) {
+      if (!/^\[\s*(?:\]|\{)/.test(trimmed.slice(start, start + 16))) {
+        continue;
+      }
+      for (
+        let end = trimmed.lastIndexOf("]");
+        end > start;
+        end = trimmed.lastIndexOf("]", end - 1)
+      ) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed.slice(start, end + 1));
+          if (Array.isArray(parsed)) {
+            return parsed;
+          }
+        } catch {
+          continue;
+        }
+      }
+    }
+    return undefined;
+  }
+}
+
+export function parsePluginListOutput(raw: string): PluginEntry[] {
+  const parsed = parseJsonArray(raw);
+  if (!parsed) {
+    return [];
+  }
+
+  const plugins: PluginEntry[] = [];
+  for (const entry of parsed) {
+    if (!isRecord(entry) || typeof entry.name !== "string" || !entry.name) {
+      continue;
+    }
+    const plugin: PluginEntry = {
+      name: entry.name,
+      enabled: Boolean(entry.enabled),
+    };
+    if (typeof entry.displayName === "string" && entry.displayName) {
+      plugin.displayName = entry.displayName;
+    }
+    if (typeof entry.version === "string" && entry.version) {
+      plugin.version = entry.version;
+    }
+    if (typeof entry.description === "string" && entry.description) {
+      plugin.description = entry.description;
+    }
+    plugins.push(plugin);
+  }
+  return plugins;
+}
+
+export async function readPermissionsConfig(
+  settingsPath: string = DEFAULT_SETTINGS_PATH,
+): Promise<PermissionsConfig> {
+  const raw = await readRawSettings(settingsPath);
+  return toPermissionsConfig(raw, settingsPath);
+}
+
+export async function addPermissionRule(
+  settingsPath: string,
+  bucket: PermissionRuleBucket,
+  rule: string,
+): Promise<PermissionsConfig> {
+  const trimmed = rule.trim();
+  const raw = await readRawSettings(settingsPath);
+  if (!trimmed) {
+    return toPermissionsConfig(raw, settingsPath);
+  }
+
+  const perms = isRecord(raw.permissions) ? { ...raw.permissions } : {};
+  const list = toStringArray(perms[bucket]);
+  if (list.includes(trimmed)) {
+    return toPermissionsConfig(raw, settingsPath);
+  }
+
+  perms[bucket] = [...list, trimmed];
+  const next = { ...raw, permissions: perms };
+  await writeRawSettings(settingsPath, next);
+  return toPermissionsConfig(next, settingsPath);
+}
+
+export async function removePermissionRule(
+  settingsPath: string,
+  bucket: PermissionRuleBucket,
+  rule: string,
+): Promise<PermissionsConfig> {
+  const raw = await readRawSettings(settingsPath);
+  const perms = isRecord(raw.permissions) ? { ...raw.permissions } : {};
+  const list = toStringArray(perms[bucket]);
+  const filtered = list.filter((entry) => entry !== rule);
+  if (filtered.length === list.length) {
+    return toPermissionsConfig(raw, settingsPath);
+  }
+
+  perms[bucket] = filtered;
+  const next = { ...raw, permissions: perms };
+  await writeRawSettings(settingsPath, next);
+  return toPermissionsConfig(next, settingsPath);
+}
+
+export async function setPermissionFlag(
+  settingsPath: string,
+  flag: "allowNonWorkspaceAccess" | "enableTerminalSandbox",
+  value: boolean,
+): Promise<PermissionsConfig> {
+  const raw = await readRawSettings(settingsPath);
+  const next = { ...raw, [flag]: value };
+  await writeRawSettings(settingsPath, next);
+  return toPermissionsConfig(next, settingsPath);
+}
+
+async function runAgy(
+  args: string[],
+  output?: vscode.OutputChannel,
+): Promise<string> {
+  const cfg = vscode.workspace.getConfiguration("agyCode");
+  const binaryPath = resolveAgyBinary(cfg.get<string>("binaryPath", ""));
+  const proxyEnvPath = cfg.get<string>("proxyEnvPath", "");
+  const useProxy = cfg.get<boolean>("useProxy", false);
+  const noProxy = cfg.get<string>("noProxy", DEFAULT_NO_PROXY);
+
+  const env = buildAgyEnv({
+    useProxy,
+    proxyEnvPath,
+    noProxy,
+    warn: (message) => output?.appendLine(`[warn] ${message}`),
+  });
+
+  try {
+    const { stdout } = await execFileAsync(binaryPath, args, {
+      env,
+      timeout: CLI_TIMEOUT_MS,
+      maxBuffer: CLI_MAX_BUFFER,
+    });
+    return stdout;
+  } catch (err) {
+    const stderr =
+      err &&
+      typeof err === "object" &&
+      "stderr" in err &&
+      typeof err.stderr === "string"
+        ? err.stderr.trim()
+        : "";
+    if (stderr) {
+      throw new Error(stderr);
+    }
+    throw err;
+  }
+}
+
+export async function listMcpServers(
+  output?: vscode.OutputChannel,
+): Promise<McpServer[]> {
+  const stdout = await runAgy(["mcp", "list"], output);
+  return parseMcpListOutput(stdout);
+}
+
+export async function toggleMcpServer(
+  name: string,
+  enabled: boolean,
+  output?: vscode.OutputChannel,
+): Promise<McpServer[]> {
+  await runAgy(["mcp", enabled ? "enable" : "disable", name], output);
+  return listMcpServers(output);
+}
+
+export async function addMcpServer(
+  name: string,
+  transport: "stdio" | "http",
+  target: string,
+  args: string[],
+  output?: vscode.OutputChannel,
+): Promise<McpServer[]> {
+  const trimmedName = name.trim();
+  const trimmedTarget = target.trim();
+  if (!trimmedName || !trimmedTarget) {
+    throw new Error("Server name and command or URL are required.");
+  }
+  const extraArgs = args.map((arg) => arg.trim()).filter(Boolean);
+  await runAgy(
+    ["mcp", "add", "-t", transport, trimmedName, trimmedTarget, ...extraArgs],
+    output,
+  );
+  return listMcpServers(output);
+}
+
+export async function removeMcpServer(
+  name: string,
+  output?: vscode.OutputChannel,
+): Promise<McpServer[]> {
+  await runAgy(["mcp", "remove", name], output);
+  return listMcpServers(output);
+}
+
+export async function listPlugins(
+  output?: vscode.OutputChannel,
+): Promise<PluginEntry[]> {
+  const stdout = await runAgy(["plugin", "list", "--json"], output);
+  return parsePluginListOutput(stdout);
+}
+
+export async function togglePlugin(
+  name: string,
+  enabled: boolean,
+  output?: vscode.OutputChannel,
+): Promise<PluginEntry[]> {
+  await runAgy(["plugin", enabled ? "enable" : "disable", name], output);
+  return listPlugins(output);
+}
+
+export function readExtensionSettings(): ExtensionSettings {
+  const cfg = vscode.workspace.getConfiguration("agyCode");
+  return {
+    defaultMode: cfg.get<string>("defaultMode", "auto"),
+    maskSensitiveData: cfg.get<boolean>("maskSensitiveData", false),
+    useProxy: cfg.get<boolean>("useProxy", false),
+    proxyEnvPath: cfg.get<string>("proxyEnvPath", ""),
+    binaryPath: resolveAgyBinary(cfg.get<string>("binaryPath", "")),
+  };
+}
+
+export async function updateExtensionSetting(
+  key: "defaultMode" | "maskSensitiveData" | "useProxy",
+  value: string | boolean,
+): Promise<ExtensionSettings> {
+  const cfg = vscode.workspace.getConfiguration("agyCode");
+  await cfg.update(key, value, vscode.ConfigurationTarget.Global);
+  return readExtensionSettings();
+}

@@ -1,0 +1,662 @@
+<script lang="ts">
+  import type { ChatMessage, ToolCall, ToolDiff } from "../../../src/types";
+  import { renderMarkdown } from "./markdown";
+
+  interface Props {
+    message: ChatMessage;
+    onOpenFile: (path: string, line?: number) => void;
+    onOpenDiff: (diff: ToolDiff) => void;
+    onCopy: (text: string) => void;
+  }
+
+  let { message, onOpenFile, onOpenDiff, onCopy }: Props = $props();
+
+  let thoughtsOpen = $state(false);
+  let expandedTools = $state<Record<string, boolean>>({});
+  let mdEl = $state<HTMLDivElement | null>(null);
+
+  const html = $derived(
+    message.role === "assistant" ? renderMarkdown(message.text) : ""
+  );
+
+  const isThinking = $derived(
+    Boolean(message.streaming && message.thoughts && !message.text)
+  );
+
+  const streamLabel = $derived.by(() => {
+    const activeTool = message.tools?.some(
+      (tool) => tool.status === "in_progress" || tool.status === "pending"
+    );
+    if (activeTool) {
+      return "Working…";
+    }
+    if (message.text) {
+      return "Writing…";
+    }
+    return "Thinking…";
+  });
+
+  function toggleTool(id: string): void {
+    expandedTools = { ...expandedTools, [id]: !expandedTools[id] };
+  }
+
+  function hasToolBody(tool: ToolCall): boolean {
+    return Boolean(tool.input || tool.output);
+  }
+
+  function baseName(filePath: string): string {
+    const parts = filePath.split(/[\\/]/);
+    return parts[parts.length - 1] || filePath;
+  }
+
+  function formatToolTitle(title: string): string {
+    return title.replace(
+      /(?:^|(?<=[\s"'`(=:]))\/?(?:Users|home)\/[^/\s"'`),:]+(?=\/|$|[\s"'`),:])/g,
+      "~"
+    );
+  }
+
+  function formatBytes(size?: number): string {
+    if (!size) {
+      return "";
+    }
+    if (size < 1024) {
+      return `${size} B`;
+    }
+    if (size < 1024 * 1024) {
+      return `${(size / 1024).toFixed(1)} KB`;
+    }
+    return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  $effect(() => {
+    const el = mdEl;
+    if (!el) {
+      return;
+    }
+    function handleClick(event: MouseEvent): void {
+      const target = event.target as HTMLElement | null;
+      const btn = target?.closest<HTMLButtonElement>("[data-copy-code]");
+      if (!btn) {
+        return;
+      }
+      const code = btn.closest(".md-code")?.querySelector("pre code")?.textContent ?? "";
+      onCopy(code);
+      btn.textContent = "Copied";
+      window.setTimeout(() => {
+        btn.textContent = "Copy";
+      }, 1400);
+    }
+    el.addEventListener("click", handleClick);
+    return () => el.removeEventListener("click", handleClick);
+  });
+</script>
+
+{#if message.role === "user"}
+  <article class="msg msg-user">
+    <div class="user-card">
+      {#if message.attachments?.length}
+        <div class="chips">
+          {#each message.attachments as att (att.id)}
+            {#if att.kind === "image" && att.content}
+              <span class="att-chip att-image">
+                <img
+                  class="att-thumb"
+                  src={`data:${att.mimeType};base64,${att.content}`}
+                  alt={att.name}
+                />
+                <span class="att-name">{att.name}</span>
+              </span>
+            {:else}
+              <span class="att-chip">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                  <path
+                    d="M4 2.5h5l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"
+                    stroke="currentColor"
+                    stroke-width="1.3"
+                  />
+                  <path d="M9 2.5v3h3" stroke="currentColor" stroke-width="1.3" />
+                </svg>
+                <span class="att-name">{att.name}</span>
+                {#if att.size}
+                  <span class="att-size">{formatBytes(att.size)}</span>
+                {/if}
+              </span>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+
+      {#if message.selection}
+        {@const sel = message.selection}
+        <div class="chips">
+          <button
+            type="button"
+            class="sel-chip"
+            onclick={() => onOpenFile(sel.filePath, sel.startLine)}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+              <path
+                d="M4 2.5h5l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"
+                stroke="currentColor"
+                stroke-width="1.4"
+                stroke-linejoin="round"
+              />
+              <path
+                d="M9 2.5v3h3"
+                stroke="currentColor"
+                stroke-width="1.4"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span>{sel.fileName}:{sel.startLine}-{sel.endLine}</span>
+          </button>
+        </div>
+      {/if}
+
+      {#if message.text}
+        <div class="user-text">{message.text}</div>
+      {/if}
+
+      {#if message.masked?.length}
+        <div class="masked-pill" title="Sensitive data was masked before sending">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              d="M8 1.75 3 3.75v3.9c0 3.2 2.13 5.75 5 6.6 2.87-.85 5-3.4 5-6.6v-3.9L8 1.75Z"
+              stroke="currentColor"
+              stroke-width="1.35"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span>Masked: {message.masked.join(", ")}</span>
+        </div>
+      {/if}
+    </div>
+  </article>
+{:else}
+  <article class="msg msg-assistant">
+    {#if message.thoughts}
+      <div class="thought-box">
+        <button
+          type="button"
+          class="thought-toggle"
+          aria-expanded={thoughtsOpen}
+          onclick={() => (thoughtsOpen = !thoughtsOpen)}
+        >
+          <svg
+            class="chevron"
+            class:open={thoughtsOpen}
+            width="12"
+            height="12"
+            viewBox="0 0 16 16"
+            fill="none"
+          >
+            <path
+              d="M6 4.5 10 8l-4 3.5"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          {#if isThinking}
+            <span class="pulse-dot"></span>
+            <span>Thinking</span>
+          {:else}
+            <span>Thought</span>
+          {/if}
+        </button>
+        {#if thoughtsOpen}
+          <div class="thought-body">{message.thoughts}</div>
+        {/if}
+      </div>
+    {/if}
+
+    {#if message.tools?.length}
+      <div class="tools">
+        {#each message.tools as tool (tool.id)}
+          {@const expandable = hasToolBody(tool)}
+          {@const open = Boolean(expandedTools[tool.id])}
+          <div class="tool-card">
+            <div class="tool-head">
+              <button
+                type="button"
+                class="tool-main"
+                disabled={!expandable}
+                aria-expanded={expandable ? open : undefined}
+                onclick={() => expandable && toggleTool(tool.id)}
+              >
+                <span class="tool-status">
+                  {#if tool.status === "in_progress"}
+                    <span class="pulse-dot"></span>
+                  {:else}
+                    <span class={`status-dot status-${tool.status}`}></span>
+                  {/if}
+                </span>
+                <span class="tool-title" title={tool.title}>{formatToolTitle(tool.title)}</span>
+                {#if expandable}
+                  <svg
+                    class="chevron tool-chevron"
+                    class:open={open}
+                    width="12"
+                    height="12"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                  >
+                    <path
+                      d="M6 4.5 10 8l-4 3.5"
+                      stroke="currentColor"
+                      stroke-width="1.4"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                {/if}
+              </button>
+
+              <div class="tool-meta">
+                {#if tool.locations?.length}
+                  {#each tool.locations as loc (`${loc.path}:${loc.line ?? ""}`)}
+                    <button
+                      type="button"
+                      class="loc-btn"
+                      title={loc.path}
+                      onclick={() => onOpenFile(loc.path, loc.line)}
+                    >
+                      {baseName(loc.path)}{loc.line ? `:${loc.line}` : ""}
+                    </button>
+                  {/each}
+                {/if}
+                {#if tool.diff}
+                  {@const diff = tool.diff}
+                  <button
+                    type="button"
+                    class="diff-btn"
+                    onclick={() => onOpenDiff(diff)}
+                  >
+                    View diff
+                  </button>
+                {/if}
+              </div>
+            </div>
+
+            {#if open && expandable}
+              <div class="tool-body">
+                {#if tool.input}
+                  <div class="tool-section">
+                    <div class="tool-label">Input</div>
+                    <pre>{tool.input}</pre>
+                  </div>
+                {/if}
+                {#if tool.output}
+                  <div class="tool-section">
+                    <div class="tool-label">Output</div>
+                    <pre>{tool.output}</pre>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    {#if html}
+      <div class="md" bind:this={mdEl}>
+        {@html html}
+      </div>
+    {/if}
+
+    {#if message.streaming}
+      <div class="stream-indicator" role="status" aria-label={streamLabel}>
+        <span class="stream-label">{streamLabel}</span>
+      </div>
+    {/if}
+  </article>
+{/if}
+
+<style>
+  .msg {
+    width: 100%;
+  }
+
+  .msg-user {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .user-card {
+    max-width: 90%;
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: var(--agy-surface-1);
+    border: 1px solid var(--agy-border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .user-text {
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 13px;
+    color: var(--agy-fg);
+    line-height: 1.5;
+  }
+
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .att-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 220px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: var(--agy-r-md);
+    background: var(--agy-surface-2);
+    border: 1px solid var(--agy-border);
+    font-size: 12px;
+    color: var(--agy-fg);
+  }
+
+  .att-image {
+    height: auto;
+    padding: 3px 7px 3px 3px;
+  }
+
+  .att-thumb {
+    width: 24px;
+    height: 24px;
+    object-fit: cover;
+    border-radius: var(--agy-r-sm);
+    flex-shrink: 0;
+  }
+
+  .att-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .att-size {
+    color: var(--agy-fg-subtle);
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  .sel-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: var(--agy-r-md);
+    background: var(--agy-surface-2);
+    border: 1px solid var(--agy-border);
+    font-family: var(--agy-mono);
+    font-size: 11px;
+    color: var(--agy-fg-muted);
+    transition: background 120ms ease, color 120ms ease;
+  }
+
+  .sel-chip:hover {
+    color: var(--agy-fg);
+    background: var(--agy-surface-active);
+  }
+
+  .masked-pill {
+    display: inline-flex;
+    align-items: center;
+    align-self: flex-start;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: var(--agy-r-md);
+    background: var(--agy-surface-2);
+    border: 1px solid var(--agy-border);
+    font-size: 11px;
+    line-height: 1.3;
+    color: var(--agy-fg-subtle);
+  }
+
+  .masked-pill svg {
+    flex-shrink: 0;
+  }
+
+  .msg-assistant {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .thought-box {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .thought-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    align-self: flex-start;
+    height: 24px;
+    padding: 0 6px;
+    margin-left: -6px;
+    border-radius: var(--agy-r-md);
+    font-size: 12px;
+    color: var(--agy-fg-muted);
+    transition: background 120ms ease, color 120ms ease;
+  }
+
+  .thought-toggle:hover {
+    color: var(--agy-fg);
+    background: var(--agy-surface-hover);
+  }
+
+  .thought-body {
+    padding: 4px 0 4px 10px;
+    margin-left: 5px;
+    border-left: 2px solid var(--agy-border-strong);
+    color: var(--agy-fg-muted);
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 260px;
+    overflow-y: auto;
+  }
+
+  .chevron {
+    transition: transform 120ms ease;
+    flex-shrink: 0;
+  }
+
+  .chevron.open {
+    transform: rotate(90deg);
+  }
+
+  .tools {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .tool-card {
+    border: 1px solid var(--agy-border);
+    border-radius: var(--agy-r-md);
+    background: var(--agy-surface-1);
+    overflow: hidden;
+  }
+
+  .tool-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-height: 28px;
+    padding: 2px 6px 2px 4px;
+  }
+
+  .tool-main {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1;
+    min-width: 0;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: var(--agy-r-sm);
+    text-align: left;
+    font-size: 12px;
+    color: var(--agy-fg);
+    transition: background 120ms ease;
+  }
+
+  .tool-main:not(:disabled):hover {
+    background: var(--agy-surface-hover);
+  }
+
+  .tool-status {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+  }
+
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--agy-fg-subtle);
+  }
+
+  .status-completed {
+    background: var(--agy-success);
+  }
+
+  .status-failed {
+    background: var(--agy-danger);
+  }
+
+  .tool-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tool-chevron {
+    color: var(--agy-fg-subtle);
+    margin-left: 2px;
+  }
+
+  .tool-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .loc-btn,
+  .diff-btn {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: var(--agy-r-sm);
+    font-size: 11px;
+    transition: background 120ms ease, color 120ms ease;
+  }
+
+  .loc-btn {
+    font-family: var(--agy-mono);
+    color: var(--agy-fg-subtle);
+  }
+
+  .loc-btn:hover {
+    background: var(--agy-surface-hover);
+    color: var(--agy-fg);
+  }
+
+  .diff-btn {
+    color: var(--agy-link);
+  }
+
+  .diff-btn:hover {
+    background: var(--agy-surface-hover);
+  }
+
+  .tool-body {
+    border-top: 1px solid var(--agy-border);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tool-section {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .tool-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--agy-fg-subtle);
+  }
+
+  .tool-section pre {
+    font-family: var(--agy-mono);
+    font-size: 11.5px;
+    line-height: 1.45;
+    padding: 6px 8px;
+    border-radius: var(--agy-r-sm);
+    background: var(--agy-surface-2);
+    color: var(--agy-fg-muted);
+    max-height: 180px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .stream-indicator {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 0 2px;
+    color: var(--agy-fg-muted);
+  }
+
+  .stream-label {
+    font-size: 12.5px;
+    font-weight: 450;
+    background: linear-gradient(
+      90deg,
+      var(--agy-fg-subtle) 0%,
+      var(--agy-fg) 45%,
+      var(--agy-fg-subtle) 100%
+    );
+    background-size: 200% 100%;
+    background-clip: text;
+    -webkit-background-clip: text;
+    color: transparent;
+    animation: agy-shimmer 1.8s linear infinite;
+  }
+
+  @keyframes agy-shimmer {
+    0% {
+      background-position: 100% 0;
+    }
+    100% {
+      background-position: -100% 0;
+    }
+  }
+</style>

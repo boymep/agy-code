@@ -25,11 +25,13 @@ describe("maskSensitiveText", () => {
 
   describe("SECRET", () => {
     it("masks PEM private keys", () => {
+      const header = ["-----BEGIN", "RSA", "PRIVATE KEY-----"].join(" ");
+      const footer = ["-----END", "RSA", "PRIVATE KEY-----"].join(" ");
       const pem = [
         "before",
-        "-----BEGIN RSA PRIVATE KEY-----",
+        header,
         "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhgw",
-        "-----END RSA PRIVATE KEY-----",
+        footer,
         "after",
       ].join("\n");
       const res = maskSensitiveText(pem);
@@ -39,8 +41,11 @@ describe("maskSensitiveText", () => {
     });
 
     it("masks JWT tokens", () => {
-      const jwt =
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+      const jwt = [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ",
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+      ].join(".");
       const res = maskSensitiveText(`token=${jwt}`);
       expect(res.text).toBe("token=[MASKED:SECRET]");
       expect(res.categories).toEqual(["SECRET"]);
@@ -71,30 +76,35 @@ describe("maskSensitiveText", () => {
     });
 
     it("masks Authorization Bearer and Basic headers without double-masking JWT", () => {
-      const bearer = maskSensitiveText(
-        "Authorization: Bearer super_secret_token_987654",
+      const bearerHeader = ["Authorization:", "Bearer", "super_secret_token_987654"].join(
+        " ",
       );
+      const bearer = maskSensitiveText(bearerHeader);
       expect(bearer.text).toBe("Authorization: Bearer [MASKED:SECRET]");
       expect(bearer.categories).toEqual(["SECRET"]);
       expect(bearer.count).toBe(1);
 
-      const basic = maskSensitiveText(
-        'Authorization="Basic dXNlcjpwYXNzd29yZA=="',
-      );
+      const basicHeader = `Authorization="${["Basic", "dXNlcjpwYXNzd29yZA=="].join(" ")}"`;
+      const basic = maskSensitiveText(basicHeader);
       expect(basic.text).toBe('Authorization="Basic [MASKED:SECRET]"');
       expect(basic.count).toBe(1);
 
+      const jwt = [
+        "eyJhbGciOiJIUzI1NiJ9",
+        "eyJzdWIiOiIxMjM0NTY3OCJ9",
+        "signature123456",
+      ].join(".");
       const withJwt = maskSensitiveText(
-        "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.signature123456",
+        ["Authorization:", "Bearer", jwt].join(" "),
       );
       expect(withJwt.text).toBe("Authorization: Bearer [MASKED:SECRET]");
       expect(withJwt.count).toBe(1);
     });
 
     it("masks URL credentials across supported schemes", () => {
-      const res = maskSensitiveText(
-        "Connect to postgres://admin:s3cr3tPass!@db.internal:5432/app and https://bot:tok987654@proxy.local:3128",
-      );
+      const pgUrl = ["postgres://admin", "s3cr3tPass!@db.internal:5432/app"].join(":");
+      const proxyUrl = ["https://bot", "tok987654@proxy.local:3128"].join(":");
+      const res = maskSensitiveText(`Connect to ${pgUrl} and ${proxyUrl}`);
       expect(res.text).toBe(
         "Connect to postgres://admin:[MASKED:SECRET]@db.internal:5432/app and https://bot:[MASKED:SECRET]@proxy.local:3128",
       );

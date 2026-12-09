@@ -99,6 +99,47 @@ export interface PermissionPrompt {
   options: PermissionOption[];
 }
 
+export interface ElicitationEnumOption {
+  const: string;
+  title: string;
+}
+
+export interface ElicitationMultiSelectItems {
+  anyOf?: ElicitationEnumOption[];
+  enum?: string[];
+}
+
+export interface ElicitationProperty {
+  type: string;
+  title?: string;
+  description?: string;
+  oneOf?: ElicitationEnumOption[];
+  enum?: string[];
+  items?: ElicitationMultiSelectItems;
+}
+
+export interface ElicitationSchema {
+  type: string;
+  properties: Record<string, ElicitationProperty>;
+  required?: string[];
+}
+
+export interface ElicitationPrompt {
+  requestId: string;
+  sessionId: string;
+  toolCallId?: string;
+  mode: string;
+  message: string;
+  requestedSchema: ElicitationSchema;
+}
+
+export type ElicitationAction = "accept" | "decline" | "cancel";
+
+export interface ElicitationResult {
+  action: ElicitationAction;
+  content?: Record<string, unknown>;
+}
+
 export type NoticeTone = "success" | "error";
 
 export interface NoticeAction {
@@ -151,6 +192,7 @@ export interface ChatState {
   usage?: Usage;
   selection?: SelectionContext;
   pendingPermission?: PermissionPrompt;
+  pendingElicitation?: ElicitationPrompt;
   error?: string;
 }
 
@@ -171,6 +213,8 @@ export type HostToChatMessage =
   | { type: "toolUpdate"; messageId: string; tool: ToolCall }
   | { type: "permissionRequest"; prompt: PermissionPrompt }
   | { type: "permissionResolved"; requestId: string }
+  | { type: "elicitationRequest"; prompt: ElicitationPrompt }
+  | { type: "elicitationResolved"; requestId: string }
   | { type: "selectionChanged"; selection: SelectionContext | null }
   | { type: "attachmentAdded"; attachments: Attachment[] }
   | { type: "commandsUpdated"; commands: SlashCommand[] }
@@ -260,6 +304,12 @@ export type ChatToHostMessage =
       requestId: string;
       optionId?: string;
       cancelled?: boolean;
+    }
+  | {
+      type: "resolveElicitation";
+      requestId: string;
+      action: ElicitationAction;
+      content?: Record<string, unknown>;
     }
   | { type: "pickFiles" }
   | { type: "pickImages" }

@@ -183,6 +183,7 @@ describe("AcpClient", () => {
       clientCapabilities: {
         fs: { readTextFile: true, writeTextFile: true },
         terminal: true,
+        elicitation: { form: {} },
       },
     });
     expect(statuses).toEqual(["starting", "ready"]);
@@ -370,5 +371,179 @@ describe("AcpClient", () => {
     expect(loaded.sessionId).toBe("sess-old");
     expect(loaded.currentModeId).toBe("auto");
     client.dispose();
+  });
+
+  it("round-trips elicitation/create for accept, decline, cancel, unsupported mode, and missing listener", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const client = new AcpClient({ createTransport: () => server.transport });
+    await client.ensureStarted();
+
+    const noListenerPromise = server.waitForResponse("elicit-0");
+    server.sendToClient({
+      jsonrpc: "2.0",
+      id: "elicit-0",
+      method: "elicitation/create",
+      params: {
+        sessionId: "sess-1",
+        mode: "form",
+        message: "The agent has a question.",
+        requestedSchema: { type: "object", properties: {} },
+      },
+    });
+    expect((await noListenerPromise).result).toEqual({ action: "cancel" });
+
+    const unsupportedPromise = server.waitForResponse("elicit-url");
+    server.sendToClient({
+      jsonrpc: "2.0",
+      id: "elicit-url",
+      method: "elicitation/create",
+      params: {
+        sessionId: "sess-1",
+        mode: "url",
+        message: "Open URL",
+        requestedSchema: { type: "object", properties: {} },
+      },
+    });
+    expect((await unsupportedPromise).error?.code).toBe(-32602);
+
+    const receivedToolCallIds: Array<string | undefined> = [];
+    client.onElicitation((req) => {
+      receivedToolCallIds.push(req.toolCallId);
+      if (req.requestId === "elicit-accept") {
+        req.resolve({
+          action: "accept",
+          content: {
+            q0: "opt_pg",
+            q1: ["opt_a", "opt_b"],
+            q1_other: "extra note",
+          },
+        });
+      } else if (req.requestId === "elicit-decline") {
+        req.resolve({ action: "decline" });
+      } else {
+        req.resolve({ action: "cancel" });
+      }
+    });
+
+    const acceptPromise = server.waitForResponse("elicit-accept");
+    server.sendToClient({
+      jsonrpc: "2.0",
+      id: "elicit-accept",
+      method: "elicitation/create",
+      params: {
+        sessionId: "sess-1",
+        toolCallId: "tc-ask-1",
+        mode: "form",
+        message: "The agent has 2 questions.",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            q0: {
+              type: "string",
+              title: "Which database?",
+              oneOf: [
+                { const: "opt_pg", title: "PostgreSQL" },
+                { const: "opt_sq", title: "SQLite" },
+              ],
+            },
+            q1: {
+              type: "array",
+              title: "Features?",
+              items: {
+                anyOf: [
+                  { const: "opt_a", title: "Auth" },
+                  { const: "opt_b", title: "Billing" },
+                ],
+              },
+            },
+            q1_other: {
+              type: "string",
+              title: "Other",
+              description: "Optional free-form answer",
+            },
+          },
+          required: ["q0"],
+        },
+      },
+    });
+    expect((await acceptPromise).result).toEqual({
+      action: "accept",
+      content: {
+        q0: "opt_pg",
+        q1: ["opt_a", "opt_b"],
+        q1_other: "extra note",
+      },
+    });
+    expect(receivedToolCallIds).toEqual(["tc-ask-1"]);
+
+    const declinePromise = server.waitForResponse("elicit-decline");
+    server.sendToClient({
+      jsonrpc: "2.0",
+      id: "elicit-decline",
+      method: "elicitation/create",
+      params: {
+        sessionId: "sess-1",
+        mode: "form",
+        message: "Confirm?",
+        requestedSchema: { type: "object", properties: {} },
+      },
+    });
+    expect((await declinePromise).result).toEqual({ action: "decline" });
+
+    const cancelPromise = server.waitForResponse("elicit-cancel");
+    server.sendToClient({
+      jsonrpc: "2.0",
+      id: "elicit-cancel",
+      method: "elicitation/create",
+      params: {
+        sessionId: "sess-1",
+        mode: "form",
+        message: "Confirm?",
+        requestedSchema: { type: "object", properties: {} },
+      },
+    });
+    expect((await cancelPromise).result).toEqual({ action: "cancel" });
+
+    client.dispose();
+  });
+
+  it("cleans up pending elicitation promises when client disposes", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const client = new AcpClient({ createTransport: () => server.transport });
+    let capturedResolve: ((res: { action: "cancel" }) => void) | undefined;
+    client.onElicitation((req) => {
+      capturedResolve = req.resolve;
+    });
+
+    await client.ensureStarted();
+    server.sendToClient({
+      jsonrpc: "2.0",
+      id: "elicit-pending",
+      method: "elicitation/create",
+      params: {
+        sessionId: "sess-1",
+        mode: "form",
+        message: "Pending question",
+        requestedSchema: { type: "object", properties: {} },
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(capturedResolve).toBeDefined();
+
+    client.dispose();
+    expect(() => capturedResolve?.({ action: "cancel" })).not.toThrow();
   });
 });

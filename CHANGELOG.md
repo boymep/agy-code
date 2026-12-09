@@ -2,6 +2,14 @@
 
 All notable changes to **Agy Code** will be documented in this file.
 
+## 0.1.6
+
+### Added
+- Support ACP `elicitation` capability (`form`) and `elicitation/create` requests with an interactive poll/form card in chat (single-select, multi-select, paired Other input, text/number/boolean fields, Submit/Decline/Cancel, and `Escape` to cancel).
+
+### Fixed
+- Resolve interactive agent polls (`ask_question`) directly via `elicitation/create` instead of falling back to plain text bullets with a pending question state that blocked media attachments (`-32602`).
+
 ## 0.1.5
 
 ### Added

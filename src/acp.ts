@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import { normalizeElicitationSchema } from "./elicitation";
 import {
   formatSpawnError,
   needsWindowsShell,
@@ -11,6 +12,8 @@ import { maskSensitiveText } from "./redact";
 import type {
   ConfigChoice,
   ConfigOption,
+  ElicitationResult,
+  ElicitationSchema,
   ModeOption,
   PermissionOption,
   ServerStatus,
@@ -57,6 +60,16 @@ export interface AcpPermissionRequest {
   detail?: string;
   options: PermissionOption[];
   resolve: (outcome: PermissionOutcome) => void;
+}
+
+export interface AcpElicitationRequest {
+  requestId: string;
+  sessionId: string;
+  toolCallId?: string;
+  mode: string;
+  message: string;
+  requestedSchema: ElicitationSchema;
+  resolve: (result: ElicitationResult) => void;
 }
 
 export interface SessionConfigState {
@@ -272,6 +285,13 @@ function formatDetail(value: unknown): string | undefined {
   }
 }
 
+function formatElicitationResult(outcome: ElicitationResult): ElicitationResult {
+  if (outcome.action === "accept") {
+    return { action: "accept", content: outcome.content ?? {} };
+  }
+  return { action: outcome.action };
+}
+
 export class AcpClient {
   private readonly options: AcpClientOptions;
   private readonly timeoutMs: number;
@@ -284,7 +304,9 @@ export class AcpClient {
   private readonly pending = new Map<number, PendingRequest>();
   private readonly updateListeners = new Set<(e: AcpSessionUpdateEvent) => void>();
   private readonly permissionListeners = new Set<(req: AcpPermissionRequest) => void>();
+  private readonly elicitationListeners = new Set<(req: AcpElicitationRequest) => void>();
   private readonly statusListeners = new Set<(status: ServerStatus, message?: string) => void>();
+  private readonly pendingServerCancels = new Set<() => void>();
 
   constructor(options: AcpClientOptions = {}) {
     this.options = options;
@@ -303,6 +325,11 @@ export class AcpClient {
   onPermission(listener: (request: AcpPermissionRequest) => void): () => void {
     this.permissionListeners.add(listener);
     return () => this.permissionListeners.delete(listener);
+  }
+
+  onElicitation(listener: (request: AcpElicitationRequest) => void): () => void {
+    this.elicitationListeners.add(listener);
+    return () => this.elicitationListeners.delete(listener);
   }
 
   onStatus(listener: (status: ServerStatus, message?: string) => void): () => void {
@@ -489,6 +516,7 @@ export class AcpClient {
         clientCapabilities: {
           fs: { readTextFile: true, writeTextFile: true },
           terminal: true,
+          elicitation: { form: {} },
         },
       });
       this.setStatus("ready");
@@ -555,6 +583,11 @@ export class AcpClient {
       entry.reject(err);
     }
     this.pending.clear();
+    const cancels = Array.from(this.pendingServerCancels);
+    this.pendingServerCancels.clear();
+    for (const cancel of cancels) {
+      cancel();
+    }
   }
 
   private setStatus(status: ServerStatus, message?: string): void {
@@ -673,6 +706,11 @@ export class AcpClient {
       return;
     }
 
+    if (method === "elicitation/create") {
+      await this.handleElicitationRequest(id, obj);
+      return;
+    }
+
     if (method === "fs/read_text_file") {
       await this.handleReadFile(id, obj);
       return;
@@ -757,6 +795,72 @@ export class AcpClient {
       jsonrpc: "2.0",
       id,
       result: { outcome },
+    });
+  }
+
+  private async handleElicitationRequest(
+    id: string | number,
+    params: Record<string, unknown>,
+  ): Promise<void> {
+    const mode = asString(params.mode) ?? "form";
+    if (mode !== "form") {
+      this.writeMessage({
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32602,
+          message: `Unsupported elicitation mode: ${mode}`,
+        },
+      });
+      return;
+    }
+
+    if (this.elicitationListeners.size === 0) {
+      this.writeMessage({
+        jsonrpc: "2.0",
+        id,
+        result: { action: "cancel" },
+      });
+      return;
+    }
+
+    const sessionId = asString(params.sessionId) ?? "";
+    const toolCallId = asString(params.toolCallId);
+    const message = asString(params.message) ?? "Input requested";
+    const requestedSchema = normalizeElicitationSchema(params.requestedSchema);
+
+    let settled = false;
+    const outcome = await new Promise<ElicitationResult>((resolve) => {
+      const cancelOnClose = () => {
+        finish({ action: "cancel" });
+      };
+      const finish = (value: ElicitationResult) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.pendingServerCancels.delete(cancelOnClose);
+        resolve(value);
+      };
+      this.pendingServerCancels.add(cancelOnClose);
+      const request: AcpElicitationRequest = {
+        requestId: String(id),
+        sessionId,
+        toolCallId,
+        mode,
+        message,
+        requestedSchema,
+        resolve: finish,
+      };
+      for (const listener of this.elicitationListeners) {
+        listener(request);
+      }
+    });
+
+    this.writeMessage({
+      jsonrpc: "2.0",
+      id,
+      result: formatElicitationResult(outcome),
     });
   }
 

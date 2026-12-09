@@ -6,6 +6,7 @@ import * as vscode from "vscode";
 import {
   normalizeConfigOptions,
   type AcpClient,
+  type AcpElicitationRequest,
   type AcpPermissionRequest,
   type AcpSessionUpdateEvent,
   type ContentBlock,
@@ -37,6 +38,8 @@ import type {
   ChatMessage,
   ChatState,
   ChatToHostMessage,
+  ElicitationAction,
+  ElicitationResult,
   HostToChatMessage,
   LoadableModalKind,
   ModalData,
@@ -176,6 +179,7 @@ interface ChatTab {
   turnToken: number;
   activeAssistantId?: string;
   pendingPermissions: Map<string, (outcome: PermissionOutcome) => void>;
+  pendingElicitations: Map<string, (result: ElicitationResult) => void>;
 }
 
 function asString(value: unknown): string | undefined {
@@ -515,6 +519,9 @@ export class ChatController implements vscode.Disposable {
       this.acp.onUpdate((event) => this.handleSessionUpdate(event)),
       this.acp.onPermission((req) => {
         void this.handlePermissionRequest(req);
+      }),
+      this.acp.onElicitation((req) => {
+        this.handleElicitationRequest(req);
       }),
     );
   }
@@ -906,6 +913,7 @@ export class ChatController implements vscode.Disposable {
       persisted,
       turnToken: 0,
       pendingPermissions: new Map(),
+      pendingElicitations: new Map(),
     };
 
     if (panel.active || !this.lastFocusedSessionId) {
@@ -933,6 +941,11 @@ export class ChatController implements vscode.Disposable {
         resolvePerm({ outcome: "cancelled" });
       }
       tab.pendingPermissions.clear();
+      for (const resolveElicit of tab.pendingElicitations.values()) {
+        resolveElicit({ action: "cancel" });
+      }
+      tab.pendingElicitations.clear();
+      tab.state.pendingElicitation = undefined;
       this.tabs.delete(tab.state.sessionId);
       if (this.lastFocusedSessionId === tab.state.sessionId) {
         this.lastFocusedSessionId = undefined;
@@ -1002,6 +1015,14 @@ export class ChatController implements vscode.Disposable {
           msg.requestId,
           msg.optionId,
           msg.cancelled,
+        );
+        return;
+      case "resolveElicitation":
+        this.handleResolveElicitation(
+          tab,
+          msg.requestId,
+          msg.action,
+          msg.content,
         );
         return;
       case "pickFiles":
@@ -1459,6 +1480,7 @@ export class ChatController implements vscode.Disposable {
       assistantMessage.streaming = false;
       tab.state.running = false;
       tab.activeAssistantId = undefined;
+      this.clearPendingElicitations(tab);
       this.sidebar.setRunning(tab.state.sessionId, false);
       this.sidebar.touchSession(tab.state.sessionId);
       this.syncRecovery(tab);
@@ -1493,6 +1515,7 @@ export class ChatController implements vscode.Disposable {
       assistantMessage.streaming = false;
       tab.state.running = false;
       tab.activeAssistantId = undefined;
+      this.clearPendingElicitations(tab);
       this.sidebar.setRunning(tab.state.sessionId, false);
       this.syncRecovery(tab);
       const message = err instanceof Error ? err.message : String(err);
@@ -1529,6 +1552,7 @@ export class ChatController implements vscode.Disposable {
     }
     tab.pendingPermissions.clear();
     tab.state.pendingPermission = undefined;
+    this.clearPendingElicitations(tab);
     if (!tab.state.sessionId.startsWith("pending-")) {
       this.acp.cancel(tab.state.sessionId);
     }
@@ -1633,6 +1657,37 @@ export class ChatController implements vscode.Disposable {
         : { outcome: "selected", optionId };
     resolvePerm(outcome);
     this.post(tab, { type: "permissionResolved", requestId });
+  }
+
+  private clearPendingElicitations(tab: ChatTab): void {
+    for (const [requestId, resolveElicit] of tab.pendingElicitations) {
+      resolveElicit({ action: "cancel" });
+      this.post(tab, { type: "elicitationResolved", requestId });
+    }
+    tab.pendingElicitations.clear();
+    tab.state.pendingElicitation = undefined;
+  }
+
+  private handleResolveElicitation(
+    tab: ChatTab,
+    requestId: string,
+    action: ElicitationAction,
+    content?: Record<string, unknown>,
+  ): void {
+    const resolveElicit = tab.pendingElicitations.get(requestId);
+    if (!resolveElicit) {
+      return;
+    }
+    tab.pendingElicitations.delete(requestId);
+    if (tab.state.pendingElicitation?.requestId === requestId) {
+      tab.state.pendingElicitation = undefined;
+    }
+    if (action === "accept") {
+      resolveElicit({ action: "accept", content: content ?? {} });
+    } else {
+      resolveElicit({ action });
+    }
+    this.post(tab, { type: "elicitationResolved", requestId });
   }
 
   private async handlePickFiles(tab: ChatTab, imagesOnly: boolean): Promise<void> {
@@ -1795,6 +1850,28 @@ export class ChatController implements vscode.Disposable {
     this.post(tab, {
       type: "permissionRequest",
       prompt: tab.state.pendingPermission,
+    });
+  }
+
+  private handleElicitationRequest(req: AcpElicitationRequest): void {
+    const tab = this.tabs.get(req.sessionId);
+    if (!tab || tab.disposed || !tab.state.running) {
+      req.resolve({ action: "cancel" });
+      return;
+    }
+
+    tab.pendingElicitations.set(req.requestId, req.resolve);
+    tab.state.pendingElicitation = {
+      requestId: req.requestId,
+      sessionId: req.sessionId,
+      toolCallId: req.toolCallId,
+      mode: req.mode,
+      message: req.message,
+      requestedSchema: req.requestedSchema,
+    };
+    this.post(tab, {
+      type: "elicitationRequest",
+      prompt: tab.state.pendingElicitation,
     });
   }
 

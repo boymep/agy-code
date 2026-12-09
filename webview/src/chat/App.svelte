@@ -5,6 +5,7 @@
     ChatMessage,
     ChatState,
     ChatToHostMessage,
+    ElicitationAction,
     ExtensionSettings,
     HostToChatMessage,
     LoadableModalKind,
@@ -21,6 +22,7 @@
   } from "../../../src/types";
   import { getVsCodeApi } from "../vscode";
   import Composer from "./Composer.svelte";
+  import ElicitationCard from "./ElicitationCard.svelte";
   import Message from "./Message.svelte";
   import Modal from "./Modal.svelte";
 
@@ -141,6 +143,14 @@
           chat.pendingPermission = undefined;
         }
         break;
+      case "elicitationRequest":
+        chat.pendingElicitation = msg.prompt;
+        break;
+      case "elicitationResolved":
+        if (chat.pendingElicitation?.requestId === msg.requestId) {
+          chat.pendingElicitation = undefined;
+        }
+        break;
       case "selectionChanged":
         chat.selection = msg.selection ?? undefined;
         break;
@@ -259,13 +269,21 @@
 
   $effect(() => {
     const prompt = chat.pendingPermission;
-    if (!prompt) {
+    const elicitation = chat.pendingElicitation;
+    if (!prompt && !elicitation) {
       return;
     }
     function handleEsc(event: KeyboardEvent): void {
-      if (event.key === "Escape" && !activeModal) {
-        event.preventDefault();
-        resolvePermission(prompt!.requestId, undefined, true);
+      if (event.key !== "Escape" || activeModal) {
+        return;
+      }
+      event.preventDefault();
+      if (prompt) {
+        resolvePermission(prompt.requestId, undefined, true);
+        return;
+      }
+      if (elicitation) {
+        resolveElicitation(elicitation.requestId, "cancel");
       }
     }
     window.addEventListener("keydown", handleEsc);
@@ -288,6 +306,7 @@
       last?.tools?.length ?? 0,
       chat.queued.length,
       chat.pendingPermission?.requestId ?? "",
+      chat.pendingElicitation?.requestId ?? "",
     ].join(":");
   });
 
@@ -575,6 +594,20 @@
     });
   }
 
+  function resolveElicitation(
+    requestId: string,
+    action: ElicitationAction,
+    content?: Record<string, unknown>,
+  ): void {
+    chat.pendingElicitation = undefined;
+    vscode.postMessage({
+      type: "resolveElicitation",
+      requestId,
+      action,
+      content,
+    });
+  }
+
   function permissionButtonClass(option: PermissionOption): string {
     const kind = option.kind.toLowerCase();
     if (kind.includes("allow_once") || kind === "allow") {
@@ -753,6 +786,17 @@
         </div>
       </section>
     </div>
+  {/if}
+
+  {#if chat.pendingElicitation}
+    {#key chat.pendingElicitation.requestId}
+      <div class="banner-wrap">
+        <ElicitationCard
+          prompt={chat.pendingElicitation}
+          onResolve={resolveElicitation}
+        />
+      </div>
+    {/key}
   {/if}
 
   {#if chat.queued.length > 0}

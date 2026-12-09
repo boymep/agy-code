@@ -592,6 +592,145 @@ test.describe("Chat webview", () => {
     errors.assertClean();
   });
 
+  test("renders interactive elicitation poll card for single-select, multi-select, other, decline, and Escape cancel", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({ running: true }),
+    });
+    await clearPosted(page);
+
+    await sendHostMessage(page, {
+      type: "elicitationRequest",
+      prompt: {
+        requestId: "elicit-1",
+        sessionId: "session-1",
+        mode: "form",
+        message: "The agent has 2 questions.",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            q0: {
+              type: "string",
+              title: "Which database?",
+              oneOf: [
+                { const: "pg", title: "PostgreSQL" },
+                { const: "sqlite", title: "SQLite" },
+              ],
+            },
+            q0_other: {
+              type: "string",
+              title: "Other",
+              description: "Optional free-form answer",
+            },
+            q1: {
+              type: "array",
+              title: "Which features?",
+              items: {
+                anyOf: [
+                  { const: "auth", title: "Auth" },
+                  { const: "billing", title: "Billing" },
+                ],
+              },
+            },
+          },
+          required: ["q0", "q1"],
+        },
+      },
+    });
+
+    const card = page.locator(".elicit-card");
+    await expect(card).toBeVisible();
+    await expect(card).toContainText("The agent has 2 questions.");
+    await expect(card).toContainText("Which database?");
+    await expect(card).toContainText("Which features?");
+
+    const submitBtn = card.getByRole("button", { name: "Submit" });
+    await expect(submitBtn).toBeDisabled();
+
+    await card.getByRole("radio", { name: "PostgreSQL" }).click();
+    await expect(submitBtn).toBeDisabled();
+
+    await card.getByRole("checkbox", { name: "Auth" }).click();
+    await card.getByRole("checkbox", { name: "Billing" }).click();
+    await expect(submitBtn).toBeEnabled();
+
+    await card.getByPlaceholder("Other (optional)").fill("With pgvector");
+    await submitBtn.click();
+    await expect(card).toHaveCount(0);
+
+    await sendHostMessage(page, {
+      type: "elicitationRequest",
+      prompt: {
+        requestId: "elicit-2",
+        sessionId: "session-1",
+        mode: "form",
+        message: "The agent has a question.",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            q0: {
+              type: "string",
+              title: "Proceed?",
+              oneOf: [{ const: "yes", title: "Yes" }],
+            },
+          },
+        },
+      },
+    });
+    await expect(card).toBeVisible();
+    await card.getByRole("button", { name: "Decline" }).click();
+    await expect(card).toHaveCount(0);
+
+    await sendHostMessage(page, {
+      type: "elicitationRequest",
+      prompt: {
+        requestId: "elicit-3",
+        sessionId: "session-1",
+        mode: "form",
+        message: "One more question",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            note: { type: "string", title: "Note" },
+          },
+        },
+      },
+    });
+    await expect(card).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(card).toHaveCount(0);
+
+    const posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toEqual([
+      {
+        type: "resolveElicitation",
+        requestId: "elicit-1",
+        action: "accept",
+        content: {
+          q0: "pg",
+          q0_other: "With pgvector",
+          q1: ["auth", "billing"],
+        },
+      },
+      {
+        type: "resolveElicitation",
+        requestId: "elicit-2",
+        action: "decline",
+      },
+      {
+        type: "resolveElicitation",
+        requestId: "elicit-3",
+        action: "cancel",
+      },
+    ]);
+
+    errors.assertClean();
+  });
+
   test("renders italic success and error notice messages for slash commands", async ({
     page,
   }) => {

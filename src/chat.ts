@@ -180,6 +180,8 @@ interface ChatTab {
   activeAssistantId?: string;
   pendingPermissions: Map<string, (outcome: PermissionOutcome) => void>;
   pendingElicitations: Map<string, (result: ElicitationResult) => void>;
+  /** True while the tab icon shows the unread dot. */
+  unread?: boolean;
 }
 
 function asString(value: unknown): string | undefined {
@@ -926,6 +928,7 @@ export class ChatController implements vscode.Disposable {
 
     panel.onDidChangeViewState((event) => {
       if (event.webviewPanel.active) {
+        this.setTabUnread(tab, false);
         this.lastFocusedSessionId = tab.state.sessionId;
         if (tab.persisted && !tab.state.sessionId.startsWith("pending-")) {
           this.sidebar.setActiveSession(tab.state.sessionId);
@@ -1507,6 +1510,7 @@ export class ChatController implements vscode.Disposable {
         messageId: assistantMessage.id,
         stopReason: res.stopReason,
       });
+      this.setTabUnread(tab, !tab.panel.active);
       void this.drainQueue(tab);
     } catch (err) {
       if (tab.disposed || tab.turnToken !== token) {
@@ -1540,8 +1544,25 @@ export class ChatController implements vscode.Disposable {
         this.post(tab, { type: "error", message });
       }
       this.post(tab, { type: "turnDone", messageId: assistantMessage.id });
+      this.setTabUnread(tab, !tab.panel.active);
       void this.drainQueue(tab);
     }
+  }
+
+  /**
+   * Show an "unread" dot on the editor tab icon when a turn finishes while the
+   * tab is in the background, and clear it once the tab is focused again.
+   */
+  private setTabUnread(tab: ChatTab, unread: boolean): void {
+    if (tab.disposed || tab.unread === unread) {
+      return;
+    }
+    tab.unread = unread;
+    const suffix = unread ? "-unread" : "";
+    tab.panel.iconPath = {
+      light: vscode.Uri.joinPath(this.extensionUri, "media", `agy-tab-light${suffix}.svg`),
+      dark: vscode.Uri.joinPath(this.extensionUri, "media", `agy-tab-dark${suffix}.svg`),
+    };
   }
 
   private handleCancel(tab: ChatTab): void {

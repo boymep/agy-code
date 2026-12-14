@@ -2,6 +2,11 @@
 
 All notable changes to **Agy Code** will be documented in this file.
 
+## 0.1.10
+
+### Changed
+- Increased wide-screen max width by `60px`: composer and banners cap at `710px` (`--agy-composer-width`), chat stream caps at `640px` (`--agy-chat-width`).
+
 ## 0.1.9
 
 ### Changed

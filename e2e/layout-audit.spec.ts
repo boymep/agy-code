@@ -233,12 +233,12 @@ test.describe("Layout and theme visual audit", () => {
         expect(streamBox).not.toBeNull();
         expect(composerBox).not.toBeNull();
 
-        expect(Math.abs(streamBox!.width - 580)).toBeLessThanOrEqual(2);
+        expect(Math.abs(streamBox!.width - 640)).toBeLessThanOrEqual(2);
         expect(
           Math.abs(streamBox!.x + streamBox!.width / 2 - cfg.width / 2)
         ).toBeLessThanOrEqual(2);
 
-        expect(Math.abs(composerBox!.width - 650)).toBeLessThanOrEqual(2);
+        expect(Math.abs(composerBox!.width - 710)).toBeLessThanOrEqual(2);
         expect(
           Math.abs(composerBox!.x + composerBox!.width / 2 - cfg.width / 2)
         ).toBeLessThanOrEqual(2);

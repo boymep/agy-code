@@ -21,8 +21,8 @@
   --agy-font: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
   --agy-mono: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, Menlo, monospace);
   --agy-ctrl-h: 26px;
-  --agy-chat-width: clamp(min(100%, 540px), 80%, 580px);
-  --agy-composer-width: clamp(min(100%, 540px), 90%, 650px);
+  --agy-chat-width: clamp(min(100%, 540px), 80%, 640px);
+  --agy-composer-width: clamp(min(100%, 540px), 90%, 710px);
   --agy-r-sm: 4px;
   --agy-r-md: 6px;
   --agy-r-lg: 10px;

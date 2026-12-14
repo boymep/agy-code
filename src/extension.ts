@@ -124,6 +124,8 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
   );
+
+  chat.recoverOrphanedTabs();
 }
 
 export function deactivate(): void {

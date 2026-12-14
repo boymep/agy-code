@@ -4,10 +4,13 @@ import type * as vscode from "vscode";
 vi.mock("vscode", () => ({}));
 
 import {
+  OpenTabStore,
   RecoveryStore,
+  findChatWebviewTabs,
   formatSlashNotice,
   formatTokens,
   parseSlashCommand,
+  type OpenTabRecord,
 } from "../chat";
 
 describe("parseSlashCommand", () => {
@@ -168,5 +171,133 @@ describe("RecoveryStore", () => {
     emptyStore.save("sess-1", { running: true, queued: [], updatedAt: 1 });
     emptyStore.clear("sess-1");
     expect(emptyStore.consume("sess-1")).toBeUndefined();
+  });
+});
+
+describe("OpenTabStore", () => {
+  it("saves and reads fresh cloned records across store instances", () => {
+    const memento = makeMemento();
+    const storeA = new OpenTabStore(memento);
+    const storeB = new OpenTabStore(memento);
+    const input: OpenTabRecord[] = [
+      {
+        sessionId: "sess-1",
+        title: "First chat",
+        cwd: "/repo",
+        viewColumn: 1,
+        active: true,
+      },
+      {
+        sessionId: "sess-2",
+        title: "Second chat",
+        cwd: "/repo",
+        viewColumn: 2,
+        active: false,
+      },
+    ];
+
+    storeA.save(input);
+    input[0].title = "Mutated input";
+    input.push({
+      sessionId: "sess-3",
+      title: "Extra",
+      cwd: "/repo",
+      active: false,
+    });
+
+    const listed = storeB.list();
+    expect(listed).toEqual([
+      {
+        sessionId: "sess-1",
+        title: "First chat",
+        cwd: "/repo",
+        viewColumn: 1,
+        active: true,
+      },
+      {
+        sessionId: "sess-2",
+        title: "Second chat",
+        cwd: "/repo",
+        viewColumn: 2,
+        active: false,
+      },
+    ]);
+
+    listed[0].title = "Mutated output";
+    expect(storeA.list()[0].title).toBe("First chat");
+  });
+
+  it("filters malformed and pending entries and handles missing storage", () => {
+    const memento = makeMemento();
+    void memento.update("agyCode.openTabs.v1", [
+      null,
+      "invalid",
+      { sessionId: "", title: "Empty", cwd: "/repo", active: false },
+      { sessionId: "   ", title: "Blank", cwd: "/repo", active: false },
+      { sessionId: "pending-1", title: "Draft", cwd: "/repo", active: true },
+      {
+        sessionId: "sess-ok",
+        title: 123,
+        cwd: undefined,
+        viewColumn: "not-a-number",
+        active: 1,
+      },
+    ]);
+
+    const store = new OpenTabStore(memento);
+    expect(store.list()).toEqual([
+      {
+        sessionId: "sess-ok",
+        title: "",
+        cwd: "",
+        viewColumn: undefined,
+        active: true,
+      },
+    ]);
+
+    void memento.update("agyCode.openTabs.v1", "not-an-array");
+    expect(store.list()).toEqual([]);
+
+    const emptyStore = new OpenTabStore();
+    emptyStore.save([
+      { sessionId: "sess-1", title: "A", cwd: "/repo", active: true },
+    ]);
+    expect(emptyStore.list()).toEqual([]);
+  });
+});
+
+describe("findChatWebviewTabs", () => {
+  it("matches chat webview tabs and ignores editors and other webviews", () => {
+    const chatPrefixed: { id: string; input: unknown } = {
+      id: "t1",
+      input: { viewType: "mainThreadWebview-agyCode.chat" },
+    };
+    const chatDirect: { id: string; input: unknown } = {
+      id: "t2",
+      input: { viewType: "agyCode.chat" },
+    };
+    const sidebarWebview: { id: string; input: unknown } = {
+      id: "t3",
+      input: { viewType: "mainThreadWebview-agyCode.sessions" },
+    };
+    const otherWebview: { id: string; input: unknown } = {
+      id: "t4",
+      input: { viewType: "mainThreadWebview-markdown.preview" },
+    };
+    const textEditor: { id: string; input: unknown } = {
+      id: "t5",
+      input: { uri: "file:///repo/src/chat.ts" },
+    };
+    const nullInput: { id: string; input: unknown } = {
+      id: "t6",
+      input: null,
+    };
+
+    const matched = findChatWebviewTabs([
+      { tabs: [textEditor, chatPrefixed, sidebarWebview] },
+      { tabs: [otherWebview, chatDirect, nullInput] },
+    ]);
+
+    expect(matched).toEqual([chatPrefixed, chatDirect]);
   });
 });

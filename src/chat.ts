@@ -57,7 +57,91 @@ import type {
 } from "./types";
 
 export const DIFF_SCHEME = "agy-code-diff";
+const CHAT_VIEW_TYPE = "agyCode.chat";
 const RECOVERY_STORAGE_KEY = "agyCode.recovery.v1";
+const OPEN_TABS_STORAGE_KEY = "agyCode.openTabs.v1";
+
+export interface OpenTabRecord {
+  sessionId: string;
+  title: string;
+  cwd: string;
+  viewColumn?: number;
+  active: boolean;
+}
+
+export class OpenTabStore {
+  private readonly storage?: vscode.Memento;
+
+  constructor(storage?: vscode.Memento) {
+    this.storage = storage;
+  }
+
+  list(): OpenTabRecord[] {
+    const raw = this.storage?.get<unknown>(OPEN_TABS_STORAGE_KEY);
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+    const records: OpenTabRecord[] = [];
+    for (const entry of raw) {
+      if (!entry || typeof entry !== "object") {
+        continue;
+      }
+      const obj = entry as Record<string, unknown>;
+      const sessionId = asString(obj.sessionId)?.trim();
+      if (!sessionId || sessionId.startsWith("pending-")) {
+        continue;
+      }
+      records.push({
+        sessionId,
+        title: asString(obj.title) ?? "",
+        cwd: asString(obj.cwd) ?? "",
+        viewColumn: asNumber(obj.viewColumn),
+        active: Boolean(obj.active),
+      });
+    }
+    return records;
+  }
+
+  save(records: OpenTabRecord[]): Thenable<void> | void {
+    if (!this.storage) {
+      return;
+    }
+    const next: OpenTabRecord[] = [];
+    for (const record of records) {
+      const sessionId = record.sessionId.trim();
+      if (!sessionId || sessionId.startsWith("pending-")) {
+        continue;
+      }
+      next.push({
+        sessionId,
+        title: record.title,
+        cwd: record.cwd,
+        viewColumn: record.viewColumn,
+        active: record.active,
+      });
+    }
+    return this.storage.update(OPEN_TABS_STORAGE_KEY, next);
+  }
+}
+
+export function findChatWebviewTabs<T extends { input: unknown }>(
+  tabGroups: readonly { readonly tabs: readonly T[] }[],
+): T[] {
+  const result: T[] = [];
+  for (const group of tabGroups) {
+    for (const tab of group.tabs) {
+      const input = tab.input;
+      if (!input || typeof input !== "object") {
+        continue;
+      }
+      const viewType = asString((input as { viewType?: unknown }).viewType);
+      if (viewType?.endsWith(CHAT_VIEW_TYPE)) {
+        result.push(tab);
+      }
+    }
+  }
+  return result;
+}
 
 export interface InterruptedSession {
   running: boolean;
@@ -461,6 +545,11 @@ function extractSelection(editor: vscode.TextEditor): SelectionContext | null {
   };
 }
 
+interface OpenTabOptions {
+  viewColumn?: vscode.ViewColumn;
+  preserveFocus?: boolean;
+}
+
 export class ChatController implements vscode.Disposable {
   private readonly extensionUri: vscode.Uri;
   private readonly acp: AcpClient;
@@ -469,11 +558,14 @@ export class ChatController implements vscode.Disposable {
   private readonly output?: vscode.OutputChannel;
   private readonly onRestartServer?: () => Promise<void>;
   private readonly recovery: RecoveryStore;
+  private readonly openTabs: OpenTabStore;
   private readonly tabs = new Map<string, ChatTab>();
   private readonly disposables: vscode.Disposable[] = [];
   private readonly unsubscribes: Array<() => void> = [];
   private shuttingDown = false;
   private pendingCounter = 0;
+  private revivedPanelCount = 0;
+  private orphanRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
   private lastFocusedSessionId?: string;
   private lastTextEditor?: vscode.TextEditor;
   private currentSelection: SelectionContext | null = null;
@@ -494,6 +586,7 @@ export class ChatController implements vscode.Disposable {
     this.output = output;
     this.onRestartServer = onRestartServer;
     this.recovery = new RecoveryStore(workspaceState);
+    this.openTabs = new OpenTabStore(workspaceState);
 
     const initialEditor = vscode.window.activeTextEditor;
     if (initialEditor) {
@@ -528,6 +621,10 @@ export class ChatController implements vscode.Disposable {
 
   dispose(): void {
     this.shuttingDown = true;
+    if (this.orphanRecoveryTimer) {
+      clearTimeout(this.orphanRecoveryTimer);
+      this.orphanRecoveryTimer = undefined;
+    }
     for (const unsub of this.unsubscribes) {
       unsub();
     }
@@ -540,11 +637,114 @@ export class ChatController implements vscode.Disposable {
     this.tabs.clear();
   }
 
-  async openNewSession(): Promise<void> {
+  recoverOrphanedTabs(delayMs = 250): void {
+    if (findChatWebviewTabs(vscode.window.tabGroups?.all ?? []).length === 0) {
+      return;
+    }
+    if (this.orphanRecoveryTimer) {
+      clearTimeout(this.orphanRecoveryTimer);
+    }
+    this.orphanRecoveryTimer = setTimeout(() => {
+      this.orphanRecoveryTimer = undefined;
+      void this.replaceOrphanedTabs();
+    }, delayMs);
+  }
+
+  private async replaceOrphanedTabs(): Promise<void> {
+    if (
+      this.shuttingDown ||
+      this.revivedPanelCount > 0 ||
+      this.tabs.size > 0
+    ) {
+      return;
+    }
+    const stillOpen = findChatWebviewTabs(vscode.window.tabGroups?.all ?? []);
+    if (stillOpen.length === 0) {
+      return;
+    }
+
+    const activeOrphan = stillOpen.find((tab) => tab.isActive);
+    const hadActive = Boolean(activeOrphan);
+    const fallbackColumn = (activeOrphan ?? stillOpen[0]).group.viewColumn;
+
+    try {
+      await vscode.window.tabGroups.close(stillOpen, true);
+    } catch (err) {
+      this.output?.appendLine(
+        `[warn] Failed to close orphaned chat tabs: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+
+    if (this.shuttingDown) {
+      return;
+    }
+
+    const saved = this.openTabs.list();
+    if (saved.length > 0) {
+      const seen = new Set<string>();
+      const unique: OpenTabRecord[] = [];
+      for (const record of saved) {
+        if (seen.has(record.sessionId)) {
+          continue;
+        }
+        seen.add(record.sessionId);
+        unique.push(record);
+      }
+      await Promise.allSettled(
+        unique.map((record) =>
+          this.openExistingSession(record.sessionId, record.title, record.cwd, {
+            viewColumn: record.viewColumn as vscode.ViewColumn | undefined,
+            preserveFocus: !record.active,
+          }),
+        ),
+      );
+      return;
+    }
+
+    await this.openNewSession({
+      viewColumn: fallbackColumn,
+      preserveFocus: !hadActive,
+    });
+  }
+
+  private syncOpenTabs(): void {
+    if (this.shuttingDown) {
+      return;
+    }
+    const records: OpenTabRecord[] = [];
+    for (const tab of this.tabs.values()) {
+      if (
+        tab.disposed ||
+        !tab.persisted ||
+        tab.state.sessionId.startsWith("pending-")
+      ) {
+        continue;
+      }
+      records.push({
+        sessionId: tab.state.sessionId,
+        title: tab.state.title,
+        cwd: tab.state.cwd,
+        viewColumn: tab.panel.viewColumn,
+        active: tab.panel.active,
+      });
+    }
+    void this.openTabs.save(records);
+  }
+
+  async openNewSession(options?: OpenTabOptions): Promise<void> {
     const cwd = this.resolveDefaultCwd();
     const pendingId = `pending-${++this.pendingCounter}`;
-    const tab = this.createTab(pendingId, "New Session", cwd, false, false);
-    tab.shouldFocusComposer = true;
+    const tab = this.createTab(
+      pendingId,
+      "New Session",
+      cwd,
+      false,
+      false,
+      options,
+    );
+    tab.shouldFocusComposer = !options?.preserveFocus;
     this.tabs.set(pendingId, tab);
     await this.initNewTab(tab, pendingId);
   }
@@ -553,22 +753,38 @@ export class ChatController implements vscode.Disposable {
     sessionId: string,
     title?: string,
     cwd?: string,
+    options?: OpenTabOptions,
   ): Promise<void> {
     const existing = this.tabs.get(sessionId);
     if (existing) {
-      existing.panel.reveal(existing.panel.viewColumn ?? vscode.ViewColumn.Active);
-      this.lastFocusedSessionId = sessionId;
-      this.sidebar.setActiveSession(sessionId);
-      this.post(existing, { type: "focusComposer" });
+      if (!options?.preserveFocus) {
+        existing.panel.reveal(
+          options?.viewColumn ??
+            existing.panel.viewColumn ??
+            vscode.ViewColumn.Active,
+          false,
+        );
+        this.lastFocusedSessionId = sessionId;
+        this.sidebar.setActiveSession(sessionId);
+        this.post(existing, { type: "focusComposer" });
+      }
       return;
     }
 
     const sessionCwd = cwd || this.resolveDefaultCwd();
     const initialTitle =
       this.sidebar.getCustomTitle(sessionId) ?? (title || "Agy Code");
-    const tab = this.createTab(sessionId, initialTitle, sessionCwd, true, true);
-    tab.shouldFocusComposer = true;
+    const tab = this.createTab(
+      sessionId,
+      initialTitle,
+      sessionCwd,
+      true,
+      true,
+      options,
+    );
+    tab.shouldFocusComposer = !options?.preserveFocus;
     this.tabs.set(sessionId, tab);
+    this.syncOpenTabs();
     await this.loadExistingTab(tab);
   }
 
@@ -576,6 +792,7 @@ export class ChatController implements vscode.Disposable {
     panel: vscode.WebviewPanel,
     savedState: unknown,
   ): Promise<void> {
+    this.revivedPanelCount += 1;
     const saved =
       savedState && typeof savedState === "object"
         ? (savedState as PersistedWebviewState)
@@ -597,6 +814,7 @@ export class ChatController implements vscode.Disposable {
           "Agy Code");
       const tab = this.attachTab(panel, sessionId, title, cwd, true, true);
       this.tabs.set(sessionId, tab);
+      this.syncOpenTabs();
       void this.loadExistingTab(tab);
       return;
     }
@@ -633,7 +851,7 @@ export class ChatController implements vscode.Disposable {
         this.sidebar.setActiveSession(undefined);
       }
       this.post(tab, { type: "init", state: tab.state });
-      if (tab.panel.active && tab.ready) {
+      if (tab.shouldFocusComposer && tab.panel.active && tab.ready) {
         tab.shouldFocusComposer = false;
         this.post(tab, { type: "focusComposer" });
       }
@@ -692,8 +910,9 @@ export class ChatController implements vscode.Disposable {
       if (tab.panel.active) {
         this.sidebar.setActiveSession(sessionId);
       }
+      this.syncOpenTabs();
       this.post(tab, { type: "init", state: tab.state });
-      if (tab.panel.active && tab.ready) {
+      if (tab.shouldFocusComposer && tab.panel.active && tab.ready) {
         tab.shouldFocusComposer = false;
         this.post(tab, { type: "focusComposer" });
       }
@@ -786,17 +1005,23 @@ export class ChatController implements vscode.Disposable {
     }
     tab.state.title = title;
     tab.panel.title = title;
+    this.syncOpenTabs();
     this.post(tab, { type: "state", state: tab.state });
   }
 
   syncTabTitles(): void {
+    let changed = false;
     for (const [sessionId, tab] of this.tabs) {
       const customTitle = this.sidebar.getCustomTitle(sessionId);
       if (customTitle && customTitle !== tab.state.title) {
         tab.state.title = customTitle;
         tab.panel.title = customTitle;
+        changed = true;
         this.post(tab, { type: "state", state: tab.state });
       }
+    }
+    if (changed) {
+      this.syncOpenTabs();
     }
   }
 
@@ -847,11 +1072,15 @@ export class ChatController implements vscode.Disposable {
     cwd: string,
     replayMode: boolean,
     persisted: boolean,
+    options?: OpenTabOptions,
   ): ChatTab {
     const panel = vscode.window.createWebviewPanel(
-      "agyCode.chat",
+      CHAT_VIEW_TYPE,
       title,
-      vscode.ViewColumn.Active,
+      {
+        viewColumn: options?.viewColumn ?? vscode.ViewColumn.Active,
+        preserveFocus: options?.preserveFocus ?? false,
+      },
       {
         enableScripts: true,
         retainContextWhenHidden: true,
@@ -933,6 +1162,7 @@ export class ChatController implements vscode.Disposable {
           this.sidebar.setActiveSession(undefined);
         }
       }
+      this.syncOpenTabs();
     });
 
     panel.onDidDispose(() => {
@@ -959,6 +1189,7 @@ export class ChatController implements vscode.Disposable {
         if (!tab.persisted && !tab.state.sessionId.startsWith("pending-")) {
           this.sidebar.discardSession(tab.state.sessionId);
         }
+        this.syncOpenTabs();
       }
       const nextActive = Array.from(this.tabs.values()).find((t) => t.panel.active);
       this.sidebar.setActiveSession(
@@ -1451,8 +1682,10 @@ export class ChatController implements vscode.Disposable {
       if (tab.panel.active) {
         this.sidebar.setActiveSession(tab.state.sessionId);
       }
+      this.syncOpenTabs();
     } else if (titleUpdated) {
       this.sidebar.updateSessionTitle(tab.state.sessionId, tab.state.title);
+      this.syncOpenTabs();
     }
 
     this.sidebar.setRunning(tab.state.sessionId, true);
@@ -2006,6 +2239,7 @@ export class ChatController implements vscode.Disposable {
           tab.state.title = title;
           tab.panel.title = title;
           this.sidebar.updateSessionTitle(event.sessionId, title);
+          this.syncOpenTabs();
         } else if (asString(update.updatedAt)) {
           this.sidebar.touchSession(event.sessionId);
         }

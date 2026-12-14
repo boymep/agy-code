@@ -2,6 +2,11 @@
 
 All notable changes to **Agy Code** will be documented in this file.
 
+## 0.1.7
+
+### Fixed
+- Automatically detect and replace orphaned `agyCode.chat` webview tabs after **Restart Extension Host** ("Restart Extensions") using persisted open-tab metadata (`workspaceState`) and `vscode.window.tabGroups`, so chats stay responsive without requiring **Reload Window**.
+
 ## 0.1.6
 
 ### Added

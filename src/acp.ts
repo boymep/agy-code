@@ -6,6 +6,7 @@ import { normalizeElicitationSchema } from "./elicitation";
 import {
   formatSpawnError,
   needsWindowsShell,
+  normalizeAcpCwd,
   resolveAgyBinary,
 } from "./proxy";
 import { maskSensitiveText } from "./redact";
@@ -379,7 +380,7 @@ export class AcpClient {
       }
       sessions.push({
         sessionId,
-        cwd: asString(item.cwd) ?? "",
+        cwd: normalizeAcpCwd(asString(item.cwd) ?? ""),
         title: asString(item.title) ?? "Untitled",
         updatedAt: asString(item.updatedAt) ?? "",
       });

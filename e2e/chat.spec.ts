@@ -935,4 +935,130 @@ test.describe("Chat webview", () => {
 
     errors.assertClean();
   });
+
+  test("resolves local markdown images, image links, ACP inline images, and user chips with Lightbox", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    const pngBase64 = Buffer.from(ONE_PIXEL_PNG).toString("base64");
+    const pngDataUrl = `data:image/png;base64,${pngBase64}`;
+    const now = Date.now();
+
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        messages: [
+          {
+            id: "u-img",
+            role: "user",
+            text: "Check my screenshot",
+            attachments: [
+              {
+                id: "att-1",
+                name: "upload.png",
+                path: "/tmp/upload.png",
+                mimeType: "image/png",
+                kind: "image",
+                content: pngBase64,
+              },
+            ],
+            timestamp: now,
+          },
+          {
+            id: "a-img",
+            role: "assistant",
+            text: "Inline:\n\n![shot](/tmp/shot.png)\n\nSee [dark.png](file:///tmp/dark.png).",
+            images: [
+              {
+                id: "acp-img-1",
+                mimeType: "image/png",
+                data: pngBase64,
+                name: "acp-capture.png",
+              },
+            ],
+            timestamp: now + 1,
+          },
+        ],
+      }),
+    });
+
+    await page.waitForFunction(() => {
+      const w = window as unknown as { __posted?: Array<{ type?: string; src?: string }> };
+      const reqs = (w.__posted ?? []).filter((m) => m.type === "resolveImage");
+      return reqs.length >= 2;
+    });
+
+    const resolveMsgs = (await getPosted<ChatToHostMessage>(page)).filter(
+      (m) => m.type === "resolveImage"
+    );
+    expect(resolveMsgs).toEqual(
+      expect.arrayContaining([
+        { type: "resolveImage", src: "/tmp/shot.png" },
+        { type: "resolveImage", src: "file:///tmp/dark.png" },
+      ])
+    );
+
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/shot.png",
+      dataUrl: pngDataUrl,
+    });
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "file:///tmp/dark.png",
+      dataUrl: pngDataUrl,
+    });
+
+    const localMdImg = page.locator('.md img[data-local-src="/tmp/shot.png"]');
+    await expect(localMdImg).toHaveAttribute("src", pngDataUrl);
+    await expect(localMdImg).not.toHaveClass(/is-local/);
+
+    await localMdImg.click();
+    const lightbox = page.locator(".lightbox");
+    await expect(lightbox).toBeVisible();
+    await expect(lightbox.locator("img")).toHaveAttribute("src", pngDataUrl);
+
+    await clearPosted(page);
+    await lightbox.getByRole("button", { name: "Open in Editor" }).click();
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "openFile", path: "/tmp/shot.png" },
+    ]);
+
+    await page.keyboard.press("Escape");
+    await expect(lightbox).toHaveCount(0);
+
+    await clearPosted(page);
+    const fileLink = page.locator('.md a[data-file-href="file:///tmp/dark.png"]');
+    await expect(fileLink).toBeVisible();
+    await fileLink.click();
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "openFile", path: "file:///tmp/dark.png" },
+    ]);
+
+    const previewCards = page.locator(".msg-images .msg-image-card");
+    await expect(previewCards).toHaveCount(2);
+
+    await previewCards.nth(0).click();
+    await expect(lightbox).toBeVisible();
+    await expect(lightbox.locator(".lightbox-caption")).toHaveText("acp-capture.png");
+    await page.keyboard.press("Escape");
+    await expect(lightbox).toHaveCount(0);
+
+    await previewCards.nth(1).click();
+    await expect(lightbox).toBeVisible();
+    await expect(lightbox.locator(".lightbox-caption")).toHaveText("dark.png");
+    await page.keyboard.press("Escape");
+    await expect(lightbox).toHaveCount(0);
+
+    const userChip = page.locator(".msg-user button.att-chip.att-image");
+    await expect(userChip).toBeVisible();
+    await userChip.click();
+    await expect(lightbox).toBeVisible();
+    await expect(lightbox.locator(".lightbox-caption")).toHaveText("upload.png");
+    await lightbox.getByRole("button", { name: "Close preview" }).click();
+    await expect(lightbox).toHaveCount(0);
+
+    errors.assertClean();
+  });
 });

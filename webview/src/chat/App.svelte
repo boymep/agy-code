@@ -80,6 +80,9 @@
     settingsPath: string;
     mcpConfigPath: string;
   } | null>(null);
+  let resolvedImages = $state<Record<string, { dataUrl?: string; error?: string }>>({});
+  const requestedImages = new Set<string>();
+  let previewImage = $state<{ src: string; alt: string; filePath?: string } | null>(null);
 
   function ensureAssistantMessage(messageId: string): ChatMessage {
     const existing = chat.messages.find((m) => m.id === messageId);
@@ -234,6 +237,12 @@
           modalError = msg.message;
         }
         break;
+      case "imageResolved":
+        resolvedImages = {
+          ...resolvedImages,
+          [msg.src]: { dataUrl: msg.dataUrl, error: msg.error },
+        };
+        break;
     }
   }
 
@@ -268,13 +277,26 @@
   });
 
   $effect(() => {
+    function handlePreviewEsc(event: KeyboardEvent): void {
+      if (event.key !== "Escape" || !previewImage) {
+        return;
+      }
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      previewImage = null;
+    }
+    window.addEventListener("keydown", handlePreviewEsc, true);
+    return () => window.removeEventListener("keydown", handlePreviewEsc, true);
+  });
+
+  $effect(() => {
     const prompt = chat.pendingPermission;
     const elicitation = chat.pendingElicitation;
     if (!prompt && !elicitation) {
       return;
     }
     function handleEsc(event: KeyboardEvent): void {
-      if (event.key !== "Escape" || activeModal) {
+      if (event.key !== "Escape" || activeModal || previewImage) {
         return;
       }
       event.preventDefault();
@@ -304,6 +326,7 @@
       last?.text.length ?? 0,
       last?.thoughts?.length ?? 0,
       last?.tools?.length ?? 0,
+      last?.images?.length ?? 0,
       chat.queued.length,
       chat.pendingPermission?.requestId ?? "",
       chat.pendingElicitation?.requestId ?? "",
@@ -424,6 +447,26 @@
 
   function handleOpenFile(path: string, line?: number): void {
     vscode.postMessage({ type: "openFile", path, line });
+  }
+
+  function handleResolveImage(src: string): void {
+    if (!src || requestedImages.has(src)) {
+      return;
+    }
+    requestedImages.add(src);
+    vscode.postMessage({ type: "resolveImage", src });
+  }
+
+  function handlePreviewImage(image: {
+    src: string;
+    alt: string;
+    filePath?: string;
+  }): void {
+    previewImage = image;
+  }
+
+  function closePreview(): void {
+    previewImage = null;
   }
 
   function handleOpenDiff(diff: ToolDiff): void {
@@ -672,6 +715,9 @@
           {#each chat.messages as msg (msg.id)}
             <Message
               message={msg}
+              {resolvedImages}
+              onResolveImage={handleResolveImage}
+              onPreviewImage={handlePreviewImage}
               onOpenFile={handleOpenFile}
               onOpenDiff={handleOpenDiff}
               onCopy={handleCopy}
@@ -901,6 +947,62 @@
       onTogglePlugin={handleTogglePlugin}
       onUpdateSetting={handleUpdateSetting}
     />
+  {/if}
+
+  {#if previewImage}
+    {@const img = previewImage}
+    <div class="lightbox-backdrop">
+      <button
+        type="button"
+        class="lightbox-hit"
+        tabindex="-1"
+        aria-label="Close image preview"
+        onclick={closePreview}
+      ></button>
+      <div
+        class="lightbox"
+        role="dialog"
+        aria-modal="true"
+        aria-label={img.alt || "Image preview"}
+        tabindex="-1"
+      >
+        <div class="lightbox-bar">
+          <span class="lightbox-caption" title={img.alt || img.filePath || ""}>
+            {img.alt || img.filePath || "Image"}
+          </span>
+          <div class="lightbox-actions">
+            {#if img.filePath}
+              <button
+                type="button"
+                class="btn"
+                onclick={() => handleOpenFile(img.filePath!)}
+              >
+                Open in Editor
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="icon-btn"
+              title="Close (Esc)"
+              aria-label="Close preview"
+              onclick={closePreview}
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="lightbox-stage">
+          <img src={img.src} alt={img.alt} />
+        </div>
+      </div>
+    </div>
   {/if}
 </div>
 
@@ -1179,5 +1281,94 @@
   .queued-remove:hover {
     background: var(--agy-surface-hover);
     color: var(--agy-fg);
+  }
+
+  .lightbox-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: rgba(0, 0, 0, 0.72);
+    animation: agy-fade-in 120ms ease;
+  }
+
+  .lightbox-hit {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    cursor: zoom-out;
+  }
+
+  .lightbox {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    max-width: min(92vw, 1100px);
+    max-height: 90vh;
+    border-radius: var(--agy-r-lg);
+    background: var(--agy-menu-bg);
+    border: 1px solid var(--agy-border-strong);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+    overflow: hidden;
+  }
+
+  .lightbox-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 38px;
+    padding: 6px 8px 6px 12px;
+    border-bottom: 1px solid var(--agy-border);
+  }
+
+  .lightbox-caption {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--agy-fg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lightbox-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .lightbox-stage {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    min-height: 0;
+    overflow: auto;
+    background: var(--agy-bg);
+  }
+
+  .lightbox-stage img {
+    display: block;
+    max-width: 100%;
+    max-height: calc(90vh - 66px);
+    width: auto;
+    height: auto;
+    border-radius: var(--agy-r-sm);
+    object-fit: contain;
+  }
+
+  @keyframes agy-fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
   }
 </style>

@@ -233,16 +233,12 @@ test.describe("Layout and theme visual audit", () => {
         expect(streamBox).not.toBeNull();
         expect(composerBox).not.toBeNull();
 
-        const streamRatio = streamBox!.width / cfg.width;
-        const composerRatio = composerBox!.width / cfg.width;
-        expect(streamRatio).toBeGreaterThanOrEqual(0.75);
-        expect(streamRatio).toBeLessThanOrEqual(0.85);
+        expect(Math.abs(streamBox!.width - 580)).toBeLessThanOrEqual(2);
         expect(
           Math.abs(streamBox!.x + streamBox!.width / 2 - cfg.width / 2)
         ).toBeLessThanOrEqual(2);
 
-        expect(composerRatio).toBeGreaterThanOrEqual(0.86);
-        expect(composerRatio).toBeLessThanOrEqual(0.94);
+        expect(Math.abs(composerBox!.width - 650)).toBeLessThanOrEqual(2);
         expect(
           Math.abs(composerBox!.x + composerBox!.width / 2 - cfg.width / 2)
         ).toBeLessThanOrEqual(2);

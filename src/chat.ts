@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, extname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, extname, posix, win32 } from "node:path";
 import * as vscode from "vscode";
 import {
   normalizeConfigOptions,
@@ -29,7 +29,7 @@ import {
   updateExtensionSetting,
 } from "./panels";
 import { evaluatePermission, pickAllowOption } from "./permissions";
-import { expandHome } from "./proxy";
+import { expandHome, normalizeAcpCwd } from "./proxy";
 import { fetchQuota } from "./quota";
 import { maskSensitiveText } from "./redact";
 import { buildWebviewHtml, getWorkspaceCwd } from "./sessions";
@@ -41,6 +41,7 @@ import type {
   ElicitationAction,
   ElicitationResult,
   HostToChatMessage,
+  InlineImage,
   LoadableModalKind,
   ModalData,
   NoticeTone,
@@ -205,6 +206,7 @@ export class RecoveryStore {
 
 const MAX_SELECTION_BYTES = 32 * 1024;
 const MAX_TEXT_FILE_BYTES = 512 * 1024;
+const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_DIFF_ENTRIES = 60;
 
 const IMAGE_MIME: Record<string, string> = {
@@ -213,7 +215,86 @@ const IMAGE_MIME: Record<string, string> = {
   ".jpeg": "image/jpeg",
   ".gif": "image/gif",
   ".webp": "image/webp",
+  ".svg": "image/svg+xml",
 };
+
+const OPEN_IMAGE_EXTS = new Set([...Object.keys(IMAGE_MIME), ".bmp", ".ico"]);
+const URI_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+const WIN_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
+
+function safeDecodeUri(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function resolveLocalFileTarget(
+  raw: string,
+  cwd: string,
+  homeDir: string = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): { path: string; line?: number } | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  let line: number | undefined;
+  const hashIdx = trimmed.indexOf("#");
+  if (hashIdx >= 0) {
+    const match = trimmed.slice(hashIdx + 1).match(/^L(\d+)/i);
+    if (match) {
+      line = Number(match[1]);
+    }
+  }
+
+  const clean = trimmed.split(/[?#]/, 1)[0];
+  if (!clean) {
+    return undefined;
+  }
+
+  const pathApi = platform === "win32" ? win32 : posix;
+  let candidate: string;
+  if (/^file:/i.test(clean)) {
+    const stripped = clean.replace(/^file:\/\/(?:localhost)?/i, "");
+    candidate = normalizeAcpCwd(safeDecodeUri(stripped), platform);
+  } else if (WIN_DRIVE_RE.test(clean)) {
+    candidate = normalizeAcpCwd(clean, platform);
+  } else if (URI_SCHEME_RE.test(clean)) {
+    return undefined;
+  } else {
+    candidate = normalizeAcpCwd(expandHome(clean, homeDir), platform);
+  }
+
+  if (!candidate) {
+    return undefined;
+  }
+
+  const normalizedCwd = cwd ? normalizeAcpCwd(cwd, platform) : "";
+  const resolved = pathApi.isAbsolute(candidate)
+    ? pathApi.resolve(candidate)
+    : normalizedCwd
+      ? pathApi.resolve(normalizedCwd, candidate)
+      : pathApi.resolve(candidate);
+  return { path: resolved, line };
+}
+
+export function resolveLocalImagePath(
+  src: string,
+  cwd: string,
+  homeDir: string = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const target = resolveLocalFileTarget(src, cwd, homeDir, platform);
+  if (!target) {
+    return undefined;
+  }
+  const pathApi = platform === "win32" ? win32 : posix;
+  const ext = pathApi.extname(target.path).toLowerCase();
+  return IMAGE_MIME[ext] ? target.path : undefined;
+}
 
 export class DiffContentProvider implements vscode.TextDocumentContentProvider {
   private readonly contents = new Map<string, string>();
@@ -282,6 +363,64 @@ function isBinaryBuffer(buf: Buffer): boolean {
 function stripDataUrlPrefix(value: string): string {
   const match = value.match(/^data:[^;]+;base64,(.*)$/s);
   return match ? match[1] : value;
+}
+
+function parseImageBlock(raw: unknown): InlineImage | undefined {
+  if (!raw || typeof raw !== "object") {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.type === "content" && obj.content && typeof obj.content === "object") {
+    return parseImageBlock(obj.content);
+  }
+  if (obj.type !== "image") {
+    return undefined;
+  }
+  const rawData = asString(obj.data);
+  if (!rawData) {
+    return undefined;
+  }
+  const data = stripDataUrlPrefix(rawData);
+  const mimeType = asString(obj.mimeType) || "image/png";
+  const name = asString(obj.name) ?? asString(obj.uri);
+  const id =
+    asString(obj.id) ??
+    `${mimeType}:${data.length}:${data.slice(0, 32)}:${data.slice(-16)}`;
+  return { id, mimeType, data, name };
+}
+
+function extractUpdateImages(update: Record<string, unknown>): InlineImage[] {
+  const content = update.content;
+  const parts = Array.isArray(content) ? content : content ? [content] : [];
+  const seen = new Set<string>();
+  const images: InlineImage[] = [];
+  for (const part of parts) {
+    const img = parseImageBlock(part);
+    if (!img || seen.has(img.id)) {
+      continue;
+    }
+    seen.add(img.id);
+    images.push(img);
+  }
+  return images;
+}
+
+function mergeImages(
+  existing: InlineImage[] | undefined,
+  incoming: InlineImage[],
+): InlineImage[] {
+  if (!existing || existing.length === 0) {
+    return [...incoming];
+  }
+  const seen = new Set(existing.map((img) => img.id));
+  const merged = [...existing];
+  for (const img of incoming) {
+    if (!seen.has(img.id)) {
+      seen.add(img.id);
+      merged.push(img);
+    }
+  }
+  return merged;
 }
 
 function extractUpdateText(update: Record<string, unknown>): string {
@@ -379,11 +518,15 @@ function parseLocations(raw: unknown): ToolLocation[] | undefined {
   return result.length > 0 ? result : undefined;
 }
 
-function parseToolContent(raw: unknown): { text?: string; diff?: ToolDiff } {
+function parseToolContent(
+  raw: unknown,
+): { text?: string; diff?: ToolDiff; images?: InlineImage[] } {
   if (!Array.isArray(raw)) {
     return {};
   }
   const texts: string[] = [];
+  const images: InlineImage[] = [];
+  const seenImages = new Set<string>();
   let diff: ToolDiff | undefined;
   for (const entry of raw) {
     if (!entry || typeof entry !== "object") {
@@ -402,6 +545,14 @@ function parseToolContent(raw: unknown): { text?: string; diff?: ToolDiff } {
       }
       continue;
     }
+    const image = parseImageBlock(obj);
+    if (image) {
+      if (!seenImages.has(image.id)) {
+        seenImages.add(image.id);
+        images.push(image);
+      }
+      continue;
+    }
     if (obj.type === "content" && obj.content && typeof obj.content === "object") {
       const innerText = asString((obj.content as Record<string, unknown>).text);
       if (innerText) {
@@ -417,6 +568,7 @@ function parseToolContent(raw: unknown): { text?: string; diff?: ToolDiff } {
   return {
     text: texts.length > 0 ? texts.join("\n") : undefined,
     diff,
+    images: images.length > 0 ? images : undefined,
   };
 }
 
@@ -503,7 +655,8 @@ function isEmptyAssistant(msg: ChatMessage): boolean {
   return (
     !msg.text.trim() &&
     !msg.thoughts?.trim() &&
-    (!msg.tools || msg.tools.length === 0)
+    (!msg.tools || msg.tools.length === 0) &&
+    (!msg.images || msg.images.length === 0)
   );
 }
 
@@ -1265,6 +1418,9 @@ export class ChatController implements vscode.Disposable {
       case "openFile":
         await this.handleOpenFile(tab, msg.path, msg.line);
         return;
+      case "resolveImage":
+        await this.handleResolveImage(tab, msg.src);
+        return;
       case "openDiff":
         await this.handleOpenDiff(msg.diff);
         return;
@@ -1610,7 +1766,8 @@ export class ChatController implements vscode.Disposable {
         const hasContent =
           Boolean(prev.text) ||
           Boolean(prev.thoughts) ||
-          Boolean(prev.tools && prev.tools.length > 0);
+          Boolean(prev.tools && prev.tools.length > 0) ||
+          Boolean(prev.images && prev.images.length > 0);
         if (!hasContent) {
           tab.state.messages.splice(prevIndex, 1);
         }
@@ -1992,20 +2149,72 @@ export class ChatController implements vscode.Disposable {
     }
   }
 
+  private async handleResolveImage(tab: ChatTab, src: string): Promise<void> {
+    const resolved = resolveLocalImagePath(src, tab.state.cwd);
+    if (!resolved) {
+      this.post(tab, {
+        type: "imageResolved",
+        src,
+        error: "Unsupported image path",
+      });
+      return;
+    }
+    try {
+      const info = await stat(resolved);
+      if (!info.isFile()) {
+        this.post(tab, { type: "imageResolved", src, error: "Not a file" });
+        return;
+      }
+      if (info.size > MAX_INLINE_IMAGE_BYTES) {
+        this.post(tab, {
+          type: "imageResolved",
+          src,
+          error: "Image exceeds 10 MB limit",
+        });
+        return;
+      }
+      const ext = extname(resolved).toLowerCase();
+      const mime = IMAGE_MIME[ext];
+      if (!mime) {
+        this.post(tab, {
+          type: "imageResolved",
+          src,
+          error: "Unsupported image format",
+        });
+        return;
+      }
+      const buf = await readFile(resolved);
+      this.post(tab, {
+        type: "imageResolved",
+        src,
+        dataUrl: `data:${mime};base64,${buf.toString("base64")}`,
+      });
+    } catch (err) {
+      this.post(tab, {
+        type: "imageResolved",
+        src,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   private async handleOpenFile(
     tab: ChatTab,
     filePath: string,
     line?: number,
   ): Promise<void> {
-    const expanded = expandHome(filePath);
-    const resolved = isAbsolute(expanded)
-      ? expanded
-      : resolve(tab.state.cwd, expanded);
+    const target = resolveLocalFileTarget(filePath, tab.state.cwd);
+    const resolved = target?.path ?? filePath;
+    const targetLine = line ?? target?.line;
     try {
       const uri = vscode.Uri.file(resolved);
+      if (OPEN_IMAGE_EXTS.has(extname(resolved).toLowerCase())) {
+        await vscode.commands.executeCommand("vscode.open", uri);
+        return;
+      }
       const doc = await vscode.workspace.openTextDocument(uri);
-      const lineIndex = line && line > 0 ? line - 1 : 0;
-      const selection = line
+      const lineIndex = targetLine && targetLine > 0 ? targetLine - 1 : 0;
+      const selection = targetLine
         ? new vscode.Range(lineIndex, 0, lineIndex, 0)
         : undefined;
       await vscode.window.showTextDocument(doc, {
@@ -2122,20 +2331,30 @@ export class ChatController implements vscode.Disposable {
     switch (kind) {
       case "user_message_chunk": {
         const delta = extractUpdateText(update);
-        if (!delta) {
+        const images = extractUpdateImages(update);
+        if (!delta && images.length === 0) {
           return;
         }
         tab.activeAssistantId = undefined;
         const last = tab.state.messages.at(-1);
         if (last && last.role === "user") {
-          last.text += delta;
+          if (delta) {
+            last.text += delta;
+          }
+          if (images.length > 0) {
+            last.images = mergeImages(last.images, images);
+          }
         } else {
           tab.state.messages.push({
             id: randomUUID(),
             role: "user",
             text: delta,
+            images: images.length > 0 ? images : undefined,
             timestamp: Date.now(),
           });
+        }
+        if (images.length > 0 && !tab.replayMode) {
+          this.post(tab, { type: "state", state: tab.state });
         }
         return;
       }
@@ -2144,13 +2363,23 @@ export class ChatController implements vscode.Disposable {
           return;
         }
         const delta = extractUpdateText(update);
-        if (!delta) {
+        const images = extractUpdateImages(update);
+        if (!delta && images.length === 0) {
           return;
         }
         const msg = this.ensureAssistantMessage(tab);
-        msg.text += delta;
+        if (delta) {
+          msg.text += delta;
+        }
+        if (images.length > 0) {
+          msg.images = mergeImages(msg.images, images);
+        }
         if (!tab.replayMode) {
-          this.post(tab, { type: "streamDelta", messageId: msg.id, delta });
+          if (images.length > 0) {
+            this.post(tab, { type: "state", state: tab.state });
+          } else if (delta) {
+            this.post(tab, { type: "streamDelta", messageId: msg.id, delta });
+          }
         }
         return;
       }
@@ -2314,6 +2543,9 @@ export class ChatController implements vscode.Disposable {
       if (parsedContent.diff) {
         existing.diff = parsedContent.diff;
       }
+      if (parsedContent.images) {
+        existing.images = mergeImages(existing.images, parsedContent.images);
+      }
       return { ...existing };
     }
 
@@ -2328,6 +2560,7 @@ export class ChatController implements vscode.Disposable {
       output: rawOutput,
       locations,
       diff: parsedContent.diff,
+      images: parsedContent.images,
     };
     msg.tools.push(tool);
     return { ...tool };

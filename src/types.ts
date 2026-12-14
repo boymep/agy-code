@@ -73,6 +73,13 @@ export interface ToolDiff {
 
 export type ToolStatus = "pending" | "in_progress" | "completed" | "failed";
 
+export interface InlineImage {
+  id: string;
+  mimeType: string;
+  data: string;
+  name?: string;
+}
+
 export interface ToolCall {
   id: string;
   title: string;
@@ -82,6 +89,7 @@ export interface ToolCall {
   output?: string;
   locations?: ToolLocation[];
   diff?: ToolDiff;
+  images?: InlineImage[];
 }
 
 export interface PermissionOption {
@@ -158,6 +166,7 @@ export interface ChatMessage {
   selection?: SelectionContext;
   masked?: string[];
   tools?: ToolCall[];
+  images?: InlineImage[];
   timestamp: number;
   streaming?: boolean;
 }
@@ -229,7 +238,8 @@ export type HostToChatMessage =
   | { type: "error"; message: string }
   | { type: "turnDone"; messageId?: string; stopReason?: string }
   | { type: "modalData"; data: ModalData }
-  | { type: "modalError"; kind: BuiltinModalKind; message: string };
+  | { type: "modalError"; kind: BuiltinModalKind; message: string }
+  | { type: "imageResolved"; src: string; dataUrl?: string; error?: string };
 
 export type BuiltinModalKind =
   | "permissions"
@@ -344,7 +354,8 @@ export type ChatToHostMessage =
       value: string | boolean;
     }
   | { type: "openVsCodeSettings" }
-  | { type: "restartServer" };
+  | { type: "restartServer" }
+  | { type: "resolveImage"; src: string };
 
 export interface QuotaBucket {
   id: string;

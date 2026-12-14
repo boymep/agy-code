@@ -951,7 +951,7 @@
 <style>
   .composer-wrap {
     position: relative;
-    width: max(90%, min(100%, 540px));
+    width: var(--agy-composer-width);
     margin-inline: auto;
     padding: 8px 14px 12px;
   }

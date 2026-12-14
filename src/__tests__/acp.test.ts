@@ -10,6 +10,7 @@ import {
   type AcpTransport,
   type JsonRpcMessage,
 } from "../acp";
+import { normalizeAcpCwd } from "../proxy";
 import type { ServerStatus } from "../types";
 
 interface MockServer {
@@ -99,6 +100,35 @@ describe("parseJsonRpcLine", () => {
       jsonrpc: "2.0",
       id: 1,
     });
+  });
+});
+
+describe("normalizeAcpCwd", () => {
+  it("normalizes POSIX-style and URL-encoded Windows drive paths on win32", () => {
+    expect(normalizeAcpCwd("/e:/Frontend/moex", "win32")).toBe(
+      "e:\\Frontend\\moex",
+    );
+    expect(normalizeAcpCwd("/e%3A/Frontend/moex", "win32")).toBe(
+      "e:\\Frontend\\moex",
+    );
+    expect(normalizeAcpCwd("/E%3a/Frontend/moex/", "win32")).toBe(
+      "E:\\Frontend\\moex",
+    );
+    expect(normalizeAcpCwd("E:\\Frontend\\moex", "win32")).toBe(
+      "E:\\Frontend\\moex",
+    );
+    expect(normalizeAcpCwd("/e:", "win32")).toBe("e:\\");
+    expect(normalizeAcpCwd("/e%3A/", "win32")).toBe("e:\\");
+    expect(normalizeAcpCwd("   ", "win32")).toBe("");
+  });
+
+  it("leaves POSIX paths untouched on non-Windows platforms", () => {
+    expect(normalizeAcpCwd("/Users/alice/repo", "darwin")).toBe(
+      "/Users/alice/repo",
+    );
+    expect(normalizeAcpCwd("/e:/Frontend/moex", "linux")).toBe(
+      "/e:/Frontend/moex",
+    );
   });
 });
 
@@ -545,5 +575,57 @@ describe("AcpClient", () => {
 
     client.dispose();
     expect(() => capturedResolve?.({ action: "cancel" })).not.toThrow();
+  });
+
+  it("normalizes Windows session/list cwd values", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else if (msg.method === "session/list") {
+        server.sendToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessions: [
+              {
+                sessionId: "sess-win-1",
+                cwd: "/e:/Frontend/moex",
+                title: "Slash drive",
+                updatedAt: "2026-12-04T12:00:00Z",
+              },
+              {
+                sessionId: "sess-win-2",
+                cwd: "/e%3A/Frontend/moex",
+                title: "Encoded drive",
+                updatedAt: "2026-12-04T12:01:00Z",
+              },
+            ],
+          },
+        });
+      }
+    });
+
+    const originalDescriptor = Object.getOwnPropertyDescriptor(
+      process,
+      "platform",
+    );
+    Object.defineProperty(process, "platform", {
+      value: "win32",
+      configurable: true,
+    });
+    const client = new AcpClient({ createTransport: () => server.transport });
+    try {
+      const listed = await client.listSessions("E:\\Frontend\\moex");
+      expect(listed.map((item) => item.cwd)).toEqual([
+        "e:\\Frontend\\moex",
+        "e:\\Frontend\\moex",
+      ]);
+    } finally {
+      client.dispose();
+      if (originalDescriptor) {
+        Object.defineProperty(process, "platform", originalDescriptor);
+      }
+    }
   });
 });

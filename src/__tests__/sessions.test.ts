@@ -82,6 +82,26 @@ describe("matchesSessionCwd", () => {
       ),
     ).toBe(false);
   });
+
+  it("matches ACP POSIX-style and URL-encoded Windows drive paths", () => {
+    const winHome = "C:\\Users\\alice";
+    for (const workspace of ["E:\\Frontend\\moex", "e:\\Frontend\\moex"]) {
+      expect(
+        matchesSessionCwd("/e:/Frontend/moex", workspace, winHome, "win32"),
+      ).toBe(true);
+      expect(
+        matchesSessionCwd("/e%3A/Frontend/moex", workspace, winHome, "win32"),
+      ).toBe(true);
+      expect(
+        matchesSessionCwd("/E%3a/Frontend/moex/", workspace, winHome, "win32"),
+      ).toBe(true);
+      expect(
+        matchesSessionCwd("/e:/Frontend/moex/sub", workspace, winHome, "win32"),
+      ).toBe(false);
+    }
+    expect(matchesSessionCwd("/e:", "E:\\", winHome, "win32")).toBe(true);
+    expect(matchesSessionCwd("/e%3A/", "E:\\", winHome, "win32")).toBe(true);
+  });
 });
 
 describe("SessionStore", () => {

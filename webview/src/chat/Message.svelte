@@ -5,18 +5,40 @@
     ToolCall,
     ToolDiff,
   } from "../../../src/types";
-  import { renderMarkdown } from "./markdown";
+  import { extractLinkedImageHrefs, renderMarkdown } from "./markdown";
+
+  interface ResolvedImage {
+    dataUrl?: string;
+    error?: string;
+  }
+
+  interface PreviewImage {
+    src: string;
+    alt: string;
+    filePath?: string;
+  }
 
   interface Props {
     message: ChatMessage;
+    resolvedImages: Record<string, ResolvedImage>;
+    onResolveImage: (src: string) => void;
+    onPreviewImage: (image: PreviewImage) => void;
     onOpenFile: (path: string, line?: number) => void;
     onOpenDiff: (diff: ToolDiff) => void;
     onCopy: (text: string) => void;
     onNoticeAction: (messageId: string, actionId: NoticeAction["id"]) => void;
   }
 
-  let { message, onOpenFile, onOpenDiff, onCopy, onNoticeAction }: Props =
-    $props();
+  let {
+    message,
+    resolvedImages,
+    onResolveImage,
+    onPreviewImage,
+    onOpenFile,
+    onOpenDiff,
+    onCopy,
+    onNoticeAction,
+  }: Props = $props();
 
   let thoughtsOpen = $state(false);
   let expandedTools = $state<Record<string, boolean>>({});
@@ -25,6 +47,48 @@
   const html = $derived(
     message.role === "assistant" ? renderMarkdown(message.text) : ""
   );
+
+  const linkedImageHrefs = $derived(
+    message.role === "assistant" ? extractLinkedImageHrefs(message.text) : []
+  );
+
+  function imageLabel(href: string): string {
+    const clean = href.split(/[?#]/, 1)[0];
+    const raw = baseName(clean);
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  }
+
+  const assistantImages = $derived.by(() => {
+    if (message.role !== "assistant") {
+      return [] as Array<{ id: string; src: string; alt: string; filePath?: string }>;
+    }
+    const list: Array<{ id: string; src: string; alt: string; filePath?: string }> = [];
+    if (message.images?.length) {
+      for (const img of message.images) {
+        list.push({
+          id: `inline:${img.id}`,
+          src: `data:${img.mimeType};base64,${img.data}`,
+          alt: img.name || "Image",
+        });
+      }
+    }
+    for (const href of linkedImageHrefs) {
+      const dataUrl = resolvedImages[href]?.dataUrl;
+      if (dataUrl) {
+        list.push({
+          id: `linked:${href}`,
+          src: dataUrl,
+          alt: imageLabel(href),
+          filePath: href,
+        });
+      }
+    }
+    return list;
+  });
 
   const isThinking = $derived(
     Boolean(message.streaming && message.thoughts && !message.text)
@@ -77,6 +141,45 @@
   }
 
   $effect(() => {
+    for (const href of linkedImageHrefs) {
+      if (!resolvedImages[href]) {
+        onResolveImage(href);
+      }
+    }
+  });
+
+  $effect(() => {
+    const el = mdEl;
+    html;
+    const resolved = resolvedImages;
+    if (!el) {
+      return;
+    }
+    const imgs = el.querySelectorAll<HTMLImageElement>("img[data-local-src]");
+    for (const img of imgs) {
+      const raw = img.dataset.localSrc;
+      if (!raw) {
+        continue;
+      }
+      const entry = resolved[raw];
+      if (!entry) {
+        onResolveImage(raw);
+        continue;
+      }
+      if (entry.dataUrl) {
+        if (img.getAttribute("src") !== entry.dataUrl) {
+          img.src = entry.dataUrl;
+        }
+        img.classList.remove("is-local", "is-broken");
+      } else {
+        img.removeAttribute("src");
+        img.classList.remove("is-local");
+        img.classList.add("is-broken");
+      }
+    }
+  });
+
+  $effect(() => {
     const el = mdEl;
     if (!el) {
       return;
@@ -84,15 +187,33 @@
     function handleClick(event: MouseEvent): void {
       const target = event.target as HTMLElement | null;
       const btn = target?.closest<HTMLButtonElement>("[data-copy-code]");
-      if (!btn) {
+      if (btn) {
+        const code = btn.closest(".md-code")?.querySelector("pre code")?.textContent ?? "";
+        onCopy(code);
+        btn.textContent = "Copied";
+        window.setTimeout(() => {
+          btn.textContent = "Copy";
+        }, 1400);
         return;
       }
-      const code = btn.closest(".md-code")?.querySelector("pre code")?.textContent ?? "";
-      onCopy(code);
-      btn.textContent = "Copied";
-      window.setTimeout(() => {
-        btn.textContent = "Copy";
-      }, 1400);
+      const img = target?.closest<HTMLImageElement>("img.md-img");
+      if (img && img.getAttribute("src")) {
+        event.preventDefault();
+        onPreviewImage({
+          src: img.src,
+          alt: img.alt,
+          filePath: img.dataset.localSrc,
+        });
+        return;
+      }
+      const fileLink = target?.closest<HTMLAnchorElement>("a[data-file-href]");
+      if (fileLink) {
+        const href = fileLink.dataset.fileHref;
+        if (href) {
+          event.preventDefault();
+          onOpenFile(href);
+        }
+      }
     }
     el.addEventListener("click", handleClick);
     return () => el.removeEventListener("click", handleClick);
@@ -106,14 +227,15 @@
         <div class="chips">
           {#each message.attachments as att (att.id)}
             {#if att.kind === "image" && att.content}
-              <span class="att-chip att-image">
-                <img
-                  class="att-thumb"
-                  src={`data:${att.mimeType};base64,${att.content}`}
-                  alt={att.name}
-                />
+              {@const src = `data:${att.mimeType};base64,${att.content}`}
+              <button
+                type="button"
+                class="att-chip att-image"
+                onclick={() => onPreviewImage({ src, alt: att.name, filePath: att.path })}
+              >
+                <img class="att-thumb" {src} alt={att.name} />
                 <span class="att-name">{att.name}</span>
-              </span>
+              </button>
             {:else}
               <span class="att-chip">
                 <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
@@ -130,6 +252,23 @@
                 {/if}
               </span>
             {/if}
+          {/each}
+        </div>
+      {/if}
+
+      {#if message.images?.length}
+        <div class="chips">
+          {#each message.images as img (img.id)}
+            {@const src = `data:${img.mimeType};base64,${img.data}`}
+            {@const alt = img.name || "Image"}
+            <button
+              type="button"
+              class="att-chip att-image"
+              onclick={() => onPreviewImage({ src, alt })}
+            >
+              <img class="att-thumb" {src} {alt} />
+              <span class="att-name">{alt}</span>
+            </button>
           {/each}
         </div>
       {/if}
@@ -321,6 +460,22 @@
                 {/if}
               </div>
             {/if}
+
+            {#if tool.images?.length}
+              <div class="tool-images">
+                {#each tool.images as img (img.id)}
+                  {@const src = `data:${img.mimeType};base64,${img.data}`}
+                  {@const alt = img.name || tool.title}
+                  <button
+                    type="button"
+                    class="msg-image-card"
+                    onclick={() => onPreviewImage({ src, alt })}
+                  >
+                    <img {src} {alt} loading="lazy" />
+                  </button>
+                {/each}
+              </div>
+            {/if}
           </div>
         {/each}
       </div>
@@ -329,6 +484,29 @@
     {#if html}
       <div class="md" bind:this={mdEl}>
         {@html html}
+      </div>
+    {/if}
+
+    {#if assistantImages.length > 0}
+      <div class="msg-images">
+        {#each assistantImages as img (img.id)}
+          <button
+            type="button"
+            class="msg-image-card"
+            onclick={() =>
+              onPreviewImage({
+                src: img.src,
+                alt: img.alt,
+                filePath: img.filePath,
+              })
+            }
+          >
+            <img src={img.src} alt={img.alt} loading="lazy" />
+            {#if img.filePath}
+              <span class="msg-image-caption">{img.alt}</span>
+            {/if}
+          </button>
+        {/each}
       </div>
     {/if}
 
@@ -392,6 +570,13 @@
   .att-image {
     height: auto;
     padding: 3px 7px 3px 3px;
+    cursor: zoom-in;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+
+  .att-image:hover {
+    background: var(--agy-surface-active);
+    border-color: var(--agy-border-strong);
   }
 
   .att-thumb {
@@ -691,6 +876,60 @@
     overflow: auto;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  .tool-images {
+    border-top: 1px solid var(--agy-border);
+    padding: 8px 10px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .msg-images {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 2px;
+  }
+
+  .msg-image-card {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    max-width: 100%;
+    padding: 8px 10px;
+    border-radius: var(--agy-r-md);
+    border: 1px solid var(--agy-border);
+    background: var(--agy-surface-1);
+    cursor: zoom-in;
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+
+  .msg-image-card:hover {
+    border-color: var(--agy-border-strong);
+    background: var(--agy-surface-2);
+  }
+
+  .msg-image-card img {
+    display: block;
+    max-width: 100%;
+    max-height: 200px;
+    width: auto;
+    height: auto;
+    border-radius: var(--agy-r-sm);
+    object-fit: contain;
+  }
+
+  .msg-image-caption {
+    max-width: 240px;
+    padding: 0 2px;
+    font-size: 11px;
+    color: var(--agy-fg-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .stream-indicator {

@@ -10,6 +10,7 @@ import {
   formatSlashNotice,
   formatTokens,
   parseSlashCommand,
+  resolveLocalImagePath,
   type OpenTabRecord,
 } from "../chat";
 
@@ -299,5 +300,87 @@ describe("findChatWebviewTabs", () => {
     ]);
 
     expect(matched).toEqual([chatPrefixed, chatDirect]);
+  });
+});
+
+describe("resolveLocalImagePath", () => {
+  it("resolves POSIX file URIs, decoded chars, tilde, and relative paths", () => {
+    expect(
+      resolveLocalImagePath(
+        "file:///Users/alice/my%20shot.png?v=1#top",
+        "/repo",
+        "/Users/alice",
+        "darwin",
+      ),
+    ).toBe("/Users/alice/my shot.png");
+
+    expect(
+      resolveLocalImagePath(
+        "file://localhost/tmp/diagram.svg",
+        "/repo",
+        "/Users/alice",
+        "linux",
+      ),
+    ).toBe("/tmp/diagram.svg");
+
+    expect(
+      resolveLocalImagePath(
+        "~/shots/preview.webp#hash",
+        "/repo",
+        "/Users/alice",
+        "darwin",
+      ),
+    ).toBe("/Users/alice/shots/preview.webp");
+
+    expect(
+      resolveLocalImagePath(
+        "assets/chart.jpeg?raw=1",
+        "/repo",
+        "/Users/alice",
+        "darwin",
+      ),
+    ).toBe("/repo/assets/chart.jpeg");
+  });
+
+  it("resolves Windows file URIs and drive paths", () => {
+    expect(
+      resolveLocalImagePath(
+        "file:///C:/Users/alice/shot.png",
+        "C:\\repo",
+        "C:\\Users\\alice",
+        "win32",
+      ),
+    ).toBe("C:\\Users\\alice\\shot.png");
+
+    expect(
+      resolveLocalImagePath(
+        "file:///C%3A/Users/alice/my%20shot.gif",
+        "C:\\repo",
+        "C:\\Users\\alice",
+        "win32",
+      ),
+    ).toBe("C:\\Users\\alice\\my shot.gif");
+
+    expect(
+      resolveLocalImagePath(
+        "C:\\temp\\pic.jpg",
+        "C:\\repo",
+        "C:\\Users\\alice",
+        "win32",
+      ),
+    ).toBe("C:\\temp\\pic.jpg");
+  });
+
+  it("rejects remote schemes, unsafe schemes, and non-image extensions", () => {
+    expect(resolveLocalImagePath("https://example.com/a.png", "/repo")).toBeUndefined();
+    expect(resolveLocalImagePath("http://example.com/a.png", "/repo")).toBeUndefined();
+    expect(
+      resolveLocalImagePath("data:image/png;base64,AAAA", "/repo"),
+    ).toBeUndefined();
+    expect(resolveLocalImagePath("blob:https://example.com/1.png", "/repo")).toBeUndefined();
+    expect(resolveLocalImagePath("javascript:alert(1).png", "/repo")).toBeUndefined();
+    expect(resolveLocalImagePath("/tmp/notes.txt", "/repo")).toBeUndefined();
+    expect(resolveLocalImagePath("file:///tmp/app.ts", "/repo")).toBeUndefined();
+    expect(resolveLocalImagePath("", "/repo")).toBeUndefined();
   });
 });

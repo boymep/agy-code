@@ -2,6 +2,17 @@
 
 All notable changes to **Agy Code** will be documented in this file.
 
+## 0.1.8
+
+### Added
+- Render local and remote (`https://`) markdown images inline in chat, resolve `file://` links with click-to-open support, display inline preview cards for linked local images, preserve ACP image content blocks in messages and tool outputs, and open any image in a click-to-zoom Lightbox with an **Open in Editor** action.
+
+### Changed
+- Cap composer and banner max width to `650px` (`--agy-composer-width`) and chat stream max width to `580px` (`--agy-chat-width`) on wide displays while remaining fluid on narrow panes.
+
+### Fixed
+- Normalize Windows POSIX-style and URL-encoded drive paths (e.g. `"/e:/..."` and `"/e%3A/..."`) returned by `agy acp` `session/list` so workspace session filtering works reliably on Windows.
+
 ## 0.1.7
 
 ### Fixed

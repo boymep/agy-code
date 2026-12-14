@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import * as vscode from "vscode";
 import type { AcpClient } from "./acp";
+import { normalizeAcpCwd } from "./proxy";
 import { fetchQuota } from "./quota";
 import type {
   HostToSidebarMessage,
@@ -46,7 +47,7 @@ export function buildWebviewHtml(
   );
   const csp = [
     "default-src 'none'",
-    `img-src ${webview.cspSource} data: blob:`,
+    `img-src ${webview.cspSource} https: data: blob:`,
     `style-src ${webview.cspSource} 'unsafe-inline'`,
     `font-src ${webview.cspSource}`,
     `script-src 'nonce-${nonce}'`,
@@ -69,10 +70,11 @@ export function buildWebviewHtml(
 }
 
 function normalizePath(targetPath: string, platform: NodeJS.Platform): string {
+  const normalized = normalizeAcpCwd(targetPath, platform);
   const resolved =
     platform === "win32"
-      ? win32.resolve(targetPath)
-      : posix.resolve(targetPath);
+      ? win32.resolve(normalized)
+      : posix.resolve(normalized);
   return platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 

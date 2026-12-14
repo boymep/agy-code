@@ -59,6 +59,27 @@ export function needsWindowsShell(
   return platform === "win32" && /\.(?:cmd|bat)$/i.test(binary);
 }
 
+export function normalizeAcpCwd(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  let value = rawPath.trim();
+  if (!value) {
+    return "";
+  }
+  if (platform === "win32") {
+    value = value.replace(/^\/?([a-zA-Z])%3[aA](?=\/|\\|$)/, "$1:");
+    value = value.replace(/^\/([a-zA-Z]:)(?=\/|\\|$)/, "$1");
+    if (/^[a-zA-Z]:$/.test(value)) {
+      value = `${value}\\`;
+    }
+    if (/^[a-zA-Z]:[\\/]/.test(value)) {
+      return win32.resolve(value);
+    }
+  }
+  return value;
+}
+
 export function formatSpawnError(err: unknown, binary: string): string {
   const code =
     err && typeof err === "object" && "code" in err

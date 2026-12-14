@@ -2,6 +2,14 @@
 
 All notable changes to **Agy Code** will be documented in this file.
 
+## 0.1.9
+
+### Changed
+- Updated Marketplace `README.md` with new feature highlights and showcase screenshots for interactive agent polls and inline image previews.
+
+### Fixed
+- Aligned chat banners (`ElicitationCard`, permission prompts, errors, and queued messages) to the same `650px` max width (`--agy-composer-width`) as the composer.
+
 ## 0.1.8
 
 ### Added

@@ -13,8 +13,11 @@ Native multi-tab chat, session manager, and quota monitor for the Antigravity CL
 
 ## Features
 
-- **Multi-tab chat in VS Code editor tabs** — Run multiple independent `agy` ACP sessions side by side with streaming responses, collapsible thought traces, tool call status, and inline permission prompts.
-- **Workspace-scoped Session Manager** — Browse, open, inline-rename, archive, unarchive, and delete sessions from the Activity Bar sidebar.
+- **Multi-tab chat in VS Code editor tabs** — Run multiple independent `agy` ACP sessions side by side with streaming responses, collapsible thought traces, tool call status, inline slash-command notices, and permission prompts.
+- **Workspace-scoped Session Manager** — Browse, open, inline-rename, archive, unarchive, and delete sessions from the Activity Bar sidebar with persistent custom titles across windows.
+- **Session recovery across reloads** — Automatically restore open chat tabs, unsent composer drafts, and queued prompts after Reload Window or Restart Extension Host, with an inline **Continue** action for interrupted generations.
+- **Interactive agent polls & forms** — Answer structured single-select, multi-select, and free-text agent questions (`elicitation/create`) directly inside chat cards.
+- **Inline images, `file://` links & Lightbox** — View local and `https://` markdown images inline, open clickable `file://` file and image links in VS Code, see automatic preview cards for linked local images, and click any image to zoom in a Lightbox.
 - **Live 5h & weekly quota limits** — Track remaining quota across model groups right in the sidebar and in the `/usage` modal.
 - **Files, images & drag-and-drop** — Paste screenshots from the clipboard, drag and drop files into the composer, or pick files and images via the attach menu.
 - **Active editor selection context** — Automatically shows a dismissible context chip for the current editor selection and attaches it to your prompt.
@@ -36,11 +39,15 @@ code --install-extension boymep.agy-code
 - [Antigravity CLI (`agy`)](https://antigravity.google) installed and signed in.
 - VS Code `>= 1.96.0`.
 
-## Built-in Panels
+## Highlights & Built-in Panels
 
 | Permissions (`/permissions`) | MCP Servers (`/mcp`) |
 | :---: | :---: |
 | ![Permissions panel](media/screenshots/permissions.png) | ![MCP Servers panel](media/screenshots/mcp.png) |
+
+| Interactive Agent Polls | Inline Images & Previews |
+| :---: | :---: |
+| ![Interactive agent poll](media/screenshots/polls.png) | ![Inline images and previews](media/screenshots/images.png) |
 
 ## Built-in Slash Commands
 
@@ -63,7 +70,7 @@ code --install-extension boymep.agy-code
 | `Cmd+Shift+L` | `Ctrl+Shift+L` | Open a new Agy Code session |
 | `Shift+Tab` | `Shift+Tab` | Cycle permission mode (`Default` → `Accept edits` → `Auto` → `Plan`) |
 | `Shift+Enter` | `Shift+Enter` | Insert a newline in the composer |
-| `Esc` | `Esc` | Close active modal, dismiss menu, or stop generation |
+| `Esc` | `Esc` | Close image Lightbox or modal, dismiss menu, cancel active poll, or stop generation |
 
 ## Configuration
 
@@ -85,6 +92,8 @@ npm test
 npm run test:e2e
 npm run package
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for commit conventions and contribution guidelines.
 
 ## License
 

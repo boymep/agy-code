@@ -1136,7 +1136,7 @@
   }
 
   .banner-wrap {
-    width: max(90%, min(100%, 540px));
+    width: var(--agy-composer-width);
     margin-inline: auto;
     padding: 0 14px 4px;
   }

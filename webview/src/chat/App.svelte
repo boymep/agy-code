@@ -10,6 +10,7 @@
     HostToChatMessage,
     LoadableModalKind,
     McpServer,
+    MessagePart,
     NoticeAction,
     PermissionOption,
     PermissionRuleBucket,
@@ -22,6 +23,11 @@
   } from "../../../src/types";
   import { getVsCodeApi } from "../vscode";
   import Composer from "./Composer.svelte";
+  import {
+    extractDroppedUris,
+    hasDraggedFiles,
+    readFilesAsAttachments,
+  } from "./drop";
   import ElicitationCard from "./ElicitationCard.svelte";
   import Message from "./Message.svelte";
   import Modal from "./Modal.svelte";
@@ -65,6 +71,16 @@
   let draft = $state(savedState?.draft ?? "");
   let attachments = $state<Attachment[]>([]);
   let errorBanner = $state<string | null>(null);
+  let fileBanner = $state<{
+    message: string;
+    path: string;
+    canOpenExternal?: boolean;
+    canReveal?: boolean;
+  } | null>(null);
+  let fileMenu = $state<{ path: string; x: number; y: number } | null>(null);
+  let fileMenuEl = $state<HTMLDivElement | null>(null);
+  let draggingFiles = $state(false);
+  let dragDepth = 0;
   let focusTick = $state(0);
   let userScrolledUp = $state(false);
   let streamEl = $state<HTMLElement | null>(null);
@@ -83,6 +99,7 @@
   let resolvedImages = $state<Record<string, { dataUrl?: string; error?: string }>>({});
   const requestedImages = new Set<string>();
   let previewImage = $state<{ src: string; alt: string; filePath?: string } | null>(null);
+  const revealLabel = $derived(chat.revealLabel ?? "Reveal in folder");
 
   function ensureAssistantMessage(messageId: string): ChatMessage {
     const existing = chat.messages.find((m) => m.id === messageId);
@@ -93,11 +110,58 @@
       id: messageId,
       role: "assistant",
       text: "",
+      parts: [],
       timestamp: Date.now(),
       streaming: true,
     };
     chat.messages = [...chat.messages, created];
-    return created;
+    return chat.messages[chat.messages.length - 1];
+  }
+
+  function ensureParts(target: ChatMessage): MessagePart[] {
+    if (!target.parts) {
+      const parts: MessagePart[] = [];
+      if (target.thoughts) {
+        parts.push({ type: "thought", text: target.thoughts });
+      }
+      if (target.tools?.length) {
+        for (const tool of target.tools) {
+          parts.push({ type: "tool", toolCallId: tool.id });
+        }
+      }
+      if (target.text) {
+        parts.push({ type: "text", text: target.text });
+      }
+      target.parts = parts;
+    }
+    return target.parts;
+  }
+
+  function appendPartText(
+    target: ChatMessage,
+    type: "text" | "thought",
+    delta: string,
+  ): void {
+    if (!delta) {
+      return;
+    }
+    const parts = ensureParts(target);
+    const last = parts[parts.length - 1];
+    if (last && last.type === type) {
+      last.text += delta;
+    } else {
+      parts.push({ type, text: delta });
+    }
+  }
+
+  function appendPartTool(target: ChatMessage, toolCallId: string): void {
+    if (!toolCallId) {
+      return;
+    }
+    const parts = ensureParts(target);
+    if (!parts.some((p) => p.type === "tool" && p.toolCallId === toolCallId)) {
+      parts.push({ type: "tool", toolCallId });
+    }
   }
 
   function handleHostMessage(event: MessageEvent<HostToChatMessage>): void {
@@ -108,12 +172,17 @@
     switch (msg.type) {
       case "init":
       case "state":
+        if (msg.type === "init" && msg.state.sessionId !== chat.sessionId) {
+          fileBanner = null;
+          fileMenu = null;
+        }
         chat = msg.state;
         initialized = true;
         errorBanner = msg.state.error ?? null;
         break;
       case "streamDelta": {
         const target = ensureAssistantMessage(msg.messageId);
+        appendPartText(target, "text", msg.delta);
         target.text += msg.delta;
         target.streaming = true;
         chat.running = true;
@@ -121,6 +190,7 @@
       }
       case "thoughtDelta": {
         const target = ensureAssistantMessage(msg.messageId);
+        appendPartText(target, "thought", msg.delta);
         target.thoughts = (target.thoughts ?? "") + msg.delta;
         target.streaming = true;
         chat.running = true;
@@ -128,6 +198,7 @@
       }
       case "toolUpdate": {
         const target = ensureAssistantMessage(msg.messageId);
+        appendPartTool(target, msg.tool.id);
         const tools = target.tools ? [...target.tools] : [];
         const idx = tools.findIndex((t) => t.id === msg.tool.id);
         if (idx >= 0) {
@@ -191,6 +262,14 @@
             m.streaming = false;
           }
         }
+        break;
+      case "fileError":
+        fileBanner = {
+          message: msg.message,
+          path: msg.path,
+          canOpenExternal: msg.canOpenExternal,
+          canReveal: msg.canReveal,
+        };
         break;
       case "turnDone":
         chat.running = false;
@@ -296,7 +375,7 @@
       return;
     }
     function handleEsc(event: KeyboardEvent): void {
-      if (event.key !== "Escape" || activeModal || previewImage) {
+      if (event.key !== "Escape" || activeModal || previewImage || fileMenu) {
         return;
       }
       event.preventDefault();
@@ -310,6 +389,71 @@
     }
     window.addEventListener("keydown", handleEsc);
     return () => window.removeEventListener("keydown", handleEsc);
+  });
+
+  $effect(() => {
+    function resetDrag(): void {
+      dragDepth = 0;
+      draggingFiles = false;
+    }
+    window.addEventListener("blur", resetDrag);
+    window.addEventListener("dragend", resetDrag);
+    return () => {
+      window.removeEventListener("blur", resetDrag);
+      window.removeEventListener("dragend", resetDrag);
+    };
+  });
+
+  $effect(() => {
+    const menu = fileMenu;
+    if (!menu) {
+      return;
+    }
+    if (fileMenuEl) {
+      const margin = 8;
+      const rect = fileMenuEl.getBoundingClientRect();
+      const clampedX = Math.max(
+        margin,
+        Math.min(menu.x, window.innerWidth - rect.width - margin)
+      );
+      const clampedY = Math.max(
+        margin,
+        Math.min(menu.y, window.innerHeight - rect.height - margin)
+      );
+      if (clampedX !== menu.x || clampedY !== menu.y) {
+        fileMenu = { path: menu.path, x: clampedX, y: clampedY };
+      }
+    }
+    function handleKey(event: KeyboardEvent): void {
+      if (event.key !== "Escape") {
+        return;
+      }
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      fileMenu = null;
+    }
+    function handleOutside(event: Event): void {
+      const target = event.target as Node | null;
+      if (fileMenuEl && target && fileMenuEl.contains(target)) {
+        return;
+      }
+      fileMenu = null;
+    }
+    function closeMenu(): void {
+      fileMenu = null;
+    }
+    window.addEventListener("keydown", handleKey, true);
+    window.addEventListener("pointerdown", handleOutside, true);
+    window.addEventListener("click", handleOutside, true);
+    window.addEventListener("blur", closeMenu);
+    window.addEventListener("scroll", closeMenu, true);
+    return () => {
+      window.removeEventListener("keydown", handleKey, true);
+      window.removeEventListener("pointerdown", handleOutside, true);
+      window.removeEventListener("click", handleOutside, true);
+      window.removeEventListener("blur", closeMenu);
+      window.removeEventListener("scroll", closeMenu, true);
+    };
   });
 
   function scrollToBottom(): void {
@@ -326,6 +470,7 @@
       last?.text.length ?? 0,
       last?.thoughts?.length ?? 0,
       last?.tools?.length ?? 0,
+      last?.parts?.length ?? 0,
       last?.images?.length ?? 0,
       chat.queued.length,
       chat.pendingPermission?.requestId ?? "",
@@ -447,6 +592,84 @@
 
   function handleOpenFile(path: string, line?: number): void {
     vscode.postMessage({ type: "openFile", path, line });
+  }
+
+  function handleOpenFileExternal(path: string): void {
+    vscode.postMessage({ type: "openFileExternal", path });
+  }
+
+  function handleRevealFile(path: string): void {
+    vscode.postMessage({ type: "revealFile", path });
+  }
+
+  function handleCopyFilePath(path: string): void {
+    vscode.postMessage({ type: "copyFilePath", path });
+  }
+
+  function openFileMenu(path: string, x: number, y: number): void {
+    const margin = 8;
+    const maxX = Math.max(margin, window.innerWidth - 200 - margin);
+    const maxY = Math.max(margin, window.innerHeight - 140 - margin);
+    fileMenu = {
+      path,
+      x: Math.max(margin, Math.min(x, maxX)),
+      y: Math.max(margin, Math.min(y, maxY)),
+    };
+  }
+
+  function handleDragEnter(event: DragEvent): void {
+    if (!hasDraggedFiles(event.dataTransfer)) {
+      return;
+    }
+    event.preventDefault();
+    dragDepth += 1;
+    draggingFiles = true;
+  }
+
+  function handleDragOver(event: DragEvent): void {
+    if (!hasDraggedFiles(event.dataTransfer)) {
+      return;
+    }
+    event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = "copy";
+    }
+    draggingFiles = true;
+  }
+
+  function handleDragLeave(event: DragEvent): void {
+    if (!draggingFiles) {
+      return;
+    }
+    event.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      draggingFiles = false;
+    }
+  }
+
+  function handleDrop(event: DragEvent): void {
+    const dt = event.dataTransfer;
+    const hasFiles = hasDraggedFiles(dt);
+    dragDepth = 0;
+    draggingFiles = false;
+    if (!hasFiles) {
+      return;
+    }
+    event.preventDefault();
+    const uris = extractDroppedUris(dt);
+    if (uris.length > 0) {
+      vscode.postMessage({ type: "attachUris", uris });
+      return;
+    }
+    const files = Array.from(dt?.files ?? []);
+    if (files.length > 0) {
+      void readFilesAsAttachments(files).then((items) => {
+        if (items.length > 0) {
+          handleAddAttachments(items);
+        }
+      });
+    }
   }
 
   function handleResolveImage(src: string): void {
@@ -663,7 +886,15 @@
   }
 </script>
 
-<div class="chat-shell">
+<div
+  class="chat-shell"
+  role="region"
+  aria-label="Chat"
+  ondragenter={handleDragEnter}
+  ondragover={handleDragOver}
+  ondragleave={handleDragLeave}
+  ondrop={handleDrop}
+>
   {#if chat.messages.length > 0 && chat.title}
     <header class="chat-head">
       <span class="chat-title" title={chat.title}>{chat.title}</span>
@@ -686,7 +917,31 @@
     </header>
   {/if}
 
-  {#if chat.messages.length === 0}
+  {#if chat.loading && chat.messages.length === 0}
+    <main class="loading-state" role="status" aria-label="Loading conversation">
+      <div class="loading-inner">
+        <div class="skel-row skel-user">
+          <div class="skel-bar skel-bubble-lg"></div>
+        </div>
+        <div class="skel-group">
+          <div class="skel-bar" style="width: 92%"></div>
+          <div class="skel-bar" style="width: 78%"></div>
+          <div class="skel-bar" style="width: 54%"></div>
+        </div>
+        <div class="skel-row skel-user">
+          <div class="skel-bar skel-bubble-sm"></div>
+        </div>
+        <div class="skel-group">
+          <div class="skel-bar" style="width: 84%"></div>
+          <div class="skel-bar" style="width: 62%"></div>
+        </div>
+        <div class="loading-status">
+          <span class="loading-spinner" aria-hidden="true"></span>
+          <span>Loading conversation…</span>
+        </div>
+      </div>
+    </main>
+  {:else if chat.messages.length === 0}
     <main class="empty-state">
       <div class="empty-inner">
         <svg
@@ -719,6 +974,7 @@
               onResolveImage={handleResolveImage}
               onPreviewImage={handlePreviewImage}
               onOpenFile={handleOpenFile}
+              onFileContextMenu={openFileMenu}
               onOpenDiff={handleOpenDiff}
               onCopy={handleCopy}
               onNoticeAction={handleNoticeAction}
@@ -748,6 +1004,56 @@
           </svg>
         </button>
       {/if}
+    </div>
+  {/if}
+
+  {#if fileBanner}
+    {@const fb = fileBanner}
+    <div class="banner-wrap">
+      <div class="error-banner file-banner" role="alert">
+        <span class="error-text">{fb.message}</span>
+        <div class="file-banner-actions">
+          {#if fb.canOpenExternal}
+            <button
+              type="button"
+              class="file-banner-btn"
+              onclick={() => {
+                handleOpenFileExternal(fb.path);
+                fileBanner = null;
+              }}
+            >
+              Open externally
+            </button>
+          {/if}
+          {#if fb.canReveal}
+            <button
+              type="button"
+              class="file-banner-btn"
+              onclick={() => {
+                handleRevealFile(fb.path);
+                fileBanner = null;
+              }}
+            >
+              {revealLabel}
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="Dismiss file error"
+            onclick={() => (fileBanner = null)}
+          >
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+              <path
+                d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+      </div>
     </div>
   {/if}
 
@@ -977,7 +1283,7 @@
                 class="btn"
                 onclick={() => handleOpenFile(img.filePath!)}
               >
-                Open in Editor
+                Open in editor
               </button>
             {/if}
             <button
@@ -1004,10 +1310,74 @@
       </div>
     </div>
   {/if}
+
+  {#if fileMenu}
+    {@const menu = fileMenu}
+    <div
+      class="file-menu"
+      role="menu"
+      aria-label="File actions"
+      style={`left: ${menu.x}px; top: ${menu.y}px;`}
+      bind:this={fileMenuEl}
+    >
+      <button
+        type="button"
+        class="popover-item"
+        role="menuitem"
+        onclick={() => {
+          handleOpenFile(menu.path);
+          fileMenu = null;
+        }}
+      >
+        Open in VS Code
+      </button>
+      <button
+        type="button"
+        class="popover-item"
+        role="menuitem"
+        onclick={() => {
+          handleOpenFileExternal(menu.path);
+          fileMenu = null;
+        }}
+      >
+        Open externally
+      </button>
+      <button
+        type="button"
+        class="popover-item"
+        role="menuitem"
+        onclick={() => {
+          handleRevealFile(menu.path);
+          fileMenu = null;
+        }}
+      >
+        {revealLabel}
+      </button>
+      <div class="popover-sep"></div>
+      <button
+        type="button"
+        class="popover-item"
+        role="menuitem"
+        onclick={() => {
+          handleCopyFilePath(menu.path);
+          fileMenu = null;
+        }}
+      >
+        Copy path
+      </button>
+    </div>
+  {/if}
+
+  {#if draggingFiles}
+    <div class="drop-overlay" aria-hidden="true">
+      <div class="drop-pill">Drop files to attach</div>
+    </div>
+  {/if}
 </div>
 
 <style>
   .chat-shell {
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100%;
@@ -1034,6 +1404,82 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .loading-state {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    overflow: hidden;
+    padding: 20px 0;
+  }
+
+  .loading-inner {
+    width: var(--agy-chat-width);
+    margin-inline: auto;
+    padding: 0 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .skel-row {
+    display: flex;
+  }
+
+  .skel-user {
+    justify-content: flex-end;
+  }
+
+  .skel-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .skel-bar {
+    height: 12px;
+    border-radius: var(--agy-r-sm);
+    background-color: var(--agy-surface-2);
+    background-image: linear-gradient(
+      90deg,
+      var(--agy-surface-2) 0%,
+      color-mix(in srgb, var(--agy-fg) 8%, var(--agy-surface-2)) 50%,
+      var(--agy-surface-2) 100%
+    );
+    background-size: 200% 100%;
+    animation: agy-skel-shimmer 1.6s ease-in-out infinite;
+  }
+
+  .skel-bubble-lg {
+    width: 58%;
+    height: 34px;
+    border-radius: 8px;
+  }
+
+  .skel-bubble-sm {
+    width: 36%;
+    height: 28px;
+    border-radius: 8px;
+  }
+
+  .loading-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding-top: 4px;
+    font-size: 12px;
+    color: var(--agy-fg-muted);
+  }
+
+  .loading-spinner {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 1.5px solid var(--agy-border-strong);
+    border-top-color: var(--agy-fg-muted);
+    animation: agy-spin 0.8s linear infinite;
+    flex-shrink: 0;
   }
 
   .empty-state {
@@ -1156,6 +1602,74 @@
 
   .error-text {
     word-break: break-word;
+    min-width: 0;
+  }
+
+  .file-banner {
+    flex-wrap: wrap;
+  }
+
+  .file-banner-actions {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+
+  .file-banner-btn {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--agy-r-sm);
+    border: 1px solid color-mix(in srgb, var(--agy-danger) 35%, transparent);
+    background: var(--agy-surface-1);
+    color: var(--agy-fg);
+    font-size: 11.5px;
+    font-weight: 500;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+
+  .file-banner-btn:hover {
+    background: var(--agy-surface-hover);
+    border-color: var(--agy-border-strong);
+  }
+
+  .file-menu {
+    position: fixed;
+    z-index: 55;
+    min-width: 184px;
+    padding: 4px;
+    border-radius: var(--agy-r-md);
+    background: var(--agy-menu-bg);
+    border: 1px solid var(--agy-border);
+    box-shadow: var(--agy-shadow, 0 8px 24px rgba(0, 0, 0, 0.24), 0 1px 4px rgba(0, 0, 0, 0.12));
+  }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 8px;
+    z-index: 50;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--agy-r-lg);
+    border: 1.5px dashed var(--agy-border-focus);
+    background: color-mix(in srgb, var(--agy-bg) 82%, transparent);
+    pointer-events: none;
+  }
+
+  .drop-pill {
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: var(--agy-menu-bg);
+    border: 1px solid var(--agy-border-strong);
+    color: var(--agy-fg);
+    font-size: 12.5px;
+    font-weight: 500;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2);
   }
 
   .perm-card {
@@ -1369,6 +1883,28 @@
     }
     to {
       opacity: 1;
+    }
+  }
+
+  @keyframes agy-skel-shimmer {
+    0% {
+      background-position: 100% 0;
+    }
+    100% {
+      background-position: -100% 0;
+    }
+  }
+
+  @keyframes agy-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .skel-bar,
+    .loading-spinner {
+      animation: none;
     }
   }
 </style>

@@ -1020,7 +1020,7 @@ test.describe("Chat webview", () => {
     await expect(lightbox.locator("img")).toHaveAttribute("src", pngDataUrl);
 
     await clearPosted(page);
-    await lightbox.getByRole("button", { name: "Open in Editor" }).click();
+    await lightbox.getByRole("button", { name: "Open in editor" }).click();
     expect(await getPosted<ChatToHostMessage>(page)).toEqual([
       { type: "openFile", path: "/tmp/shot.png" },
     ]);
@@ -1058,6 +1058,374 @@ test.describe("Chat webview", () => {
     await expect(lightbox.locator(".lightbox-caption")).toHaveText("upload.png");
     await lightbox.getByRole("button", { name: "Close preview" }).click();
     await expect(lightbox).toHaveCount(0);
+
+    errors.assertClean();
+  });
+
+  test("ranks slash commands so /com highlights /compact ahead of /help and resets selection", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        commands: [
+          { name: "goal", description: "Complete current goal" },
+          { name: "compact", description: "Compact conversation" },
+          { name: "commit", description: "Create a git commit" },
+        ],
+      }),
+    });
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    const listbox = page.getByRole("listbox", { name: "Slash commands" });
+
+    await input.fill("/c");
+    await expect(listbox).toBeVisible();
+    await input.press("ArrowDown");
+    await expect(listbox.getByRole("option").nth(1)).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
+
+    await input.fill("/com");
+    const options = listbox.getByRole("option");
+    await expect(options.nth(0)).toContainText("/compact");
+    await expect(options.nth(0)).toHaveAttribute("aria-selected", "true");
+
+    const texts = await options.allTextContents();
+    const compactIdx = texts.findIndex((t) => t.includes("/compact"));
+    const helpIdx = texts.findIndex((t) => t.includes("/help"));
+    const goalIdx = texts.findIndex((t) => t.includes("/goal"));
+    expect(compactIdx).toBe(0);
+    expect(helpIdx).toBeGreaterThan(compactIdx);
+    expect(goalIdx).toBeGreaterThan(compactIdx);
+
+    errors.assertClean();
+  });
+
+  test("shows non-interrupting fileError banner and right-click context menu on file links", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        running: true,
+        revealLabel: "Reveal in Finder",
+        messages: [
+          {
+            id: "a-files",
+            role: "assistant",
+            text: "Open [report.pdf](file:///Users/alice/report.pdf) for details.",
+            streaming: true,
+            timestamp: Date.now(),
+          },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    await sendHostMessage(page, {
+      type: "fileError",
+      message: 'Cannot open "report.pdf" in VS Code (binary file)',
+      path: "/Users/alice/report.pdf",
+      canOpenExternal: true,
+      canReveal: true,
+    });
+
+    const banner = page.locator(".file-banner");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText('Cannot open "report.pdf"');
+    await expect(page.getByRole("button", { name: "Stop generation" })).toBeVisible();
+    await expect(page.locator(".stream-indicator")).toBeVisible();
+
+    await banner.getByRole("button", { name: "Open externally" }).click();
+    await expect(banner).toHaveCount(0);
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "openFileExternal", path: "/Users/alice/report.pdf" },
+    ]);
+
+    await clearPosted(page);
+    await sendHostMessage(page, {
+      type: "fileError",
+      message: 'Cannot open "report.pdf" in VS Code (binary file)',
+      path: "/Users/alice/report.pdf",
+      canOpenExternal: true,
+      canReveal: true,
+    });
+    await page.locator(".file-banner").getByRole("button", { name: "Reveal in Finder" }).click();
+    await expect(page.locator(".file-banner")).toHaveCount(0);
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "revealFile", path: "/Users/alice/report.pdf" },
+    ]);
+
+    const fileLink = page.locator('.md a[data-file-href="file:///Users/alice/report.pdf"]');
+    const menu = page.getByRole("menu", { name: "File actions" });
+
+    await clearPosted(page);
+    await fileLink.click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Open externally" }).click();
+    await expect(menu).toHaveCount(0);
+
+    await fileLink.click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Reveal in Finder" }).click();
+    await expect(menu).toHaveCount(0);
+
+    await fileLink.click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Copy path" }).click();
+    await expect(menu).toHaveCount(0);
+
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "openFileExternal", path: "file:///Users/alice/report.pdf" },
+      { type: "revealFile", path: "file:///Users/alice/report.pdf" },
+      { type: "copyFilePath", path: "file:///Users/alice/report.pdf" },
+    ]);
+
+    await fileLink.click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+
+    errors.assertClean();
+  });
+
+  test("handles window-wide text/uri-list drag-and-drop with overlay and attachUris", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+    await clearPosted(page);
+
+    await page.evaluate(() => {
+      const target = document.querySelector(".chat-shell");
+      if (!target) {
+        throw new Error("chat-shell missing");
+      }
+      const dt = new DataTransfer();
+      dt.setData(
+        "text/uri-list",
+        "# dropped from explorer\r\nfile:///Users/alice/a.ts\r\nfile:///Users/alice/b.ts"
+      );
+      target.dispatchEvent(
+        new DragEvent("dragenter", {
+          dataTransfer: dt,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      target.dispatchEvent(
+        new DragEvent("dragover", {
+          dataTransfer: dt,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+
+    await expect(page.locator(".drop-overlay")).toBeVisible();
+    await expect(page.locator(".drop-pill")).toHaveText("Drop files to attach");
+
+    await page.evaluate(() => {
+      const target = document.querySelector(".chat-shell");
+      if (!target) {
+        throw new Error("chat-shell missing");
+      }
+      const dt = new DataTransfer();
+      dt.setData(
+        "text/uri-list",
+        "# dropped from explorer\r\nfile:///Users/alice/a.ts\r\nfile:///Users/alice/b.ts"
+      );
+      target.dispatchEvent(
+        new DragEvent("drop", {
+          dataTransfer: dt,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+
+    await expect(page.locator(".drop-overlay")).toHaveCount(0);
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      {
+        type: "attachUris",
+        uris: ["file:///Users/alice/a.ts", "file:///Users/alice/b.ts"],
+      },
+    ]);
+
+    errors.assertClean();
+  });
+
+  test("shows loading skeleton when init has loading true and replaces it with messages", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({ loading: true, messages: [] }),
+    });
+
+    const skeleton = page.locator(".loading-state");
+    await expect(skeleton).toBeVisible();
+    await expect(skeleton).toContainText("Loading conversation…");
+    await expect(page.locator(".empty-state")).toHaveCount(0);
+
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        loading: false,
+        messages: [
+          {
+            id: "u-loaded",
+            role: "user",
+            text: "Loaded prompt",
+            timestamp: Date.now(),
+          },
+        ],
+      }),
+    });
+
+    await expect(skeleton).toHaveCount(0);
+    await expect(page.locator(".user-text")).toHaveText("Loaded prompt");
+
+    errors.assertClean();
+  });
+
+  test("renders interleaved text and tool updates in chronological DOM order", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+
+    await sendHostMessage(page, {
+      type: "streamDelta",
+      messageId: "a-chrono",
+      delta: "First text",
+    });
+    await sendHostMessage(page, {
+      type: "toolUpdate",
+      messageId: "a-chrono",
+      tool: { id: "t1", title: "Read file one", status: "completed" },
+    });
+    await sendHostMessage(page, {
+      type: "streamDelta",
+      messageId: "a-chrono",
+      delta: "Second text",
+    });
+    await sendHostMessage(page, {
+      type: "toolUpdate",
+      messageId: "a-chrono",
+      tool: { id: "t2", title: "Read file two", status: "completed" },
+    });
+    await sendHostMessage(page, {
+      type: "toolUpdate",
+      messageId: "a-chrono",
+      tool: { id: "t1", title: "Read file one updated", status: "completed" },
+    });
+    await sendHostMessage(page, { type: "turnDone", messageId: "a-chrono" });
+
+    const order = await page.locator(".assistant-body").evaluate((root) => {
+      const items = Array.from(root.querySelectorAll(".md, .tool-card"));
+      return items.map((el) => el.textContent?.trim() ?? "");
+    });
+
+    expect(order).toEqual([
+      "First text",
+      "Read file one updated",
+      "Second text",
+      "Read file two",
+    ]);
+
+    errors.assertClean();
+  });
+
+  test("wraps long unbroken user strings without overflow and collapses long user messages", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    const unbroken = "data:image/svg+xml;base64," + "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=".repeat(24);
+    const longLines = Array.from({ length: 14 }, (_, i) => `Line ${i + 1}: payload details`).join("\n");
+    const longText = `${unbroken}\n${longLines}`;
+    const now = Date.now();
+
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        messages: [
+          {
+            id: "u-short",
+            role: "user",
+            text: "Short prompt",
+            timestamp: now,
+          },
+          {
+            id: "u-long",
+            role: "user",
+            text: longText,
+            timestamp: now + 1,
+          },
+        ],
+      }),
+    });
+
+    const cards = page.locator(".msg-user .user-card");
+    await expect(cards).toHaveCount(2);
+
+    const shortCard = cards.nth(0);
+    await expect(shortCard.locator(".user-toggle")).toHaveCount(0);
+
+    const longCard = cards.nth(1);
+    const wrap = longCard.locator(".user-text-wrap");
+    const toggle = longCard.locator(".user-toggle");
+
+    await expect(toggle).toBeVisible();
+    await expect(toggle).toHaveText("Show more");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    const collapsedBox = await wrap.boundingBox();
+    expect(collapsedBox).not.toBeNull();
+    expect(collapsedBox!.height).toBeLessThanOrEqual(165);
+
+    const overflowCollapsed = await longCard.evaluate((el) => ({
+      cardScroll: el.scrollWidth,
+      cardClient: el.clientWidth,
+      docScroll: document.documentElement.scrollWidth,
+      viewport: window.innerWidth,
+    }));
+    expect(overflowCollapsed.cardScroll).toBeLessThanOrEqual(overflowCollapsed.cardClient + 1);
+    expect(overflowCollapsed.docScroll).toBeLessThanOrEqual(overflowCollapsed.viewport + 1);
+
+    await toggle.click();
+    await expect(toggle).toHaveText("Show less");
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    const expandedBox = await wrap.boundingBox();
+    expect(expandedBox).not.toBeNull();
+    expect(expandedBox!.height).toBeGreaterThan(collapsedBox!.height + 50);
+
+    const overflowExpanded = await longCard.evaluate((el) => ({
+      cardScroll: el.scrollWidth,
+      cardClient: el.clientWidth,
+      docScroll: document.documentElement.scrollWidth,
+      viewport: window.innerWidth,
+    }));
+    expect(overflowExpanded.cardScroll).toBeLessThanOrEqual(overflowExpanded.cardClient + 1);
+    expect(overflowExpanded.docScroll).toBeLessThanOrEqual(overflowExpanded.viewport + 1);
+
+    await toggle.click();
+    await expect(toggle).toHaveText("Show more");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    const recollapsedBox = await wrap.boundingBox();
+    expect(recollapsedBox!.height).toBeLessThanOrEqual(165);
 
     errors.assertClean();
   });

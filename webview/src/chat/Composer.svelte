@@ -7,6 +7,8 @@
     SlashCommand,
     Usage,
   } from "../../../src/types";
+  import { readFilesAsAttachments } from "./drop";
+  import { filterSlashCommands } from "./slash";
 
   interface Props {
     running: boolean;
@@ -37,7 +39,6 @@
     aliases?: string[];
   }
 
-  const MAX_TEXT_BYTES = 512 * 1024;
   const MODE_CYCLE_ORDER = ["default", "accept-edits", "auto", "plan"];
   const BUILTIN_REGEX =
     /^\/(permissions|mcp|plugins?|models?|usage|quota|settings|config|help|new|clear)$/i;
@@ -119,8 +120,6 @@
   let openMenu = $state<"attach" | "config" | "mode" | null>(null);
   let slashForceOpen = $state(false);
   let slashIndex = $state(0);
-  let dragging = $state(false);
-  let dragDepth = 0;
 
   const slashQuery = $derived.by(() => {
     const match = draft.match(/^\/([^\s]*)$/);
@@ -142,16 +141,7 @@
     if (!slashOpen) {
       return [];
     }
-    const q = slashQuery ?? "";
-    if (!q) {
-      return allCommands;
-    }
-    return allCommands.filter(
-      (cmd) =>
-        cmd.name.toLowerCase().includes(q) ||
-        (cmd.aliases?.some((a) => a.includes(q)) ?? false) ||
-        (cmd.description?.toLowerCase().includes(q) ?? false)
-    );
+    return filterSlashCommands(allCommands, slashQuery ?? "");
   });
 
   const modelOption = $derived(
@@ -225,6 +215,11 @@
     if (focusTick > 0) {
       textareaEl?.focus();
     }
+  });
+
+  $effect(() => {
+    slashQuery;
+    slashIndex = 0;
   });
 
   $effect(() => {
@@ -384,48 +379,8 @@
     }
   }
 
-  function readFileAsAttachment(file: File): Promise<Attachment | null> {
-    return new Promise((resolve) => {
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const reader = new FileReader();
-      if (file.type.startsWith("image/")) {
-        reader.onload = () => {
-          const result = typeof reader.result === "string" ? reader.result : "";
-          const base64 = result.includes(",") ? result.split(",")[1] : result;
-          resolve({
-            id,
-            name: file.name || "image.png",
-            mimeType: file.type,
-            kind: "image",
-            content: base64,
-            size: file.size,
-          });
-        };
-        reader.onerror = () => resolve(null);
-        reader.readAsDataURL(file);
-        return;
-      }
-      const slice = file.size > MAX_TEXT_BYTES ? file.slice(0, MAX_TEXT_BYTES) : file;
-      reader.onload = () => {
-        const content = typeof reader.result === "string" ? reader.result : "";
-        resolve({
-          id,
-          name: file.name || "file.txt",
-          mimeType: file.type || "text/plain",
-          kind: "file",
-          content,
-          size: file.size,
-        });
-      };
-      reader.onerror = () => resolve(null);
-      reader.readAsText(slice);
-    });
-  }
-
   async function ingestFiles(files: File[]): Promise<void> {
-    const items = (await Promise.all(files.map(readFileAsAttachment))).filter(
-      (item): item is Attachment => item !== null
-    );
+    const items = await readFilesAsAttachments(files);
     if (items.length > 0) {
       onAddAttachments(items);
     }
@@ -456,34 +411,6 @@
     }
   }
 
-  function handleDragEnter(event: DragEvent): void {
-    event.preventDefault();
-    dragDepth += 1;
-    dragging = true;
-  }
-
-  function handleDragOver(event: DragEvent): void {
-    event.preventDefault();
-  }
-
-  function handleDragLeave(event: DragEvent): void {
-    event.preventDefault();
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) {
-      dragging = false;
-    }
-  }
-
-  function handleDrop(event: DragEvent): void {
-    event.preventDefault();
-    dragDepth = 0;
-    dragging = false;
-    const files = Array.from(event.dataTransfer?.files ?? []);
-    if (files.length > 0) {
-      void ingestFiles(files);
-    }
-  }
-
   function toggleMenu(name: "attach" | "config" | "mode"): void {
     slashForceOpen = false;
     openMenu = openMenu === name ? null : name;
@@ -510,10 +437,6 @@
 <div
   class="composer-wrap"
   bind:this={rootEl}
-  ondragenter={handleDragEnter}
-  ondragover={handleDragOver}
-  ondragleave={handleDragLeave}
-  ondrop={handleDrop}
   role="region"
   aria-label="Message composer"
 >
@@ -546,7 +469,7 @@
     </div>
   {/if}
 
-  <div class="composer-box" class:dragging={dragging}>
+  <div class="composer-box">
     {#if attachments.length > 0}
       <div class="att-strip">
         {#each attachments as att (att.id)}
@@ -1015,11 +938,6 @@
 
   .composer-box:focus-within {
     border-color: var(--agy-border-focus);
-  }
-
-  .composer-box.dragging {
-    border-color: var(--agy-border-focus);
-    background: var(--agy-surface-2);
   }
 
   .att-strip {

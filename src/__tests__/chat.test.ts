@@ -6,13 +6,20 @@ vi.mock("vscode", () => ({}));
 import {
   OpenTabStore,
   RecoveryStore,
+  appendTextPart,
+  appendThoughtPart,
+  appendToolPart,
   findChatWebviewTabs,
+  formatOpenFileError,
   formatSlashNotice,
   formatTokens,
+  getRevealLabel,
+  parseDroppedUri,
   parseSlashCommand,
   resolveLocalImagePath,
   type OpenTabRecord,
 } from "../chat";
+import type { ChatMessage } from "../types";
 
 describe("parseSlashCommand", () => {
   it("parses leading slash commands and normalizes to lowercase", () => {
@@ -58,14 +65,24 @@ describe("formatSlashNotice", () => {
     });
   });
 
-  it("formats /compact without delta", () => {
+  it("formats /compact without delta when usage did not decrease", () => {
     expect(
       formatSlashNotice("/compact", {
         usageBefore: 12_000,
         usageAfter: 12_000,
       }),
     ).toEqual({
-      text: "Context compacted (12K)",
+      text: "Context compacted",
+      tone: "success",
+    });
+
+    expect(
+      formatSlashNotice("/compact", {
+        usageBefore: 413_000,
+        usageAfter: 418_000,
+      }),
+    ).toEqual({
+      text: "Context compacted",
       tone: "success",
     });
 
@@ -382,5 +399,163 @@ describe("resolveLocalImagePath", () => {
     expect(resolveLocalImagePath("/tmp/notes.txt", "/repo")).toBeUndefined();
     expect(resolveLocalImagePath("file:///tmp/app.ts", "/repo")).toBeUndefined();
     expect(resolveLocalImagePath("", "/repo")).toBeUndefined();
+  });
+});
+
+describe("message part helpers", () => {
+  it("tracks thoughts, text, and tools chronologically and coalesces adjacent chunks", () => {
+    const msg: ChatMessage = {
+      id: "m1",
+      role: "assistant",
+      text: "",
+      timestamp: 1,
+    };
+
+    appendThoughtPart(msg, "Plan ");
+    appendThoughtPart(msg, "step 1");
+    appendToolPart(msg, "tool-1");
+    appendTextPart(msg, "First ");
+    appendTextPart(msg, "sentence.");
+    appendToolPart(msg, "tool-1");
+    appendThoughtPart(msg, "More thinking");
+    appendToolPart(msg, "tool-2");
+    appendTextPart(msg, "Done.");
+
+    expect(msg.parts).toEqual([
+      { type: "thought", text: "Plan step 1" },
+      { type: "tool", toolCallId: "tool-1" },
+      { type: "text", text: "First sentence." },
+      { type: "thought", text: "More thinking" },
+      { type: "tool", toolCallId: "tool-2" },
+      { type: "text", text: "Done." },
+    ]);
+  });
+
+  it("ignores empty deltas and ids", () => {
+    const msg: ChatMessage = {
+      id: "m2",
+      role: "assistant",
+      text: "",
+      timestamp: 1,
+    };
+
+    appendThoughtPart(msg, "");
+    appendTextPart(msg, "");
+    appendToolPart(msg, "");
+
+    expect(msg.parts).toBeUndefined();
+  });
+});
+
+describe("getRevealLabel", () => {
+  it("returns OS-specific folder reveal labels", () => {
+    expect(getRevealLabel("darwin")).toBe("Reveal in Finder");
+    expect(getRevealLabel("win32")).toBe("Reveal in File Explorer");
+    expect(getRevealLabel("linux")).toBe("Open containing folder");
+  });
+});
+
+describe("formatOpenFileError", () => {
+  it("detects binary and unsupported text encoding errors", () => {
+    expect(
+      formatOpenFileError(
+        "/Users/alice/report.pdf",
+        new Error(
+          "cannot open file:///Users/alice/report.pdf. Detail: File seems to be binary and cannot be opened as text",
+        ),
+        true,
+      ),
+    ).toEqual({
+      message: 'Cannot open "report.pdf" in VS Code (binary file)',
+      canOpenExternal: true,
+      canReveal: true,
+    });
+
+    expect(
+      formatOpenFileError(
+        "C:\\Users\\alice\\archive.bin",
+        new Error("Unsupported text encoding"),
+        false,
+      ),
+    ).toEqual({
+      message: 'Cannot open "archive.bin" in VS Code (binary file)',
+      canOpenExternal: false,
+      canReveal: false,
+    });
+  });
+
+  it("detects missing files via exists flag or ENOENT", () => {
+    expect(
+      formatOpenFileError("/tmp/missing.ts", new Error("not found"), false),
+    ).toEqual({
+      message: 'File not found: "missing.ts"',
+      canOpenExternal: false,
+      canReveal: false,
+    });
+
+    const enoent = Object.assign(new Error("ENOENT: no such file"), {
+      code: "ENOENT",
+    });
+    expect(formatOpenFileError("/tmp/gone.ts", enoent, true)).toEqual({
+      message: 'File not found: "gone.ts"',
+      canOpenExternal: false,
+      canReveal: false,
+    });
+  });
+
+  it("strips raw file URI noise from generic open errors", () => {
+    expect(
+      formatOpenFileError(
+        "/Users/alice/my file.txt",
+        new Error(
+          "cannot open file:///Users/alice/my%20file.txt. Detail: Permission denied",
+        ),
+        true,
+      ),
+    ).toEqual({
+      message: 'Could not open "my file.txt": Permission denied',
+      canOpenExternal: true,
+      canReveal: true,
+    });
+  });
+});
+
+describe("parseDroppedUri", () => {
+  it("converts POSIX file URIs, encoded UTF-8, and absolute paths", () => {
+    expect(
+      parseDroppedUri("file:///Users/alice/my%20file.ts?v=1#L2", "darwin"),
+    ).toBe("/Users/alice/my file.ts");
+    expect(
+      parseDroppedUri(
+        "file:///Users/alice/%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82.md",
+        "darwin",
+      ),
+    ).toBe("/Users/alice/привет.md");
+    expect(parseDroppedUri("file://localhost/tmp/test.txt", "linux")).toBe(
+      "/tmp/test.txt",
+    );
+    expect(parseDroppedUri("/Users/alice/app.ts", "darwin")).toBe(
+      "/Users/alice/app.ts",
+    );
+  });
+
+  it("converts Windows file URIs and drive paths", () => {
+    expect(
+      parseDroppedUri("file:///e%3A/repo/src/chat.ts", "win32"),
+    ).toBe("e:\\repo\\src\\chat.ts");
+    expect(parseDroppedUri("/e:/repo/src/chat.ts", "win32")).toBe(
+      "e:\\repo\\src\\chat.ts",
+    );
+    expect(parseDroppedUri("C:\\Users\\alice\\doc.md", "win32")).toBe(
+      "C:\\Users\\alice\\doc.md",
+    );
+  });
+
+  it("ignores web URLs, comments, empty lines, and relative paths", () => {
+    expect(parseDroppedUri("https://example.com/a.ts", "darwin")).toBeUndefined();
+    expect(parseDroppedUri("http://example.com/a.ts", "darwin")).toBeUndefined();
+    expect(parseDroppedUri("# comment", "darwin")).toBeUndefined();
+    expect(parseDroppedUri("   ", "darwin")).toBeUndefined();
+    expect(parseDroppedUri("src/chat.ts", "darwin")).toBeUndefined();
   });
 });

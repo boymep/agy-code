@@ -296,6 +296,128 @@ export function resolveLocalImagePath(
   return IMAGE_MIME[ext] ? target.path : undefined;
 }
 
+export function getRevealLabel(
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "darwin") {
+    return "Reveal in Finder";
+  }
+  if (platform === "win32") {
+    return "Reveal in File Explorer";
+  }
+  return "Open containing folder";
+}
+
+export function formatOpenFileError(
+  filePath: string,
+  err: unknown,
+  exists: boolean,
+): { message: string; canOpenExternal: boolean; canReveal: boolean } {
+  const name = win32.basename(filePath) || filePath;
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const code =
+    err && typeof err === "object" && "code" in err
+      ? (err as { code?: unknown }).code
+      : undefined;
+
+  if (/binary|unsupported text encoding|cannot be opened as text/i.test(raw)) {
+    return {
+      message: `Cannot open "${name}" in VS Code (binary file)`,
+      canOpenExternal: exists,
+      canReveal: exists,
+    };
+  }
+
+  if (!exists || code === "ENOENT" || /\bENOENT\b/i.test(raw)) {
+    return {
+      message: `File not found: "${name}"`,
+      canOpenExternal: false,
+      canReveal: false,
+    };
+  }
+
+  const shortReason =
+    raw
+      .replace(/^cannot open file:\/\/\S+(?:\s+Detail:\s*|:\s*|$)/i, "")
+      .trim() || "Unable to open file";
+  return {
+    message: `Could not open "${name}": ${shortReason}`,
+    canOpenExternal: exists,
+    canReveal: exists,
+  };
+}
+
+export function parseDroppedUri(
+  raw: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("#")) {
+    return undefined;
+  }
+
+  const pathApi = platform === "win32" ? win32 : posix;
+  let candidate: string;
+  if (/^file:/i.test(trimmed)) {
+    const clean = trimmed.split(/[?#]/, 1)[0];
+    let stripped = clean.replace(/^file:\/\/(?:localhost)?/i, "");
+    if (stripped === clean) {
+      stripped = clean.replace(/^file:/i, "");
+    } else if (platform === "win32" && stripped && !stripped.startsWith("/")) {
+      stripped = `//${stripped}`;
+    }
+    candidate = normalizeAcpCwd(safeDecodeUri(stripped), platform);
+  } else if (WIN_DRIVE_RE.test(trimmed)) {
+    candidate = normalizeAcpCwd(trimmed, platform);
+  } else if (URI_SCHEME_RE.test(trimmed)) {
+    return undefined;
+  } else {
+    candidate = normalizeAcpCwd(trimmed, platform);
+  }
+
+  if (!candidate || !pathApi.isAbsolute(candidate)) {
+    return undefined;
+  }
+  return pathApi.resolve(candidate);
+}
+
+export function appendThoughtPart(msg: ChatMessage, text: string): void {
+  if (!text) {
+    return;
+  }
+  msg.parts ??= [];
+  const last = msg.parts.at(-1);
+  if (last?.type === "thought") {
+    last.text += text;
+  } else {
+    msg.parts.push({ type: "thought", text });
+  }
+}
+
+export function appendTextPart(msg: ChatMessage, text: string): void {
+  if (!text) {
+    return;
+  }
+  msg.parts ??= [];
+  const last = msg.parts.at(-1);
+  if (last?.type === "text") {
+    last.text += text;
+  } else {
+    msg.parts.push({ type: "text", text });
+  }
+}
+
+export function appendToolPart(msg: ChatMessage, toolCallId: string): void {
+  if (!toolCallId) {
+    return;
+  }
+  msg.parts ??= [];
+  if (msg.parts.some((p) => p.type === "tool" && p.toolCallId === toolCallId)) {
+    return;
+  }
+  msg.parts.push({ type: "tool", toolCallId });
+}
+
 export class DiffContentProvider implements vscode.TextDocumentContentProvider {
   private readonly contents = new Map<string, string>();
   private counter = 0;
@@ -634,13 +756,13 @@ export function formatSlashNotice(
     const { usageBefore, usageAfter } = opts;
     const hasBefore = usageBefore !== undefined && Number.isFinite(usageBefore);
     const hasAfter = usageAfter !== undefined && Number.isFinite(usageAfter);
-    if (hasBefore && hasAfter && usageAfter !== usageBefore) {
+    if (hasBefore && hasAfter && usageAfter < usageBefore) {
       return {
         text: `Context compacted (${formatTokens(usageBefore)} → ${formatTokens(usageAfter)})`,
         tone: "success",
       };
     }
-    if (hasAfter) {
+    if (usageBefore === undefined && hasAfter) {
       return {
         text: `Context compacted (${formatTokens(usageAfter)})`,
         tone: "success",
@@ -1028,6 +1150,7 @@ export class ChatController implements vscode.Disposable {
         return;
       }
       tab.replayMode = false;
+      tab.state.loading = false;
       this.finishStreaming(tab);
       tab.activeAssistantId = undefined;
 
@@ -1077,10 +1200,14 @@ export class ChatController implements vscode.Disposable {
         return;
       }
       tab.replayMode = false;
+      tab.state.loading = false;
       const message = err instanceof Error ? err.message : String(err);
       tab.state.error = message;
-      this.post(tab, { type: "init", state: tab.state });
+      this.post(tab, { type: "state", state: tab.state });
       this.post(tab, { type: "error", message });
+    } finally {
+      tab.replayMode = false;
+      tab.state.loading = false;
     }
   }
 
@@ -1282,6 +1409,8 @@ export class ChatController implements vscode.Disposable {
         messages: [],
         queued: [],
         running: false,
+        loading: replayMode,
+        revealLabel: getRevealLabel(),
         configOptions: [],
         modes: [],
         currentModeId: "",
@@ -1415,8 +1544,22 @@ export class ChatController implements vscode.Disposable {
       case "pickImages":
         await this.handlePickFiles(tab, true);
         return;
+      case "attachUris":
+        await this.handleAttachUris(tab, msg.uris);
+        return;
       case "openFile":
         await this.handleOpenFile(tab, msg.path, msg.line);
+        return;
+      case "openFileExternal":
+        await this.handleOpenFileExternal(tab, msg.path);
+        return;
+      case "revealFile":
+        await this.handleRevealFile(tab, msg.path);
+        return;
+      case "copyFilePath":
+        await vscode.env.clipboard.writeText(
+          this.resolveLocalPath(tab, msg.path).path,
+        );
         return;
       case "resolveImage":
         await this.handleResolveImage(tab, msg.src);
@@ -2092,17 +2235,61 @@ export class ChatController implements vscode.Disposable {
     if (!uris || uris.length === 0) {
       return;
     }
+    await this.attachLocalUris(tab, uris, imagesOnly);
+  }
 
+  private async handleAttachUris(tab: ChatTab, rawUris: string[]): Promise<void> {
+    const seen = new Set<string>();
+    const uris: vscode.Uri[] = [];
+    for (const raw of rawUris) {
+      const parsed = parseDroppedUri(raw);
+      if (!parsed || seen.has(parsed)) {
+        continue;
+      }
+      seen.add(parsed);
+      uris.push(vscode.Uri.file(parsed));
+    }
+    if (uris.length === 0) {
+      return;
+    }
+    await this.attachLocalUris(tab, uris, false);
+  }
+
+  private async attachLocalUris(
+    tab: ChatTab,
+    uris: vscode.Uri[],
+    imagesOnly = false,
+  ): Promise<void> {
     const attachments: Attachment[] = [];
+    let skippedDirs = 0;
+    let firstDirPath = "";
+
     for (const uri of uris) {
       const filePath = uri.fsPath;
-      const name = basename(filePath);
+      const name = basename(filePath) || filePath;
       const ext = extname(filePath).toLowerCase();
       const imageMime = IMAGE_MIME[ext];
 
       try {
         const info = await stat(filePath);
+        if (info.isDirectory()) {
+          skippedDirs += 1;
+          if (!firstDirPath) {
+            firstDirPath = filePath;
+          }
+          continue;
+        }
         if (imageMime || imagesOnly) {
+          if (info.size > MAX_INLINE_IMAGE_BYTES) {
+            this.post(tab, {
+              type: "fileError",
+              message: `Cannot attach "${name}" (image exceeds 10 MB limit)`,
+              path: filePath,
+              canOpenExternal: false,
+              canReveal: false,
+            });
+            continue;
+          }
           const buf = await readFile(filePath);
           attachments.push({
             id: randomUUID(),
@@ -2136,16 +2323,23 @@ export class ChatController implements vscode.Disposable {
         });
       } catch (err) {
         this.post(tab, {
-          type: "error",
-          message: `Failed to read ${name}: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
+          type: "fileError",
+          ...formatOpenFileError(filePath, err, false),
+          path: filePath,
         });
       }
     }
 
     if (attachments.length > 0) {
       this.post(tab, { type: "attachmentAdded", attachments });
+    } else if (skippedDirs > 0) {
+      this.post(tab, {
+        type: "fileError",
+        message: "Folders cannot be attached — drop individual files instead",
+        path: firstDirPath,
+        canOpenExternal: false,
+        canReveal: false,
+      });
     }
   }
 
@@ -2198,17 +2392,47 @@ export class ChatController implements vscode.Disposable {
     }
   }
 
+  private resolveLocalPath(
+    tab: ChatTab,
+    filePath: string,
+  ): { path: string; line?: number } {
+    const target = resolveLocalFileTarget(filePath, tab.state.cwd);
+    return { path: target?.path ?? filePath, line: target?.line };
+  }
+
   private async handleOpenFile(
     tab: ChatTab,
     filePath: string,
     line?: number,
   ): Promise<void> {
-    const target = resolveLocalFileTarget(filePath, tab.state.cwd);
-    const resolved = target?.path ?? filePath;
-    const targetLine = line ?? target?.line;
+    const target = this.resolveLocalPath(tab, filePath);
+    const resolved = target.path;
+    const targetLine = line ?? target.line;
+    const uri = vscode.Uri.file(resolved);
+
+    let info: Awaited<ReturnType<typeof stat>>;
     try {
-      const uri = vscode.Uri.file(resolved);
-      if (OPEN_IMAGE_EXTS.has(extname(resolved).toLowerCase())) {
+      info = await stat(uri.fsPath);
+    } catch (err) {
+      const code =
+        err && typeof err === "object" && "code" in err
+          ? (err as { code?: unknown }).code
+          : undefined;
+      const exists = code !== undefined && code !== "ENOENT" && code !== "ENOTDIR";
+      this.post(tab, {
+        type: "fileError",
+        ...formatOpenFileError(uri.fsPath, err, exists),
+        path: uri.fsPath,
+      });
+      return;
+    }
+
+    try {
+      if (info.isDirectory()) {
+        await vscode.commands.executeCommand("revealFileInOS", uri);
+        return;
+      }
+      if (OPEN_IMAGE_EXTS.has(extname(uri.fsPath).toLowerCase())) {
         await vscode.commands.executeCommand("vscode.open", uri);
         return;
       }
@@ -2223,10 +2447,59 @@ export class ChatController implements vscode.Disposable {
       });
     } catch (err) {
       this.post(tab, {
-        type: "error",
-        message: `Could not open ${resolved}: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
+        type: "fileError",
+        ...formatOpenFileError(uri.fsPath, err, true),
+        path: uri.fsPath,
+      });
+    }
+  }
+
+  private async handleOpenFileExternal(
+    tab: ChatTab,
+    filePath: string,
+  ): Promise<void> {
+    const resolved = this.resolveLocalPath(tab, filePath).path;
+    const uri = vscode.Uri.file(resolved);
+    try {
+      await stat(uri.fsPath);
+    } catch (err) {
+      this.post(tab, {
+        type: "fileError",
+        ...formatOpenFileError(uri.fsPath, err, false),
+        path: uri.fsPath,
+      });
+      return;
+    }
+    try {
+      const opened = await vscode.env.openExternal(uri);
+      if (!opened) {
+        this.post(tab, {
+          type: "fileError",
+          message: `Could not open "${basename(uri.fsPath) || uri.fsPath}" in external application`,
+          path: uri.fsPath,
+          canOpenExternal: false,
+          canReveal: true,
+        });
+      }
+    } catch (err) {
+      this.post(tab, {
+        type: "fileError",
+        ...formatOpenFileError(uri.fsPath, err, true),
+        path: uri.fsPath,
+      });
+    }
+  }
+
+  private async handleRevealFile(tab: ChatTab, filePath: string): Promise<void> {
+    const resolved = this.resolveLocalPath(tab, filePath).path;
+    const uri = vscode.Uri.file(resolved);
+    try {
+      await vscode.commands.executeCommand("revealFileInOS", uri);
+    } catch (err) {
+      this.post(tab, {
+        type: "fileError",
+        ...formatOpenFileError(uri.fsPath, err, true),
+        path: uri.fsPath,
       });
     }
   }
@@ -2370,6 +2643,7 @@ export class ChatController implements vscode.Disposable {
         const msg = this.ensureAssistantMessage(tab);
         if (delta) {
           msg.text += delta;
+          appendTextPart(msg, delta);
         }
         if (images.length > 0) {
           msg.images = mergeImages(msg.images, images);
@@ -2393,6 +2667,7 @@ export class ChatController implements vscode.Disposable {
         }
         const msg = this.ensureAssistantMessage(tab);
         msg.thoughts = (msg.thoughts ?? "") + delta;
+        appendThoughtPart(msg, delta);
         if (!tab.replayMode) {
           this.post(tab, { type: "thoughtDelta", messageId: msg.id, delta });
         }
@@ -2405,6 +2680,7 @@ export class ChatController implements vscode.Disposable {
         }
         const msg = this.ensureAssistantMessage(tab);
         const tool = this.upsertToolCall(msg, update, kind === "tool_call_update");
+        appendToolPart(msg, tool.id);
         if (!tab.replayMode) {
           this.post(tab, { type: "toolUpdate", messageId: msg.id, tool });
         }

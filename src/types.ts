@@ -155,6 +155,11 @@ export interface NoticeAction {
   label: string;
 }
 
+export type MessagePart =
+  | { type: "thought"; text: string }
+  | { type: "text"; text: string }
+  | { type: "tool"; toolCallId: string };
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "notice";
@@ -162,6 +167,7 @@ export interface ChatMessage {
   action?: NoticeAction;
   text: string;
   thoughts?: string;
+  parts?: MessagePart[];
   attachments?: Attachment[];
   selection?: SelectionContext;
   masked?: string[];
@@ -194,6 +200,8 @@ export interface ChatState {
   messages: ChatMessage[];
   queued: QueuedPrompt[];
   running: boolean;
+  loading?: boolean;
+  revealLabel?: string;
   configOptions: ConfigOption[];
   modes: ModeOption[];
   currentModeId: string;
@@ -236,6 +244,13 @@ export type HostToChatMessage =
   | { type: "usageUpdated"; usage: Usage }
   | { type: "focusComposer" }
   | { type: "error"; message: string }
+  | {
+      type: "fileError";
+      message: string;
+      path: string;
+      canOpenExternal?: boolean;
+      canReveal?: boolean;
+    }
   | { type: "turnDone"; messageId?: string; stopReason?: string }
   | { type: "modalData"; data: ModalData }
   | { type: "modalError"; kind: BuiltinModalKind; message: string }
@@ -323,7 +338,11 @@ export type ChatToHostMessage =
     }
   | { type: "pickFiles" }
   | { type: "pickImages" }
+  | { type: "attachUris"; uris: string[] }
   | { type: "openFile"; path: string; line?: number }
+  | { type: "openFileExternal"; path: string }
+  | { type: "revealFile"; path: string }
+  | { type: "copyFilePath"; path: string }
   | { type: "openDiff"; diff: ToolDiff }
   | { type: "newSession" }
   | { type: "copyText"; text: string }

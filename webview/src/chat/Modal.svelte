@@ -1041,7 +1041,7 @@
               class="ghost-btn"
               onclick={onOpenVsCodeSettings}
             >
-              Open VS Code Settings
+              Open VS Code settings
             </button>
           {/if}
         </div>

@@ -1,6 +1,7 @@
 <script lang="ts">
   import type {
     ChatMessage,
+    MessagePart,
     NoticeAction,
     ToolCall,
     ToolDiff,
@@ -24,6 +25,7 @@
     onResolveImage: (src: string) => void;
     onPreviewImage: (image: PreviewImage) => void;
     onOpenFile: (path: string, line?: number) => void;
+    onFileContextMenu?: (path: string, x: number, y: number) => void;
     onOpenDiff: (diff: ToolDiff) => void;
     onCopy: (text: string) => void;
     onNoticeAction: (messageId: string, actionId: NoticeAction["id"]) => void;
@@ -35,22 +37,94 @@
     onResolveImage,
     onPreviewImage,
     onOpenFile,
+    onFileContextMenu,
     onOpenDiff,
     onCopy,
     onNoticeAction,
   }: Props = $props();
 
-  let thoughtsOpen = $state(false);
+  type RenderBlock =
+    | { kind: "thought"; key: string; text: string }
+    | { kind: "tools"; key: string; tools: ToolCall[] }
+    | { kind: "text"; key: string; html: string };
+
+  const USER_COLLAPSE_CHARS = 500;
+  const USER_COLLAPSE_LINES = 10;
+
+  let userExpanded = $state(false);
+  let expandedThoughts = $state<Record<string, boolean>>({});
   let expandedTools = $state<Record<string, boolean>>({});
-  let mdEl = $state<HTMLDivElement | null>(null);
+  let bodyEl = $state<HTMLDivElement | null>(null);
 
-  const html = $derived(
-    message.role === "assistant" ? renderMarkdown(message.text) : ""
+  const isLongUserText = $derived(
+    message.role === "user" &&
+      (message.text.length > USER_COLLAPSE_CHARS ||
+        message.text.split("\n").length > USER_COLLAPSE_LINES)
   );
+  const userCollapsed = $derived(isLongUserText && !userExpanded);
 
-  const linkedImageHrefs = $derived(
-    message.role === "assistant" ? extractLinkedImageHrefs(message.text) : []
-  );
+  const renderBlocks = $derived.by((): RenderBlock[] => {
+    if (message.role !== "assistant") {
+      return [];
+    }
+    const toolMap = new Map<string, ToolCall>();
+    for (const tool of message.tools ?? []) {
+      toolMap.set(tool.id, tool);
+    }
+
+    const parts: MessagePart[] = message.parts?.length
+      ? message.parts
+      : [
+          ...(message.thoughts ? [{ type: "thought" as const, text: message.thoughts }] : []),
+          ...(message.tools ?? []).map((t) => ({ type: "tool" as const, toolCallId: t.id })),
+          ...(message.text ? [{ type: "text" as const, text: message.text }] : []),
+        ];
+
+    const blocks: RenderBlock[] = [];
+    let thoughtIdx = 0;
+    let textIdx = 0;
+    let toolGroupIdx = 0;
+
+    for (const part of parts) {
+      if (part.type === "thought") {
+        if (!part.text) {
+          continue;
+        }
+        blocks.push({ kind: "thought", key: `thought-${thoughtIdx++}`, text: part.text });
+      } else if (part.type === "tool") {
+        const tool = toolMap.get(part.toolCallId);
+        if (!tool) {
+          continue;
+        }
+        const prev = blocks[blocks.length - 1];
+        if (prev && prev.kind === "tools") {
+          prev.tools.push(tool);
+        } else {
+          blocks.push({ kind: "tools", key: `tools-${toolGroupIdx++}`, tools: [tool] });
+        }
+      } else if (part.type === "text") {
+        const html = renderMarkdown(part.text);
+        if (!html) {
+          continue;
+        }
+        blocks.push({ kind: "text", key: `text-${textIdx++}`, html });
+      }
+    }
+    return blocks;
+  });
+
+  const linkedImageHrefs = $derived.by(() => {
+    if (message.role !== "assistant") {
+      return [] as string[];
+    }
+    const source = message.parts?.length
+      ? message.parts
+          .filter((p): p is { type: "text"; text: string } => p.type === "text")
+          .map((p) => p.text)
+          .join("\n\n")
+      : message.text;
+    return extractLinkedImageHrefs(source);
+  });
 
   function imageLabel(href: string): string {
     const clean = href.split(/[?#]/, 1)[0];
@@ -90,10 +164,6 @@
     return list;
   });
 
-  const isThinking = $derived(
-    Boolean(message.streaming && message.thoughts && !message.text)
-  );
-
   const streamLabel = $derived.by(() => {
     const activeTool = message.tools?.some(
       (tool) => tool.status === "in_progress" || tool.status === "pending"
@@ -101,14 +171,41 @@
     if (activeTool) {
       return "Working…";
     }
+    if (message.parts?.length) {
+      const lastPart = message.parts[message.parts.length - 1];
+      if (lastPart.type === "thought") {
+        return "Thinking…";
+      }
+      if (lastPart.type === "text") {
+        return "Writing…";
+      }
+    }
     if (message.text) {
       return "Writing…";
     }
     return "Thinking…";
   });
 
+  function toggleThought(key: string): void {
+    expandedThoughts = { ...expandedThoughts, [key]: !expandedThoughts[key] };
+  }
+
   function toggleTool(id: string): void {
     expandedTools = { ...expandedTools, [id]: !expandedTools[id] };
+  }
+
+  function handleContextMenu(event: MouseEvent): void {
+    if (!onFileContextMenu) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    const fileLink = target?.closest<HTMLAnchorElement>("a[data-file-href]");
+    const href = fileLink?.dataset.fileHref;
+    if (!href) {
+      return;
+    }
+    event.preventDefault();
+    onFileContextMenu(href, event.clientX, event.clientY);
   }
 
   function hasToolBody(tool: ToolCall): boolean {
@@ -149,8 +246,8 @@
   });
 
   $effect(() => {
-    const el = mdEl;
-    html;
+    const el = bodyEl;
+    renderBlocks;
     const resolved = resolvedImages;
     if (!el) {
       return;
@@ -180,7 +277,7 @@
   });
 
   $effect(() => {
-    const el = mdEl;
+    const el = bodyEl;
     if (!el) {
       return;
     }
@@ -221,7 +318,7 @@
 </script>
 
 {#if message.role === "user"}
-  <article class="msg msg-user">
+  <article class="msg msg-user" oncontextmenu={handleContextMenu}>
     <div class="user-card">
       {#if message.attachments?.length}
         <div class="chips">
@@ -301,7 +398,36 @@
       {/if}
 
       {#if message.text}
-        <div class="user-text">{message.text}</div>
+        <div class="user-text-wrap" class:collapsed={userCollapsed}>
+          <div class="user-text">{message.text}</div>
+        </div>
+        {#if isLongUserText}
+          <button
+            type="button"
+            class="user-toggle"
+            aria-expanded={userExpanded}
+            onclick={() => (userExpanded = !userExpanded)}
+          >
+            <span>{userExpanded ? "Show less" : "Show more"}</span>
+            <svg
+              class="user-toggle-chevron"
+              class:open={userExpanded}
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M4.5 6 8 9.5 11.5 6"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+        {/if}
       {/if}
 
       {#if message.masked?.length}
@@ -338,152 +464,156 @@
     {/if}
   </article>
 {:else}
-  <article class="msg msg-assistant">
-    {#if message.thoughts}
-      <div class="thought-box">
-        <button
-          type="button"
-          class="thought-toggle"
-          aria-expanded={thoughtsOpen}
-          onclick={() => (thoughtsOpen = !thoughtsOpen)}
-        >
-          <svg
-            class="chevron"
-            class:open={thoughtsOpen}
-            width="12"
-            height="12"
-            viewBox="0 0 16 16"
-            fill="none"
-          >
-            <path
-              d="M6 4.5 10 8l-4 3.5"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-          {#if isThinking}
-            <span class="pulse-dot"></span>
-            <span>Thinking</span>
-          {:else}
-            <span>Thought</span>
-          {/if}
-        </button>
-        {#if thoughtsOpen}
-          <div class="thought-body">{message.thoughts}</div>
-        {/if}
-      </div>
-    {/if}
-
-    {#if message.tools?.length}
-      <div class="tools">
-        {#each message.tools as tool (tool.id)}
-          {@const expandable = hasToolBody(tool)}
-          {@const open = Boolean(expandedTools[tool.id])}
-          <div class="tool-card">
-            <div class="tool-head">
+  <article class="msg msg-assistant" oncontextmenu={handleContextMenu}>
+    {#if renderBlocks.length > 0}
+      <div class="assistant-body" bind:this={bodyEl}>
+        {#each renderBlocks as block, idx (block.key)}
+          {#if block.kind === "thought"}
+            {@const open = Boolean(expandedThoughts[block.key])}
+            {@const activeThought = Boolean(message.streaming && idx === renderBlocks.length - 1)}
+            <div class="thought-box">
               <button
                 type="button"
-                class="tool-main"
-                disabled={!expandable}
-                aria-expanded={expandable ? open : undefined}
-                onclick={() => expandable && toggleTool(tool.id)}
+                class="thought-toggle"
+                aria-expanded={open}
+                onclick={() => toggleThought(block.key)}
               >
-                <span class="tool-status">
-                  {#if tool.status === "in_progress"}
-                    <span class="pulse-dot"></span>
-                  {:else}
-                    <span class={`status-dot status-${tool.status}`}></span>
-                  {/if}
-                </span>
-                <span class="tool-title" title={tool.title}>{formatToolTitle(tool.title)}</span>
-                {#if expandable}
-                  <svg
-                    class="chevron tool-chevron"
-                    class:open={open}
-                    width="12"
-                    height="12"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                  >
-                    <path
-                      d="M6 4.5 10 8l-4 3.5"
-                      stroke="currentColor"
-                      stroke-width="1.4"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                    />
-                  </svg>
+                <svg
+                  class="chevron"
+                  class:open={open}
+                  width="12"
+                  height="12"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                >
+                  <path
+                    d="M6 4.5 10 8l-4 3.5"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                {#if activeThought}
+                  <span class="pulse-dot"></span>
+                  <span>Thinking</span>
+                {:else}
+                  <span>Thought</span>
                 {/if}
               </button>
-
-              <div class="tool-meta">
-                {#if tool.locations?.length}
-                  {#each tool.locations as loc (`${loc.path}:${loc.line ?? ""}`)}
+              {#if open}
+                <div class="thought-body">{block.text}</div>
+              {/if}
+            </div>
+          {:else if block.kind === "tools"}
+            <div class="tools">
+              {#each block.tools as tool (tool.id)}
+                {@const expandable = hasToolBody(tool)}
+                {@const open = Boolean(expandedTools[tool.id])}
+                <div class="tool-card">
+                  <div class="tool-head">
                     <button
                       type="button"
-                      class="loc-btn"
-                      title={loc.path}
-                      onclick={() => onOpenFile(loc.path, loc.line)}
+                      class="tool-main"
+                      disabled={!expandable}
+                      aria-expanded={expandable ? open : undefined}
+                      onclick={() => expandable && toggleTool(tool.id)}
                     >
-                      {baseName(loc.path)}{loc.line ? `:${loc.line}` : ""}
+                      <span class="tool-status">
+                        {#if tool.status === "in_progress"}
+                          <span class="pulse-dot"></span>
+                        {:else}
+                          <span class={`status-dot status-${tool.status}`}></span>
+                        {/if}
+                      </span>
+                      <span class="tool-title" title={tool.title}>{formatToolTitle(tool.title)}</span>
+                      {#if expandable}
+                        <svg
+                          class="chevron tool-chevron"
+                          class:open={open}
+                          width="12"
+                          height="12"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                        >
+                          <path
+                            d="M6 4.5 10 8l-4 3.5"
+                            stroke="currentColor"
+                            stroke-width="1.4"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                          />
+                        </svg>
+                      {/if}
                     </button>
-                  {/each}
-                {/if}
-                {#if tool.diff}
-                  {@const diff = tool.diff}
-                  <button
-                    type="button"
-                    class="diff-btn"
-                    onclick={() => onOpenDiff(diff)}
-                  >
-                    View diff
-                  </button>
-                {/if}
-              </div>
+
+                    <div class="tool-meta">
+                      {#if tool.locations?.length}
+                        {#each tool.locations as loc (`${loc.path}:${loc.line ?? ""}`)}
+                          <button
+                            type="button"
+                            class="loc-btn"
+                            title={loc.path}
+                            onclick={() => onOpenFile(loc.path, loc.line)}
+                          >
+                            {baseName(loc.path)}{loc.line ? `:${loc.line}` : ""}
+                          </button>
+                        {/each}
+                      {/if}
+                      {#if tool.diff}
+                        {@const diff = tool.diff}
+                        <button
+                          type="button"
+                          class="diff-btn"
+                          onclick={() => onOpenDiff(diff)}
+                        >
+                          View diff
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+
+                  {#if open && expandable}
+                    <div class="tool-body">
+                      {#if tool.input}
+                        <div class="tool-section">
+                          <div class="tool-label">Input</div>
+                          <pre>{tool.input}</pre>
+                        </div>
+                      {/if}
+                      {#if tool.output}
+                        <div class="tool-section">
+                          <div class="tool-label">Output</div>
+                          <pre>{tool.output}</pre>
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+
+                  {#if tool.images?.length}
+                    <div class="tool-images">
+                      {#each tool.images as img (img.id)}
+                        {@const src = `data:${img.mimeType};base64,${img.data}`}
+                        {@const alt = img.name || tool.title}
+                        <button
+                          type="button"
+                          class="msg-image-card"
+                          onclick={() => onPreviewImage({ src, alt })}
+                        >
+                          <img {src} {alt} loading="lazy" />
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/each}
             </div>
-
-            {#if open && expandable}
-              <div class="tool-body">
-                {#if tool.input}
-                  <div class="tool-section">
-                    <div class="tool-label">Input</div>
-                    <pre>{tool.input}</pre>
-                  </div>
-                {/if}
-                {#if tool.output}
-                  <div class="tool-section">
-                    <div class="tool-label">Output</div>
-                    <pre>{tool.output}</pre>
-                  </div>
-                {/if}
-              </div>
-            {/if}
-
-            {#if tool.images?.length}
-              <div class="tool-images">
-                {#each tool.images as img (img.id)}
-                  {@const src = `data:${img.mimeType};base64,${img.data}`}
-                  {@const alt = img.name || tool.title}
-                  <button
-                    type="button"
-                    class="msg-image-card"
-                    onclick={() => onPreviewImage({ src, alt })}
-                  >
-                    <img {src} {alt} loading="lazy" />
-                  </button>
-                {/each}
-              </div>
-            {/if}
-          </div>
+          {:else}
+            <div class="md">
+              {@html block.html}
+            </div>
+          {/if}
         {/each}
-      </div>
-    {/if}
-
-    {#if html}
-      <div class="md" bind:this={mdEl}>
-        {@html html}
       </div>
     {/if}
 
@@ -530,6 +660,8 @@
 
   .user-card {
     max-width: 90%;
+    min-width: 0;
+    overflow: hidden;
     padding: 9px 12px;
     border-radius: 8px;
     background: var(--agy-surface-1);
@@ -539,12 +671,61 @@
     gap: 6px;
   }
 
+  .user-text-wrap {
+    position: relative;
+    min-width: 0;
+  }
+
+  .user-text-wrap.collapsed {
+    max-height: 160px;
+    overflow: hidden;
+  }
+
+  .user-text-wrap.collapsed::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0 0;
+    height: 36px;
+    pointer-events: none;
+    background: linear-gradient(to bottom, transparent, var(--agy-surface-1));
+  }
+
   .user-text {
+    min-width: 0;
     white-space: pre-wrap;
     word-break: break-word;
+    overflow-wrap: anywhere;
     font-size: 13px;
     color: var(--agy-fg);
     line-height: 1.5;
+  }
+
+  .user-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    align-self: flex-start;
+    height: 22px;
+    padding: 0 6px;
+    margin-left: -6px;
+    border-radius: var(--agy-r-sm);
+    font-size: 11.5px;
+    color: var(--agy-fg-muted);
+    transition: background 120ms ease, color 120ms ease;
+  }
+
+  .user-toggle:hover {
+    background: var(--agy-surface-hover);
+    color: var(--agy-fg);
+  }
+
+  .user-toggle-chevron {
+    transition: transform 120ms ease;
+    flex-shrink: 0;
+  }
+
+  .user-toggle-chevron.open {
+    transform: rotate(180deg);
   }
 
   .chips {
@@ -637,7 +818,8 @@
     flex-shrink: 0;
   }
 
-  .msg-assistant {
+  .msg-assistant,
+  .assistant-body {
     display: flex;
     flex-direction: column;
     gap: 8px;

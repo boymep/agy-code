@@ -246,6 +246,7 @@ textarea:focus-visible {
   font-size: 13px;
   line-height: 1.55;
   word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .md > *:first-child {

@@ -18,6 +18,7 @@ import type {
   PermissionRuleBucket,
   PermissionsConfig,
   PluginEntry,
+  RemoteControlStatus,
 } from "./types";
 
 const execFileAsync = promisify(execFile);
@@ -31,6 +32,7 @@ export const DEFAULT_SETTINGS_PATH = expandHome(
 export const DEFAULT_MCP_CONFIG_PATH = expandHome(
   "~/.gemini/config/mcp_config.json",
 );
+export const REMOTE_DASHBOARD_URL = "https://antigravity.google";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -385,4 +387,101 @@ export async function updateExtensionSetting(
   const cfg = vscode.workspace.getConfiguration("agyCode");
   await cfg.update(key, value, vscode.ConfigurationTarget.Global);
   return readExtensionSettings();
+}
+
+function extractHttpsUrl(raw: string): string | undefined {
+  const match = raw.match(/https:\/\/[^\s)>'"]+/i);
+  if (!match) {
+    return undefined;
+  }
+  const cleaned = match[0].replace(/[.,;:]+$/, "");
+  return /^https:\/\/.+/i.test(cleaned) ? cleaned : undefined;
+}
+
+export function parseRemoteControlOutput(
+  stdout: string,
+  fallbackUrl?: string,
+): RemoteControlStatus {
+  const trimmed = stdout.trim();
+  const statusLine = trimmed.match(/^\s*daemon status:\s*(.+)$/im)?.[1]?.trim();
+  const firstLine = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  const statusText = statusLine || firstLine || "Unknown";
+  const running =
+    /\b(running|active|started)\b/i.test(statusText) &&
+    !/\b(not running|stopped|inactive|disabled)\b/i.test(statusText);
+
+  const rawName = trimmed.match(/^\s*instance name:\s*(.+)$/im)?.[1]?.trim();
+  const instanceName =
+    rawName && !/not assigned|none|n\/a/i.test(rawName) ? rawName : undefined;
+  const dashboardUrl =
+    extractHttpsUrl(stdout) ?? fallbackUrl ?? REMOTE_DASHBOARD_URL;
+
+  const status: RemoteControlStatus = {
+    running,
+    statusText,
+    dashboardUrl,
+  };
+  if (instanceName) {
+    status.instanceName = instanceName;
+  }
+  if (trimmed) {
+    status.rawOutput = trimmed;
+  }
+  return status;
+}
+
+function formatRemoteError(err: unknown): Error {
+  const message = err instanceof Error ? err.message : String(err);
+  if (/unknown (command|subcommand).*remote-control/i.test(message)) {
+    return new Error(
+      "This version of agy CLI does not support remote-control. Run `agy update` to upgrade.",
+    );
+  }
+  return err instanceof Error ? err : new Error(message);
+}
+
+async function runRemoteAgy(
+  args: string[],
+  output?: vscode.OutputChannel,
+): Promise<string> {
+  try {
+    return await runAgy(["remote-control", ...args], output);
+  } catch (err) {
+    throw formatRemoteError(err);
+  }
+}
+
+export async function getRemoteControlStatus(
+  output?: vscode.OutputChannel,
+  fallbackUrl?: string,
+): Promise<RemoteControlStatus> {
+  const stdout = await runRemoteAgy(["status"], output);
+  return parseRemoteControlOutput(stdout, fallbackUrl);
+}
+
+export async function startRemoteControl(
+  name?: string,
+  sessionOnly?: boolean,
+  output?: vscode.OutputChannel,
+): Promise<RemoteControlStatus> {
+  const args = ["start"];
+  const trimmedName = name?.trim();
+  if (trimmedName) {
+    args.push("--name", trimmedName);
+  }
+  if (sessionOnly) {
+    args.push("--session");
+  }
+  const stdout = await runRemoteAgy(args, output);
+  return getRemoteControlStatus(output, extractHttpsUrl(stdout));
+}
+
+export async function stopRemoteControl(
+  output?: vscode.OutputChannel,
+): Promise<RemoteControlStatus> {
+  await runRemoteAgy(["stop"], output);
+  return getRemoteControlStatus(output);
 }

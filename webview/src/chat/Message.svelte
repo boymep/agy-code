@@ -547,30 +547,32 @@
                       {/if}
                     </button>
 
-                    <div class="tool-meta">
-                      {#if tool.locations?.length}
-                        {#each tool.locations as loc (`${loc.path}:${loc.line ?? ""}`)}
+                    {#if tool.locations?.length || tool.diff}
+                      <div class="tool-meta">
+                        {#if tool.locations?.length}
+                          {#each tool.locations as loc (`${loc.path}:${loc.line ?? ""}`)}
+                            <button
+                              type="button"
+                              class="loc-btn"
+                              title={loc.path}
+                              onclick={() => onOpenFile(loc.path, loc.line)}
+                            >
+                              {baseName(loc.path)}{loc.line ? `:${loc.line}` : ""}
+                            </button>
+                          {/each}
+                        {/if}
+                        {#if tool.diff}
+                          {@const diff = tool.diff}
                           <button
                             type="button"
-                            class="loc-btn"
-                            title={loc.path}
-                            onclick={() => onOpenFile(loc.path, loc.line)}
+                            class="diff-btn"
+                            onclick={() => onOpenDiff(diff)}
                           >
-                            {baseName(loc.path)}{loc.line ? `:${loc.line}` : ""}
+                            View diff
                           </button>
-                        {/each}
-                      {/if}
-                      {#if tool.diff}
-                        {@const diff = tool.diff}
-                        <button
-                          type="button"
-                          class="diff-btn"
-                          onclick={() => onOpenDiff(diff)}
-                        >
-                          View diff
-                        </button>
-                      {/if}
-                    </div>
+                        {/if}
+                      </div>
+                    {/if}
                   </div>
 
                   {#if open && expandable}
@@ -931,7 +933,7 @@
     justify-content: space-between;
     gap: 6px;
     min-height: 28px;
-    padding: 2px 6px 2px 4px;
+    padding: 2px 4px;
   }
 
   .tool-main {
@@ -992,6 +994,7 @@
     display: flex;
     align-items: center;
     gap: 4px;
+    padding-right: 2px;
     flex-shrink: 0;
   }
 

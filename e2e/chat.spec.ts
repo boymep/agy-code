@@ -366,7 +366,7 @@ test.describe("Chat webview", () => {
     await page.getByRole("button", { name: "Slash commands" }).click();
     const listbox = page.getByRole("listbox", { name: "Slash commands" });
     await expect(listbox).toBeVisible();
-    await expect(listbox.getByRole("option")).toHaveCount(11);
+    await expect(listbox.getByRole("option")).toHaveCount(12);
 
     await input.fill("/comp");
     await expect(listbox.getByRole("option")).toHaveCount(1);
@@ -1426,6 +1426,65 @@ test.describe("Chat webview", () => {
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
     const recollapsedBox = await wrap.boundingBox();
     expect(recollapsedBox!.height).toBeLessThanOrEqual(165);
+
+    errors.assertClean();
+  });
+
+  test("omits empty .tool-meta and keeps symmetric .tool-main padding when tool has no right-side buttons", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        messages: [
+          {
+            id: "a-tools",
+            role: "assistant",
+            text: "",
+            tools: [
+              {
+                id: "t-plain",
+                title: "Run tests",
+                status: "completed",
+                output: "All tests passed",
+              },
+              {
+                id: "t-loc",
+                title: "Read config",
+                status: "completed",
+                locations: [{ path: "/Users/alice/project/src/app.ts", line: 5 }],
+              },
+            ],
+            timestamp: Date.now(),
+          },
+        ],
+      }),
+    });
+
+    const cards = page.locator(".tool-card");
+    await expect(cards).toHaveCount(2);
+
+    const plainCard = cards.nth(0);
+    await expect(plainCard.locator(".tool-meta")).toHaveCount(0);
+    const spacing = await plainCard.evaluate((card) => {
+      const main = card.querySelector(".tool-main");
+      if (!main) {
+        throw new Error(".tool-main missing");
+      }
+      const cardRect = card.getBoundingClientRect();
+      const mainRect = main.getBoundingClientRect();
+      return {
+        leftGap: mainRect.left - cardRect.left,
+        rightGap: cardRect.right - mainRect.right,
+      };
+    });
+    expect(Math.abs(spacing.leftGap - spacing.rightGap)).toBeLessThanOrEqual(1);
+
+    const locCard = cards.nth(1);
+    await expect(locCard.locator(".tool-meta")).toHaveCount(1);
+    await expect(locCard.locator(".loc-btn")).toBeVisible();
 
     errors.assertClean();
   });

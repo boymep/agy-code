@@ -6,9 +6,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("vscode", () => ({}));
 
 import {
+  REMOTE_DASHBOARD_URL,
   addPermissionRule,
   parseMcpListOutput,
   parsePluginListOutput,
+  parseRemoteControlOutput,
   readPermissionsConfig,
   removePermissionRule,
   setPermissionFlag,
@@ -251,6 +253,81 @@ describe("permissions settings helpers", () => {
       },
       allowNonWorkspaceAccess: true,
       enableTerminalSandbox: true,
+    });
+  });
+});
+
+describe("parseRemoteControlOutput", () => {
+  it("parses not running status with unassigned instance name", () => {
+    const raw = [
+      "Daemon status: not running",
+      "Instance name: not assigned yet; the daemon generates one on its first start.",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(raw)).toEqual({
+      running: false,
+      statusText: "not running",
+      dashboardUrl: REMOTE_DASHBOARD_URL,
+      rawOutput: raw,
+    });
+  });
+
+  it("parses running status with assigned instance name", () => {
+    const raw = [
+      "Daemon status: running",
+      "Instance name: macbook-work",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(raw)).toEqual({
+      running: true,
+      statusText: "running",
+      instanceName: "macbook-work",
+      dashboardUrl: REMOTE_DASHBOARD_URL,
+      rawOutput: raw,
+    });
+  });
+
+  it("extracts custom URL and strips trailing punctuation", () => {
+    const raw = [
+      "Daemon status: active",
+      "Instance name: dev-box",
+      "Open https://remote.antigravity.google/s/abc123.,;: to connect.",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(raw)).toEqual({
+      running: true,
+      statusText: "active",
+      instanceName: "dev-box",
+      dashboardUrl: "https://remote.antigravity.google/s/abc123",
+      rawOutput: raw,
+    });
+  });
+
+  it("uses fallback URL when stdout contains no URL", () => {
+    const raw = "Daemon status: started\nInstance name: studio\n";
+    const fallbackUrl = "https://antigravity.google/remote/from-start";
+
+    expect(parseRemoteControlOutput(raw, fallbackUrl)).toEqual({
+      running: true,
+      statusText: "started",
+      instanceName: "studio",
+      dashboardUrl: fallbackUrl,
+      rawOutput: raw.trim(),
+    });
+  });
+
+  it("handles empty and unexpected output", () => {
+    expect(parseRemoteControlOutput("   \n  ")).toEqual({
+      running: false,
+      statusText: "Unknown",
+      dashboardUrl: REMOTE_DASHBOARD_URL,
+    });
+
+    expect(parseRemoteControlOutput("Stopped by user\n")).toEqual({
+      running: false,
+      statusText: "Stopped by user",
+      dashboardUrl: REMOTE_DASHBOARD_URL,
+      rawOutput: "Stopped by user",
     });
   });
 });

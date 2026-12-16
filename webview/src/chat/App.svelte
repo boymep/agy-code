@@ -19,6 +19,7 @@
     PluginEntry,
     QueuedPrompt,
     QuotaGroup,
+    RemoteControlStatus,
     ToolDiff,
   } from "../../../src/types";
   import { getVsCodeApi } from "../vscode";
@@ -46,6 +47,8 @@
     quota: "usage",
     settings: "settings",
     config: "settings",
+    remote: "remote",
+    "remote-control": "remote",
     help: "help",
     new: "new",
     clear: "new",
@@ -96,6 +99,7 @@
     settingsPath: string;
     mcpConfigPath: string;
   } | null>(null);
+  let remoteData = $state<RemoteControlStatus | null>(null);
   let resolvedImages = $state<Record<string, { dataUrl?: string; error?: string }>>({});
   const requestedImages = new Set<string>();
   let previewImage = $state<{ src: string; alt: string; filePath?: string } | null>(null);
@@ -302,6 +306,9 @@
               settingsPath: data.settingsPath,
               mcpConfigPath: data.mcpConfigPath,
             };
+            break;
+          case "remote":
+            remoteData = data.data;
             break;
         }
         if (activeModal === data.kind) {
@@ -846,6 +853,22 @@
     vscode.postMessage({ type: "restartServer" });
   }
 
+  function handleStartRemote(name?: string, sessionOnly?: boolean): void {
+    modalLoading = true;
+    modalError = null;
+    vscode.postMessage({ type: "startRemote", name, sessionOnly });
+  }
+
+  function handleStopRemote(): void {
+    modalLoading = true;
+    modalError = null;
+    vscode.postMessage({ type: "stopRemote" });
+  }
+
+  function handleOpenUrl(url: string): void {
+    vscode.postMessage({ type: "openUrl", url });
+  }
+
   function resolvePermission(
     requestId: string,
     optionId?: string,
@@ -1236,12 +1259,17 @@
       plugins={pluginsData}
       usageGroups={usageData}
       settings={settingsData}
+      remote={remoteData}
       onClose={closeModal}
       onRefresh={refreshActiveModal}
       onOpenBuiltin={openBuiltinCommand}
       onOpenFile={handleOpenFile}
       onOpenVsCodeSettings={handleOpenVsCodeSettings}
       onRestartServer={handleRestartServer}
+      onStartRemote={handleStartRemote}
+      onStopRemote={handleStopRemote}
+      onOpenUrl={handleOpenUrl}
+      onCopy={handleCopy}
       onSetMode={handleSetMode}
       onSetConfig={handleSetConfig}
       onAddPermissionRule={handleAddPermissionRule}

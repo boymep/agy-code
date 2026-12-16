@@ -9,6 +9,7 @@
     PermissionsConfig,
     PluginEntry,
     QuotaGroup,
+    RemoteControlStatus,
     SlashCommand,
     Usage,
   } from "../../../src/types";
@@ -31,12 +32,17 @@
       settingsPath: string;
       mcpConfigPath: string;
     } | null;
+    remote: RemoteControlStatus | null;
     onClose: () => void;
     onRefresh: () => void;
     onOpenBuiltin: (name: string) => void;
     onOpenFile: (path: string) => void;
     onOpenVsCodeSettings: () => void;
     onRestartServer: () => void;
+    onStartRemote: (name?: string, sessionOnly?: boolean) => void;
+    onStopRemote: () => void;
+    onOpenUrl: (url: string) => void;
+    onCopy: (text: string) => void;
     onSetMode: (modeId: string) => void;
     onSetConfig: (configId: string, value: string) => void;
     onAddPermissionRule: (bucket: PermissionRuleBucket, rule: string) => void;
@@ -67,6 +73,7 @@
     models: "Models",
     usage: "Usage & Limits",
     settings: "Settings",
+    remote: "Remote control",
     help: "Help",
   };
 
@@ -84,6 +91,7 @@
     { name: "models", desc: "Search and switch model and thinking level" },
     { name: "usage", desc: "Context window and 5h/weekly quota limits" },
     { name: "settings", desc: "Extension settings and config files" },
+    { name: "remote", desc: "Start or stop mobile and web remote control" },
   ];
 
   const SHORTCUTS: { keys: string[]; label: string }[] = [
@@ -108,12 +116,17 @@
     plugins,
     usageGroups,
     settings,
+    remote,
     onClose,
     onRefresh,
     onOpenBuiltin,
     onOpenFile,
     onOpenVsCodeSettings,
     onRestartServer,
+    onStartRemote,
+    onStopRemote,
+    onOpenUrl,
+    onCopy,
     onSetMode,
     onSetConfig,
     onAddPermissionRule,
@@ -136,6 +149,12 @@
   let mcpArgs = $state("");
 
   let modelQuery = $state("");
+
+  let remoteName = $state("");
+  let remoteNameDirty = $state(false);
+  let remoteSessionOnly = $state(false);
+  let copiedUrl = $state(false);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
   const title = $derived(TITLES[kind]);
   const canRefresh = $derived(kind !== "models" && kind !== "help");
@@ -205,6 +224,25 @@
     mcpTarget = "";
     mcpArgs = "";
     modelQuery = "";
+    remoteName = "";
+    remoteNameDirty = false;
+    remoteSessionOnly = false;
+    copiedUrl = false;
+  });
+
+  $effect(() => {
+    const instanceName = remote?.instanceName;
+    if (kind === "remote" && !remoteNameDirty && instanceName) {
+      remoteName = instanceName;
+    }
+  });
+
+  $effect(() => {
+    return () => {
+      if (copyTimer !== null) {
+        clearTimeout(copyTimer);
+      }
+    };
   });
 
   $effect(() => {
@@ -298,6 +336,27 @@
       event.preventDefault();
       onSetConfig(modelOption.id, filteredModels[0].value);
     }
+  }
+
+  function submitStartRemote(event: SubmitEvent): void {
+    event.preventDefault();
+    if (loading) {
+      return;
+    }
+    const trimmed = remoteName.trim();
+    onStartRemote(trimmed || undefined, remoteSessionOnly);
+  }
+
+  function copyRemoteUrl(url: string): void {
+    onCopy(url);
+    copiedUrl = true;
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+    }
+    copyTimer = setTimeout(() => {
+      copiedUrl = false;
+      copyTimer = null;
+    }, 1500);
   }
 </script>
 
@@ -919,6 +978,107 @@
               </div>
             </div>
           </section>
+        {/if}
+      {:else if kind === "remote"}
+        {#if loading && !remote}
+          <div class="empty-note">Checking remote control status…</div>
+        {:else if remote}
+          {@const status = remote}
+          <section class="section">
+            <div class="remote-card">
+              <div class="remote-status-row">
+                <div class="remote-status-main">
+                  <span
+                    class="remote-dot"
+                    class:running={status.running}
+                    aria-hidden="true"
+                  ></span>
+                  <span class="row-title">
+                    {status.running ? "Running" : "Not running"}
+                  </span>
+                </div>
+                {#if status.instanceName}
+                  <span
+                    class="meta-pill remote-instance"
+                    title={status.instanceName}
+                  >
+                    Instance: {status.instanceName}
+                  </span>
+                {/if}
+              </div>
+
+              <p class="remote-desc">
+                {#if status.running}
+                  Open antigravity.google on your phone or browser, sign in with the same Google account, and pick this machine.
+                {:else}
+                  Start the background daemon to monitor and steer sessions from your phone or web browser.
+                {/if}
+              </p>
+
+              <div class="remote-link-row" class:prominent={status.running}>
+                <span class="mono-text remote-url" title={status.dashboardUrl}>
+                  {status.dashboardUrl}
+                </span>
+                <div class="remote-link-actions">
+                  <button
+                    type="button"
+                    class={status.running ? "btn btn-primary" : "btn"}
+                    onclick={() => onOpenUrl(status.dashboardUrl)}
+                  >
+                    Open dashboard
+                  </button>
+                  <button
+                    type="button"
+                    class="btn"
+                    onclick={() => copyRemoteUrl(status.dashboardUrl)}
+                  >
+                    {copiedUrl ? "Copied" : "Copy link"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {#if !status.running}
+            <form class="remote-form" onsubmit={submitStartRemote}>
+              <label class="field">
+                <span class="field-label">Instance name</span>
+                <input
+                  type="text"
+                  class="text-input"
+                  bind:value={remoteName}
+                  oninput={() => (remoteNameDirty = true)}
+                  placeholder="e.g. Work laptop (optional)"
+                />
+              </label>
+
+              <label class="check-row">
+                <input type="checkbox" bind:checked={remoteSessionOnly} />
+                <span>Stop when I log out</span>
+              </label>
+
+              <div class="remote-actions">
+                <button
+                  type="submit"
+                  class="btn btn-primary"
+                  disabled={loading}
+                >
+                  {loading ? "Starting…" : "Start remote control"}
+                </button>
+              </div>
+            </form>
+          {:else}
+            <div class="remote-actions">
+              <button
+                type="button"
+                class="btn btn-danger"
+                disabled={loading}
+                onclick={onStopRemote}
+              >
+                {loading ? "Stopping…" : "Stop remote control"}
+              </button>
+            </div>
+          {/if}
         {/if}
       {:else if kind === "help"}
         <section class="section">
@@ -1661,5 +1821,120 @@
     font-size: 12px;
     color: var(--agy-fg-subtle);
     text-align: center;
+  }
+
+  .remote-card,
+  .remote-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--agy-r-md);
+    background: var(--agy-surface-1);
+    border: 1px solid var(--agy-border);
+    min-width: 0;
+  }
+
+  .remote-status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    min-width: 0;
+  }
+
+  .remote-status-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .remote-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--agy-fg-subtle);
+    flex-shrink: 0;
+  }
+
+  .remote-dot.running {
+    background: var(--agy-success);
+  }
+
+  .remote-instance {
+    display: inline-block;
+    max-width: 100%;
+    line-height: 15px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .remote-desc {
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--agy-fg-muted);
+  }
+
+  .remote-link-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: var(--agy-r-md);
+    background: var(--agy-surface-2);
+    border: 1px solid var(--agy-border);
+    min-width: 0;
+  }
+
+  .remote-link-row.prominent {
+    border-color: var(--agy-border-strong);
+  }
+
+  .remote-url {
+    flex: 1 1 160px;
+    color: var(--agy-fg-muted);
+  }
+
+  .remote-link-row.prominent .remote-url {
+    color: var(--agy-fg);
+  }
+
+  .remote-link-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .check-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--agy-fg);
+    cursor: pointer;
+    user-select: none;
+    align-self: flex-start;
+  }
+
+  .check-row input[type="checkbox"] {
+    accent-color: var(--agy-accent);
+    width: 13px;
+    height: 13px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .remote-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
   }
 </style>

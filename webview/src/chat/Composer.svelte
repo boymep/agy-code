@@ -41,7 +41,7 @@
 
   const MODE_CYCLE_ORDER = ["default", "accept-edits", "auto", "plan"];
   const BUILTIN_REGEX =
-    /^\/(permissions|mcp|plugins?|models?|usage|quota|settings|config|help|new|clear)$/i;
+    /^\/(permissions|mcp|plugins?|models?|usage|quota|settings|config|remote(?:-control)?|help|new|clear)$/i;
 
   const BUILTIN_COMMANDS: MenuCommand[] = [
     {
@@ -77,6 +77,12 @@
       description: "Extension settings and config files",
       builtin: "panel",
       aliases: ["config"],
+    },
+    {
+      name: "remote",
+      description: "Connect this machine to mobile and web remote control",
+      builtin: "panel",
+      aliases: ["remote-control"],
     },
     {
       name: "help",

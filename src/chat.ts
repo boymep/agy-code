@@ -17,6 +17,7 @@ import {
   DEFAULT_SETTINGS_PATH,
   addMcpServer,
   addPermissionRule,
+  getRemoteControlStatus,
   listMcpServers,
   listPlugins,
   readExtensionSettings,
@@ -24,6 +25,8 @@ import {
   removeMcpServer,
   removePermissionRule,
   setPermissionFlag,
+  startRemoteControl,
+  stopRemoteControl,
   toggleMcpServer,
   togglePlugin,
   updateExtensionSetting,
@@ -208,6 +211,7 @@ const MAX_SELECTION_BYTES = 32 * 1024;
 const MAX_TEXT_FILE_BYTES = 512 * 1024;
 const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_DIFF_ENTRIES = 60;
+const REMOTE_SYNC_INTERVAL_MS = 12_000;
 
 const IMAGE_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -418,6 +422,61 @@ export function appendToolPart(msg: ChatMessage, toolCallId: string): void {
   msg.parts.push({ type: "tool", toolCallId });
 }
 
+export function shouldSyncSession(
+  remoteUpdatedAt: string | undefined,
+  lastSyncedAt: string | undefined,
+): boolean {
+  if (!remoteUpdatedAt || !lastSyncedAt || remoteUpdatedAt === lastSyncedAt) {
+    return false;
+  }
+  const remoteMs = Date.parse(remoteUpdatedAt);
+  const lastMs = Date.parse(lastSyncedAt);
+  if (Number.isFinite(remoteMs) && Number.isFinite(lastMs)) {
+    return remoteMs > lastMs;
+  }
+  return remoteUpdatedAt !== lastSyncedAt;
+}
+
+export function canQuietRefreshTab(opts: {
+  disposed: boolean;
+  visible: boolean;
+  replayMode: boolean;
+  refreshing: boolean;
+  state: Pick<
+    ChatState,
+    | "sessionId"
+    | "running"
+    | "loading"
+    | "pendingPermission"
+    | "pendingElicitation"
+  >;
+}): boolean {
+  const { disposed, visible, replayMode, refreshing, state } = opts;
+  return (
+    !disposed &&
+    visible &&
+    !replayMode &&
+    !refreshing &&
+    Boolean(state.sessionId) &&
+    !state.sessionId.startsWith("pending-") &&
+    !state.running &&
+    !state.loading &&
+    !state.pendingPermission &&
+    !state.pendingElicitation
+  );
+}
+
+export function messagesDigest(messages: ChatMessage[]): string {
+  const summary = messages
+    .map((m) => {
+      const toolStatuses = m.tools?.map((t) => t.status).join("") ?? "";
+      return `${m.role}:${m.text.length}:${m.thoughts?.length ?? 0}:${m.tools?.length ?? 0}:${toolStatuses}:${m.parts?.length ?? 0}:${m.images?.length ?? 0}`;
+    })
+    .join(";");
+  const tail = messages.at(-1)?.text.slice(-128) ?? "";
+  return `${messages.length}|${summary}|${tail}`;
+}
+
 export class DiffContentProvider implements vscode.TextDocumentContentProvider {
   private readonly contents = new Map<string, string>();
   private counter = 0;
@@ -453,6 +512,8 @@ export interface ChatSidebarBridge {
   setActiveSession: (sessionId?: string) => void;
   setRunning: (sessionId: string, running: boolean) => void;
   getCustomTitle: (sessionId: string) => string | undefined;
+  getSessionUpdatedAt: (sessionId: string) => string | undefined;
+  applyServerSessions: (sessions: SessionSummary[]) => void;
 }
 
 interface ChatTab {
@@ -465,6 +526,10 @@ interface ChatTab {
   persisted: boolean;
   turnToken: number;
   activeAssistantId?: string;
+  lastSyncedUpdatedAt?: string;
+  refreshing: boolean;
+  refreshBuffer?: ChatMessage[];
+  refreshAssistantId?: string;
   pendingPermissions: Map<string, (outcome: PermissionOutcome) => void>;
   pendingElicitations: Map<string, (result: ElicitationResult) => void>;
 }
@@ -844,6 +909,9 @@ export class ChatController implements vscode.Disposable {
   private lastFocusedSessionId?: string;
   private lastTextEditor?: vscode.TextEditor;
   private currentSelection: SelectionContext | null = null;
+  private remoteControlActive = false;
+  private remoteSyncTimer?: NodeJS.Timeout;
+  private remoteSyncInFlight = false;
 
   constructor(
     extensionUri: vscode.Uri,
@@ -881,6 +949,11 @@ export class ChatController implements vscode.Disposable {
         this.lastTextEditor = event.textEditor;
         this.updateSelection(extractSelection(event.textEditor));
       }),
+      vscode.window.onDidChangeWindowState((state) => {
+        if (state.focused && this.remoteControlActive) {
+          void this.syncRemoteTabs();
+        }
+      }),
     );
 
     this.unsubscribes.push(
@@ -892,10 +965,17 @@ export class ChatController implements vscode.Disposable {
         this.handleElicitationRequest(req);
       }),
     );
+
+    void this.probeRemoteControlStatus();
   }
 
   dispose(): void {
     this.shuttingDown = true;
+    this.remoteControlActive = false;
+    if (this.remoteSyncTimer) {
+      clearInterval(this.remoteSyncTimer);
+      this.remoteSyncTimer = undefined;
+    }
     if (this.orphanRecoveryTimer) {
       clearTimeout(this.orphanRecoveryTimer);
       this.orphanRecoveryTimer = undefined;
@@ -1144,6 +1224,7 @@ export class ChatController implements vscode.Disposable {
 
   private async loadExistingTab(tab: ChatTab): Promise<void> {
     const sessionId = tab.state.sessionId;
+    tab.lastSyncedUpdatedAt = undefined;
     try {
       const loaded = await this.acp.loadSession(sessionId, tab.state.cwd);
       if (tab.disposed) {
@@ -1153,6 +1234,8 @@ export class ChatController implements vscode.Disposable {
       tab.state.loading = false;
       this.finishStreaming(tab);
       tab.activeAssistantId = undefined;
+      tab.lastSyncedUpdatedAt ??=
+        this.sidebar.getSessionUpdatedAt(sessionId) ?? new Date().toISOString();
 
       if (loaded.configOptions.length > 0) {
         tab.state.configOptions = loaded.configOptions;
@@ -1228,7 +1311,11 @@ export class ChatController implements vscode.Disposable {
   }
 
   private finishStreaming(tab: ChatTab): void {
-    for (const msg of tab.state.messages) {
+    this.finishMessages(tab.state.messages);
+  }
+
+  private finishMessages(messages: ChatMessage[]): void {
+    for (const msg of messages) {
       if (msg.streaming) {
         msg.streaming = false;
       }
@@ -1239,6 +1326,180 @@ export class ChatController implements vscode.Disposable {
           }
         }
       }
+    }
+  }
+
+  private setRemoteControlActive(active: boolean): void {
+    if (this.shuttingDown) {
+      return;
+    }
+    this.remoteControlActive = active;
+    if (active) {
+      if (!this.remoteSyncTimer) {
+        this.remoteSyncTimer = setInterval(() => {
+          void this.syncRemoteTabs();
+        }, REMOTE_SYNC_INTERVAL_MS);
+        this.remoteSyncTimer.unref?.();
+      }
+    } else if (this.remoteSyncTimer) {
+      clearInterval(this.remoteSyncTimer);
+      this.remoteSyncTimer = undefined;
+    }
+  }
+
+  private async probeRemoteControlStatus(): Promise<void> {
+    try {
+      const status = await getRemoteControlStatus(this.output);
+      if (!this.shuttingDown) {
+        this.setRemoteControlActive(status.running);
+      }
+    } catch {
+      return;
+    }
+  }
+
+  private async syncRemoteTabs(): Promise<void> {
+    if (
+      this.shuttingDown ||
+      !this.remoteControlActive ||
+      this.remoteSyncInFlight ||
+      !vscode.window.state?.focused
+    ) {
+      return;
+    }
+
+    const eligibleByCwd = new Map<string, ChatTab[]>();
+    for (const tab of this.tabs.values()) {
+      if (
+        !canQuietRefreshTab({
+          disposed: tab.disposed,
+          visible: tab.panel.visible,
+          replayMode: tab.replayMode,
+          refreshing: tab.refreshing,
+          state: tab.state,
+        })
+      ) {
+        continue;
+      }
+      const list = eligibleByCwd.get(tab.state.cwd);
+      if (list) {
+        list.push(tab);
+      } else {
+        eligibleByCwd.set(tab.state.cwd, [tab]);
+      }
+    }
+
+    const workspaceCwd = getWorkspaceCwd() ?? homedir();
+    const cwds = new Set<string>(eligibleByCwd.keys());
+    if (this.tabs.size > 0) {
+      cwds.add(workspaceCwd);
+    }
+    if (cwds.size === 0) {
+      return;
+    }
+
+    this.remoteSyncInFlight = true;
+    try {
+      for (const cwd of cwds) {
+        if (this.shuttingDown || !this.remoteControlActive) {
+          return;
+        }
+        let sessions: SessionSummary[];
+        try {
+          sessions = await this.acp.listSessions(cwd);
+        } catch {
+          continue;
+        }
+        if (this.shuttingDown || !this.remoteControlActive) {
+          return;
+        }
+        if (cwd === workspaceCwd) {
+          this.sidebar.applyServerSessions(sessions);
+        }
+        const tabs = eligibleByCwd.get(cwd);
+        if (!tabs || tabs.length === 0) {
+          continue;
+        }
+        const byId = new Map<string, SessionSummary>();
+        for (const session of sessions) {
+          byId.set(session.sessionId, session);
+        }
+        for (const tab of tabs) {
+          if (this.shuttingDown || !this.remoteControlActive) {
+            return;
+          }
+          const remote = byId.get(tab.state.sessionId);
+          if (!remote?.updatedAt) {
+            continue;
+          }
+          if (!tab.lastSyncedUpdatedAt) {
+            tab.lastSyncedUpdatedAt = remote.updatedAt;
+            continue;
+          }
+          if (shouldSyncSession(remote.updatedAt, tab.lastSyncedUpdatedAt)) {
+            await this.refreshTabQuietly(tab, remote.updatedAt);
+          }
+        }
+      }
+    } finally {
+      this.remoteSyncInFlight = false;
+    }
+  }
+
+  private async refreshTabQuietly(
+    tab: ChatTab,
+    remoteUpdatedAt: string,
+  ): Promise<void> {
+    if (
+      !canQuietRefreshTab({
+        disposed: tab.disposed,
+        visible: tab.panel.visible,
+        replayMode: tab.replayMode,
+        refreshing: tab.refreshing,
+        state: tab.state,
+      })
+    ) {
+      return;
+    }
+
+    const token = tab.turnToken;
+    const buffer: ChatMessage[] = [];
+    tab.refreshing = true;
+    tab.refreshBuffer = buffer;
+    tab.refreshAssistantId = undefined;
+
+    try {
+      await this.acp.loadSession(tab.state.sessionId, tab.state.cwd);
+      if (
+        this.shuttingDown ||
+        tab.disposed ||
+        tab.turnToken !== token ||
+        tab.refreshBuffer !== buffer ||
+        tab.state.running ||
+        tab.state.pendingPermission ||
+        tab.state.pendingElicitation
+      ) {
+        return;
+      }
+      this.finishMessages(buffer);
+      if (buffer.length > 0) {
+        const changed =
+          messagesDigest(buffer) !== messagesDigest(tab.state.messages);
+        tab.lastSyncedUpdatedAt = remoteUpdatedAt;
+        if (changed) {
+          tab.state.messages = buffer;
+          tab.refreshBuffer = undefined;
+          this.post(tab, { type: "state", state: tab.state });
+        }
+      }
+    } catch {
+      return;
+    } finally {
+      if (tab.refreshBuffer === buffer) {
+        tab.refreshBuffer = undefined;
+        tab.refreshAssistantId = undefined;
+      }
+      tab.refreshing = false;
     }
   }
 
@@ -1423,6 +1684,7 @@ export class ChatController implements vscode.Disposable {
       replayMode,
       persisted,
       turnToken: 0,
+      refreshing: false,
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
     };
@@ -1668,6 +1930,29 @@ export class ChatController implements vscode.Disposable {
           mcpConfigPath: DEFAULT_MCP_CONFIG_PATH,
         }));
         return;
+      case "startRemote":
+        await this.runModalTask(tab, "remote", async () => {
+          const data = await startRemoteControl(
+            msg.name,
+            msg.sessionOnly,
+            this.output,
+          );
+          this.setRemoteControlActive(data.running);
+          return { kind: "remote", data };
+        });
+        return;
+      case "stopRemote":
+        await this.runModalTask(tab, "remote", async () => {
+          const data = await stopRemoteControl(this.output);
+          this.setRemoteControlActive(data.running);
+          return { kind: "remote", data };
+        });
+        return;
+      case "openUrl":
+        if (/^https:\/\//i.test(msg.url)) {
+          await vscode.env.openExternal(vscode.Uri.parse(msg.url));
+        }
+        return;
       case "openVsCodeSettings":
         await vscode.commands.executeCommand(
           "workbench.action.openSettings",
@@ -1735,6 +2020,11 @@ export class ChatController implements vscode.Disposable {
             settingsPath: DEFAULT_SETTINGS_PATH,
             mcpConfigPath: DEFAULT_MCP_CONFIG_PATH,
           };
+        case "remote": {
+          const data = await getRemoteControlStatus(this.output);
+          this.setRemoteControlActive(data.running);
+          return { kind: "remote", data };
+        }
       }
     });
   }
@@ -1899,6 +2189,8 @@ export class ChatController implements vscode.Disposable {
     selection?: SelectionContext,
   ): Promise<void> {
     const token = ++tab.turnToken;
+    tab.refreshBuffer = undefined;
+    tab.refreshAssistantId = undefined;
     if (tab.activeAssistantId) {
       const prevIndex = tab.state.messages.findIndex(
         (m) => m.id === tab.activeAssistantId,
@@ -2013,6 +2305,7 @@ export class ChatController implements vscode.Disposable {
       assistantMessage.streaming = false;
       tab.state.running = false;
       tab.activeAssistantId = undefined;
+      tab.lastSyncedUpdatedAt = new Date().toISOString();
       this.clearPendingElicitations(tab);
       this.sidebar.setRunning(tab.state.sessionId, false);
       this.sidebar.touchSession(tab.state.sessionId);
@@ -2601,6 +2894,7 @@ export class ChatController implements vscode.Disposable {
       return;
     }
 
+    const buffering = Boolean(tab.refreshBuffer);
     switch (kind) {
       case "user_message_chunk": {
         const delta = extractUpdateText(update);
@@ -2608,8 +2902,13 @@ export class ChatController implements vscode.Disposable {
         if (!delta && images.length === 0) {
           return;
         }
-        tab.activeAssistantId = undefined;
-        const last = tab.state.messages.at(-1);
+        const target = tab.refreshBuffer ?? tab.state.messages;
+        if (buffering) {
+          tab.refreshAssistantId = undefined;
+        } else {
+          tab.activeAssistantId = undefined;
+        }
+        const last = target.at(-1);
         if (last && last.role === "user") {
           if (delta) {
             last.text += delta;
@@ -2618,7 +2917,7 @@ export class ChatController implements vscode.Disposable {
             last.images = mergeImages(last.images, images);
           }
         } else {
-          tab.state.messages.push({
+          target.push({
             id: randomUUID(),
             role: "user",
             text: delta,
@@ -2626,13 +2925,13 @@ export class ChatController implements vscode.Disposable {
             timestamp: Date.now(),
           });
         }
-        if (images.length > 0 && !tab.replayMode) {
+        if (images.length > 0 && !tab.replayMode && !buffering) {
           this.post(tab, { type: "state", state: tab.state });
         }
         return;
       }
       case "agent_message_chunk": {
-        if (!tab.replayMode && !tab.state.running) {
+        if (!tab.replayMode && !buffering && !tab.state.running) {
           return;
         }
         const delta = extractUpdateText(update);
@@ -2648,7 +2947,7 @@ export class ChatController implements vscode.Disposable {
         if (images.length > 0) {
           msg.images = mergeImages(msg.images, images);
         }
-        if (!tab.replayMode) {
+        if (!tab.replayMode && !buffering) {
           if (images.length > 0) {
             this.post(tab, { type: "state", state: tab.state });
           } else if (delta) {
@@ -2658,7 +2957,7 @@ export class ChatController implements vscode.Disposable {
         return;
       }
       case "agent_thought_chunk": {
-        if (!tab.replayMode && !tab.state.running) {
+        if (!tab.replayMode && !buffering && !tab.state.running) {
           return;
         }
         const delta = extractUpdateText(update);
@@ -2668,25 +2967,28 @@ export class ChatController implements vscode.Disposable {
         const msg = this.ensureAssistantMessage(tab);
         msg.thoughts = (msg.thoughts ?? "") + delta;
         appendThoughtPart(msg, delta);
-        if (!tab.replayMode) {
+        if (!tab.replayMode && !buffering) {
           this.post(tab, { type: "thoughtDelta", messageId: msg.id, delta });
         }
         return;
       }
       case "tool_call":
       case "tool_call_update": {
-        if (!tab.replayMode && !tab.state.running) {
+        if (!tab.replayMode && !buffering && !tab.state.running) {
           return;
         }
         const msg = this.ensureAssistantMessage(tab);
         const tool = this.upsertToolCall(msg, update, kind === "tool_call_update");
         appendToolPart(msg, tool.id);
-        if (!tab.replayMode) {
+        if (!tab.replayMode && !buffering) {
           this.post(tab, { type: "toolUpdate", messageId: msg.id, tool });
         }
         return;
       }
       case "available_commands_update": {
+        if (buffering) {
+          return;
+        }
         const commands = parseSlashCommands(update.availableCommands);
         tab.state.commands = commands;
         if (!tab.replayMode) {
@@ -2695,6 +2997,9 @@ export class ChatController implements vscode.Disposable {
         return;
       }
       case "current_mode_update": {
+        if (buffering) {
+          return;
+        }
         const modeId =
           asString(update.currentModeId) ?? asString(update.modeId);
         if (!modeId) {
@@ -2712,6 +3017,9 @@ export class ChatController implements vscode.Disposable {
         return;
       }
       case "config_option_update": {
+        if (buffering) {
+          return;
+        }
         const configOptions = normalizeConfigOptions(update.configOptions);
         tab.state.configOptions = configOptions;
         if (!tab.replayMode) {
@@ -2720,6 +3028,9 @@ export class ChatController implements vscode.Disposable {
         return;
       }
       case "usage_update": {
+        if (buffering) {
+          return;
+        }
         const used = asNumber(update.used) ?? 0;
         const size = asNumber(update.size) ?? 0;
         const cost =
@@ -2739,13 +3050,20 @@ export class ChatController implements vscode.Disposable {
         return;
       }
       case "session_info_update": {
+        if (buffering) {
+          return;
+        }
+        const updatedAt = asString(update.updatedAt);
+        if (updatedAt) {
+          tab.lastSyncedUpdatedAt = updatedAt;
+        }
         const title = asString(update.title);
         if (title && !this.sidebar.getCustomTitle(event.sessionId)) {
           tab.state.title = title;
           tab.panel.title = title;
           this.sidebar.updateSessionTitle(event.sessionId, title);
           this.syncOpenTabs();
-        } else if (asString(update.updatedAt)) {
+        } else if (updatedAt) {
           this.sidebar.touchSession(event.sessionId);
         }
         return;
@@ -2754,17 +3072,28 @@ export class ChatController implements vscode.Disposable {
   }
 
   private ensureAssistantMessage(tab: ChatTab): ChatMessage {
-    if (tab.activeAssistantId) {
-      const active = tab.state.messages.find(
-        (m) => m.id === tab.activeAssistantId,
-      );
+    const buffering = Boolean(tab.refreshBuffer);
+    const messages = tab.refreshBuffer ?? tab.state.messages;
+    const assistantId = buffering
+      ? tab.refreshAssistantId
+      : tab.activeAssistantId;
+    if (assistantId) {
+      const active = messages.find((m) => m.id === assistantId);
       if (active) {
         return active;
       }
     }
-    const last = tab.state.messages.at(-1);
-    if (last && last.role === "assistant" && (tab.replayMode || last.streaming)) {
-      tab.activeAssistantId = last.id;
+    const last = messages.at(-1);
+    if (
+      last &&
+      last.role === "assistant" &&
+      (tab.replayMode || buffering || last.streaming)
+    ) {
+      if (buffering) {
+        tab.refreshAssistantId = last.id;
+      } else {
+        tab.activeAssistantId = last.id;
+      }
       return last;
     }
     const msg: ChatMessage = {
@@ -2772,10 +3101,14 @@ export class ChatController implements vscode.Disposable {
       role: "assistant",
       text: "",
       timestamp: Date.now(),
-      streaming: !tab.replayMode,
+      streaming: !tab.replayMode && !buffering,
     };
-    tab.state.messages.push(msg);
-    tab.activeAssistantId = msg.id;
+    messages.push(msg);
+    if (buffering) {
+      tab.refreshAssistantId = msg.id;
+    } else {
+      tab.activeAssistantId = msg.id;
+    }
     return msg;
   }
 

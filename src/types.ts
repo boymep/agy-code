@@ -263,6 +263,7 @@ export type BuiltinModalKind =
   | "models"
   | "usage"
   | "settings"
+  | "remote"
   | "help";
 
 export type LoadableModalKind = Exclude<BuiltinModalKind, "models" | "help">;
@@ -301,6 +302,14 @@ export interface ExtensionSettings {
   binaryPath: string;
 }
 
+export interface RemoteControlStatus {
+  running: boolean;
+  statusText: string;
+  instanceName?: string;
+  dashboardUrl: string;
+  rawOutput?: string;
+}
+
 export type ModalData =
   | { kind: "permissions"; permissions: PermissionsConfig }
   | { kind: "mcp"; servers: McpServer[]; configPath: string }
@@ -311,7 +320,8 @@ export type ModalData =
       settings: ExtensionSettings;
       settingsPath: string;
       mcpConfigPath: string;
-    };
+    }
+  | { kind: "remote"; data: RemoteControlStatus };
 
 export type ChatToHostMessage =
   | { type: "ready" }
@@ -374,7 +384,10 @@ export type ChatToHostMessage =
     }
   | { type: "openVsCodeSettings" }
   | { type: "restartServer" }
-  | { type: "resolveImage"; src: string };
+  | { type: "resolveImage"; src: string }
+  | { type: "startRemote"; name?: string; sessionOnly?: boolean }
+  | { type: "stopRemote" }
+  | { type: "openUrl"; url: string };
 
 export interface QuotaBucket {
   id: string;

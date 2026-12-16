@@ -1,25 +1,239 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as vscode from "vscode";
 
-vi.mock("vscode", () => ({}));
+const mocks = vi.hoisted(() => {
+  const windowState = { focused: true };
+  let windowStateListeners: Array<(state: { focused: boolean }) => void> = [];
+  let workspaceFolders: Array<{ uri: { fsPath: string } }> = [
+    { uri: { fsPath: "/repo" } },
+  ];
 
+  interface MockPanel {
+    title: string;
+    active: boolean;
+    visible: boolean;
+    viewColumn: number;
+    iconPath: unknown;
+    posted: unknown[];
+    webview: {
+      html: string;
+      options: unknown;
+      cspSource: string;
+      asWebviewUri: (uri: unknown) => { toString: () => string };
+      postMessage: (msg: unknown) => Promise<boolean>;
+      onDidReceiveMessage: (cb: (msg: unknown) => void) => { dispose: () => void };
+    };
+    emitMessage: (msg: unknown) => void;
+    emitViewState: (next: { active?: boolean; visible?: boolean }) => void;
+    reveal: () => void;
+    dispose: () => void;
+    onDidChangeViewState: (cb: (e: { webviewPanel: MockPanel }) => void) => {
+      dispose: () => void;
+    };
+    onDidDispose: (cb: () => void) => { dispose: () => void };
+  }
+
+  let panels: MockPanel[] = [];
+
+  const createPanel = (): MockPanel => {
+    let msgListener: ((msg: unknown) => void) | undefined;
+    let viewListener: ((e: { webviewPanel: MockPanel }) => void) | undefined;
+    let disposeListener: (() => void) | undefined;
+    const panel: MockPanel = {
+      title: "",
+      active: true,
+      visible: true,
+      viewColumn: 1,
+      iconPath: undefined,
+      posted: [],
+      webview: {
+        html: "",
+        options: {},
+        cspSource: "vscode-resource:",
+        asWebviewUri: (uri: unknown) => ({ toString: () => String(uri) }),
+        postMessage: async (msg: unknown) => {
+          panel.posted.push(msg);
+          return true;
+        },
+        onDidReceiveMessage: (cb) => {
+          msgListener = cb;
+          return { dispose: () => undefined };
+        },
+      },
+      emitMessage: (msg) => msgListener?.(msg),
+      emitViewState: (next) => {
+        if (next.active !== undefined) {
+          panel.active = next.active;
+        }
+        if (next.visible !== undefined) {
+          panel.visible = next.visible;
+        }
+        viewListener?.({ webviewPanel: panel });
+      },
+      reveal: () => undefined,
+      dispose: () => {
+        disposeListener?.();
+      },
+      onDidChangeViewState: (cb) => {
+        viewListener = cb;
+        return { dispose: () => undefined };
+      },
+      onDidDispose: (cb) => {
+        disposeListener = cb;
+        return { dispose: () => undefined };
+      },
+    };
+    panels.push(panel);
+    return panel;
+  };
+
+  const getRemoteControlStatus = vi.fn(async () => ({
+    running: false,
+    statusText: "Not running",
+    dashboardUrl: "https://antigravity.google",
+  }));
+  const startRemoteControl = vi.fn(async () => ({
+    running: true,
+    statusText: "Running",
+    dashboardUrl: "https://antigravity.google",
+  }));
+  const stopRemoteControl = vi.fn(async () => ({
+    running: false,
+    statusText: "Stopped",
+    dashboardUrl: "https://antigravity.google",
+  }));
+
+  return {
+    windowState,
+    get panels() {
+      return panels;
+    },
+    get workspaceFolders() {
+      return workspaceFolders;
+    },
+    setWorkspaceFolders(folders: Array<{ uri: { fsPath: string } }>) {
+      workspaceFolders = folders;
+    },
+    emitWindowFocus(focused: boolean) {
+      windowState.focused = focused;
+      for (const listener of windowStateListeners) {
+        listener({ focused });
+      }
+    },
+    addWindowStateListener(cb: (state: { focused: boolean }) => void) {
+      windowStateListeners.push(cb);
+      return {
+        dispose: () => {
+          windowStateListeners = windowStateListeners.filter((fn) => fn !== cb);
+        },
+      };
+    },
+    createPanel,
+    reset() {
+      windowState.focused = true;
+      windowStateListeners = [];
+      workspaceFolders = [{ uri: { fsPath: "/repo" } }];
+      panels = [];
+      getRemoteControlStatus.mockReset().mockResolvedValue({
+        running: false,
+        statusText: "Not running",
+        dashboardUrl: "https://antigravity.google",
+      });
+      startRemoteControl.mockReset().mockResolvedValue({
+        running: true,
+        statusText: "Running",
+        dashboardUrl: "https://antigravity.google",
+      });
+      stopRemoteControl.mockReset().mockResolvedValue({
+        running: false,
+        statusText: "Stopped",
+        dashboardUrl: "https://antigravity.google",
+      });
+    },
+    getRemoteControlStatus,
+    startRemoteControl,
+    stopRemoteControl,
+  };
+});
+
+vi.mock("vscode", () => ({
+  ViewColumn: { Active: 1 },
+  Uri: {
+    joinPath: (base: { fsPath?: string }, ...parts: string[]) => ({
+      fsPath: [base?.fsPath ?? "", ...parts].join("/"),
+      toString: () => [base?.fsPath ?? "", ...parts].join("/"),
+    }),
+    file: (p: string) => ({ fsPath: p, toString: () => `file://${p}` }),
+    from: (parts: { scheme: string; path: string }) => ({
+      toString: () => `${parts.scheme}:${parts.path}`,
+    }),
+  },
+  workspace: {
+    get workspaceFolders() {
+      return mocks.workspaceFolders;
+    },
+    getConfiguration: () => ({
+      get: (_key: string, fallback?: unknown) => fallback,
+    }),
+  },
+  window: {
+    get state() {
+      return mocks.windowState;
+    },
+    activeTextEditor: undefined,
+    onDidChangeActiveTextEditor: () => ({ dispose: () => undefined }),
+    onDidChangeTextEditorSelection: () => ({ dispose: () => undefined }),
+    onDidChangeWindowState: (cb: (state: { focused: boolean }) => void) =>
+      mocks.addWindowStateListener(cb),
+    createWebviewPanel: () => mocks.createPanel(),
+  },
+}));
+
+vi.mock("../panels", () => ({
+  DEFAULT_MCP_CONFIG_PATH: "/tmp/mcp.json",
+  DEFAULT_SETTINGS_PATH: "/tmp/settings.json",
+  addMcpServer: vi.fn(),
+  addPermissionRule: vi.fn(),
+  getRemoteControlStatus: mocks.getRemoteControlStatus,
+  listMcpServers: vi.fn(),
+  listPlugins: vi.fn(),
+  readExtensionSettings: vi.fn(),
+  readPermissionsConfig: vi.fn(),
+  removeMcpServer: vi.fn(),
+  removePermissionRule: vi.fn(),
+  setPermissionFlag: vi.fn(),
+  startRemoteControl: mocks.startRemoteControl,
+  stopRemoteControl: mocks.stopRemoteControl,
+  toggleMcpServer: vi.fn(),
+  togglePlugin: vi.fn(),
+  updateExtensionSetting: vi.fn(),
+}));
+
+import type { AcpClient, AcpSessionUpdateEvent } from "../acp";
 import {
+  ChatController,
+  DiffContentProvider,
   OpenTabStore,
   RecoveryStore,
   appendTextPart,
   appendThoughtPart,
   appendToolPart,
+  canQuietRefreshTab,
   findChatWebviewTabs,
   formatOpenFileError,
   formatSlashNotice,
   formatTokens,
   getRevealLabel,
+  messagesDigest,
   parseDroppedUri,
   parseSlashCommand,
   resolveLocalImagePath,
+  shouldSyncSession,
+  type ChatSidebarBridge,
   type OpenTabRecord,
 } from "../chat";
-import type { ChatMessage } from "../types";
+import { SessionStore, SidebarProvider } from "../sessions";
+import type { ChatMessage, ChatState, SessionSummary } from "../types";
 
 describe("parseSlashCommand", () => {
   it("parses leading slash commands and normalizes to lowercase", () => {
@@ -557,5 +771,744 @@ describe("parseDroppedUri", () => {
     expect(parseDroppedUri("# comment", "darwin")).toBeUndefined();
     expect(parseDroppedUri("   ", "darwin")).toBeUndefined();
     expect(parseDroppedUri("src/chat.ts", "darwin")).toBeUndefined();
+  });
+});
+
+describe("shouldSyncSession", () => {
+  it("returns false when timestamps are missing or identical", () => {
+    expect(shouldSyncSession(undefined, "2026-05-01T10:00:00Z")).toBe(false);
+    expect(shouldSyncSession("2026-05-01T10:00:00Z", undefined)).toBe(false);
+    expect(shouldSyncSession("", "2026-05-01T10:00:00Z")).toBe(false);
+    expect(shouldSyncSession("2026-05-01T10:00:00Z", "")).toBe(false);
+    expect(
+      shouldSyncSession("2026-05-01T10:00:00Z", "2026-05-01T10:00:00Z"),
+    ).toBe(false);
+    expect(
+      shouldSyncSession("2026-05-01T11:00:00+01:00", "2026-05-01T10:00:00Z"),
+    ).toBe(false);
+  });
+
+  it("compares ISO timestamps chronologically", () => {
+    expect(
+      shouldSyncSession("2026-05-01T09:59:59Z", "2026-05-01T10:00:00Z"),
+    ).toBe(false);
+    expect(
+      shouldSyncSession("2026-05-01T10:00:01Z", "2026-05-01T10:00:00Z"),
+    ).toBe(true);
+  });
+
+  it("falls back to inequality for non-ISO timestamps", () => {
+    expect(shouldSyncSession("opaque-b", "opaque-a")).toBe(true);
+    expect(shouldSyncSession("opaque-a", "opaque-a")).toBe(false);
+    expect(shouldSyncSession("opaque-b", "2026-05-01T10:00:00Z")).toBe(true);
+  });
+});
+
+describe("canQuietRefreshTab", () => {
+  const baseState: Pick<
+    ChatState,
+    | "sessionId"
+    | "running"
+    | "loading"
+    | "pendingPermission"
+    | "pendingElicitation"
+  > = {
+    sessionId: "sess-1",
+    running: false,
+    loading: false,
+    pendingPermission: undefined,
+    pendingElicitation: undefined,
+  };
+
+  it("returns true only for visible idle persisted tabs", () => {
+    expect(
+      canQuietRefreshTab({
+        disposed: false,
+        visible: true,
+        replayMode: false,
+        refreshing: false,
+        state: baseState,
+      }),
+    ).toBe(true);
+  });
+
+  it("returns false for disposed, hidden, busy, pending, or blocked tabs", () => {
+    expect(
+      canQuietRefreshTab({
+        disposed: true,
+        visible: true,
+        replayMode: false,
+        refreshing: false,
+        state: baseState,
+      }),
+    ).toBe(false);
+    expect(
+      canQuietRefreshTab({
+        disposed: false,
+        visible: false,
+        replayMode: false,
+        refreshing: false,
+        state: baseState,
+      }),
+    ).toBe(false);
+    expect(
+      canQuietRefreshTab({
+        disposed: false,
+        visible: true,
+        replayMode: true,
+        refreshing: false,
+        state: baseState,
+      }),
+    ).toBe(false);
+    expect(
+      canQuietRefreshTab({
+        disposed: false,
+        visible: true,
+        replayMode: false,
+        refreshing: true,
+        state: baseState,
+      }),
+    ).toBe(false);
+    expect(
+      canQuietRefreshTab({
+        disposed: false,
+        visible: true,
+        replayMode: false,
+        refreshing: false,
+        state: { ...baseState, sessionId: "" },
+      }),
+    ).toBe(false);
+    expect(
+      canQuietRefreshTab({
+        disposed: false,
+        visible: true,
+        replayMode: false,
+        refreshing: false,
+        state: { ...baseState, sessionId: "pending-1" },
+      }),
+    ).toBe(false);
+    expect(
+      canQuietRefreshTab({
+        disposed: false,
+        visible: true,
+        replayMode: false,
+        refreshing: false,
+        state: { ...baseState, running: true },
+      }),
+    ).toBe(false);
+    expect(
+      canQuietRefreshTab({
+        disposed: false,
+        visible: true,
+        replayMode: false,
+        refreshing: false,
+        state: { ...baseState, loading: true },
+      }),
+    ).toBe(false);
+    expect(
+      canQuietRefreshTab({
+        disposed: false,
+        visible: true,
+        replayMode: false,
+        refreshing: false,
+        state: {
+          ...baseState,
+          pendingPermission: {
+            requestId: "r1",
+            sessionId: "sess-1",
+            title: "Run",
+            options: [],
+          },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      canQuietRefreshTab({
+        disposed: false,
+        visible: true,
+        replayMode: false,
+        refreshing: false,
+        state: {
+          ...baseState,
+          pendingElicitation: {
+            requestId: "e1",
+            sessionId: "sess-1",
+            mode: "form",
+            message: "Choose",
+            requestedSchema: { type: "object", properties: {} },
+          },
+        },
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("messagesDigest", () => {
+  const makeMsg = (overrides: Partial<ChatMessage> = {}): ChatMessage => ({
+    id: "m1",
+    role: "assistant",
+    text: "Hello",
+    timestamp: 100,
+    ...overrides,
+  });
+
+  it("returns identical digest for equivalent content with different ids or timestamps", () => {
+    const a = [
+      makeMsg({ id: "u1", role: "user", text: "Hi", timestamp: 1 }),
+      makeMsg({ id: "a1", role: "assistant", text: "Hello", timestamp: 2 }),
+    ];
+    const b = [
+      makeMsg({ id: "u9", role: "user", text: "Hi", timestamp: 99 }),
+      makeMsg({ id: "a9", role: "assistant", text: "Hello", timestamp: 100 }),
+    ];
+    expect(messagesDigest(a)).toBe(messagesDigest(b));
+  });
+
+  it("changes when messages, text, thoughts, tools, parts, or images change", () => {
+    const base = [makeMsg({ text: "Hello" })];
+    const baseDigest = messagesDigest(base);
+
+    expect(
+      messagesDigest([...base, makeMsg({ role: "user", text: "Next" })]),
+    ).not.toBe(baseDigest);
+    expect(messagesDigest([makeMsg({ text: "Hello!" })])).not.toBe(baseDigest);
+    expect(messagesDigest([makeMsg({ text: "World" })])).not.toBe(baseDigest);
+    expect(
+      messagesDigest([makeMsg({ text: "Hello", thoughts: "Thinking" })]),
+    ).not.toBe(baseDigest);
+    expect(
+      messagesDigest([
+        makeMsg({
+          text: "Hello",
+          tools: [{ id: "t1", title: "Read", status: "completed" }],
+        }),
+      ]),
+    ).not.toBe(baseDigest);
+    expect(
+      messagesDigest([
+        makeMsg({
+          text: "Hello",
+          parts: [{ type: "text", text: "Hello" }],
+        }),
+      ]),
+    ).not.toBe(baseDigest);
+    expect(
+      messagesDigest([
+        makeMsg({
+          text: "Hello",
+          images: [{ id: "i1", mimeType: "image/png", data: "abc" }],
+        }),
+      ]),
+    ).not.toBe(baseDigest);
+  });
+});
+
+describe("SidebarProvider remote sync helpers", () => {
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  it("applies server sessions without flicker and reads updatedAt from server or local cache", () => {
+    const store = new SessionStore(makeMemento());
+    const posted: unknown[] = [];
+    const sidebar = new SidebarProvider(
+      { fsPath: "/ext" } as vscode.Uri,
+      {} as AcpClient,
+      store,
+      {
+        openNewSession: vi.fn(),
+        openSession: vi.fn(),
+        restartServer: vi.fn(),
+      },
+    );
+    sidebar.resolveWebviewView({
+      webview: {
+        options: {},
+        html: "",
+        cspSource: "vscode-resource:",
+        asWebviewUri: (u: unknown) => ({ toString: () => String(u) }),
+        postMessage: async (msg: unknown) => {
+          posted.push(msg);
+          return true;
+        },
+        onDidReceiveMessage: () => ({ dispose: () => undefined }),
+      },
+      onDidDispose: () => ({ dispose: () => undefined }),
+    } as unknown as vscode.WebviewView);
+
+    sidebar.upsertSession({
+      sessionId: "local-1",
+      cwd: "/repo",
+      title: "Local draft",
+      updatedAt: "2026-05-01T10:00:00Z",
+    });
+    expect(sidebar.getSessionUpdatedAt("local-1")).toBe("2026-05-01T10:00:00Z");
+
+    posted.length = 0;
+    sidebar.applyServerSessions([
+      {
+        sessionId: "local-1",
+        cwd: "/repo",
+        title: "Synced from phone",
+        updatedAt: "2026-05-01T10:05:00Z",
+      },
+      {
+        sessionId: "phone-2",
+        cwd: "/repo",
+        title: "New phone chat",
+        updatedAt: "2026-05-01T10:06:00Z",
+      },
+    ]);
+
+    expect(sidebar.getSessionUpdatedAt("local-1")).toBe("2026-05-01T10:05:00Z");
+    expect(sidebar.getSessionUpdatedAt("phone-2")).toBe("2026-05-01T10:06:00Z");
+    expect(sidebar.getSessionUpdatedAt("missing")).toBeUndefined();
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({
+      type: "sessions",
+      loading: false,
+    });
+    const sessionsMsg = posted[0] as { sessions: Array<{ sessionId: string }> };
+    expect(sessionsMsg.sessions.map((s) => s.sessionId)).toEqual([
+      "phone-2",
+      "local-1",
+    ]);
+  });
+});
+
+describe("ChatController remote control auto-sync", () => {
+  let updateListener: ((event: AcpSessionUpdateEvent) => void) | undefined;
+  let listSessionsMock: ReturnType<typeof vi.fn>;
+  let loadSessionMock: ReturnType<typeof vi.fn>;
+  let promptMock: ReturnType<typeof vi.fn>;
+  let sidebarMock: ChatSidebarBridge & {
+    applyServerSessions: ReturnType<typeof vi.fn>;
+    getSessionUpdatedAt: ReturnType<typeof vi.fn>;
+  };
+
+  const makeController = (): ChatController => {
+    updateListener = undefined;
+    listSessionsMock = vi.fn(async () => []);
+    loadSessionMock = vi.fn(async () => ({
+      configOptions: [],
+      modes: [],
+      currentModeId: "",
+    }));
+    promptMock = vi.fn(async () => ({ stopReason: "end_turn" }));
+
+    const acp = {
+      onUpdate: (cb: (event: AcpSessionUpdateEvent) => void) => {
+        updateListener = cb;
+        return () => {
+          updateListener = undefined;
+        };
+      },
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      listSessions: listSessionsMock,
+      loadSession: loadSessionMock,
+      prompt: promptMock,
+      setMode: vi.fn(async () => undefined),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    sidebarMock = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => "2026-05-01T10:00:00Z"),
+      applyServerSessions: vi.fn(),
+    };
+
+    return new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebarMock,
+    );
+  };
+
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 6; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mocks.reset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("does not poll when remote control is inactive", async () => {
+    const chat = makeController();
+    await flushMicrotasks();
+
+    await chat.openExistingSession("sess-1", "Chat", "/repo");
+    mocks.panels[0].emitMessage({ type: "ready" });
+
+    await vi.advanceTimersByTimeAsync(36_000);
+    mocks.emitWindowFocus(true);
+    await flushMicrotasks();
+
+    expect(listSessionsMock).not.toHaveBeenCalled();
+    chat.dispose();
+  });
+
+  it("starts polling when remote control is active, refreshes changed tabs quietly, and stops on stopRemote", async () => {
+    mocks.getRemoteControlStatus.mockResolvedValue({
+      running: true,
+      statusText: "Running",
+      dashboardUrl: "https://antigravity.google",
+    });
+
+    const chat = makeController();
+    await flushMicrotasks();
+
+    loadSessionMock.mockImplementationOnce(async () => {
+      updateListener?.({
+        sessionId: "sess-1",
+        update: { sessionUpdate: "user_message_chunk", content: "Hello" },
+      });
+      updateListener?.({
+        sessionId: "sess-1",
+        update: { sessionUpdate: "agent_message_chunk", content: "Hi" },
+      });
+      return { configOptions: [], modes: [], currentModeId: "" };
+    });
+
+    await chat.openExistingSession("sess-1", "Chat", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    panel.posted.length = 0;
+
+    listSessionsMock.mockResolvedValueOnce([
+      {
+        sessionId: "sess-1",
+        cwd: "/repo",
+        title: "Chat",
+        updatedAt: "2026-05-01T10:00:00Z",
+      },
+    ]);
+    await vi.advanceTimersByTimeAsync(12_000);
+    await flushMicrotasks();
+
+    expect(listSessionsMock).toHaveBeenCalledTimes(1);
+    expect(sidebarMock.applyServerSessions).toHaveBeenCalledTimes(1);
+    expect(loadSessionMock).toHaveBeenCalledTimes(1);
+
+    listSessionsMock.mockResolvedValueOnce([
+      {
+        sessionId: "sess-1",
+        cwd: "/repo",
+        title: "Chat",
+        updatedAt: "2026-05-01T10:01:00Z",
+      },
+    ]);
+    loadSessionMock.mockImplementationOnce(async () => {
+      updateListener?.({
+        sessionId: "sess-1",
+        update: { sessionUpdate: "user_message_chunk", content: "Hello" },
+      });
+      updateListener?.({
+        sessionId: "sess-1",
+        update: { sessionUpdate: "agent_message_chunk", content: "Hi" },
+      });
+      return { configOptions: [], modes: [], currentModeId: "" };
+    });
+
+    await vi.advanceTimersByTimeAsync(12_000);
+    await flushMicrotasks();
+
+    expect(loadSessionMock).toHaveBeenCalledTimes(2);
+    expect(panel.posted).toEqual([]);
+
+    listSessionsMock.mockResolvedValueOnce([
+      {
+        sessionId: "sess-1",
+        cwd: "/repo",
+        title: "Chat",
+        updatedAt: "2026-05-01T10:02:00Z",
+      },
+    ]);
+    loadSessionMock.mockImplementationOnce(async () => {
+      updateListener?.({
+        sessionId: "sess-1",
+        update: { sessionUpdate: "user_message_chunk", content: "Hello" },
+      });
+      updateListener?.({
+        sessionId: "sess-1",
+        update: { sessionUpdate: "agent_message_chunk", content: "Hi" },
+      });
+      updateListener?.({
+        sessionId: "sess-1",
+        update: {
+          sessionUpdate: "user_message_chunk",
+          content: "From phone",
+        },
+      });
+      updateListener?.({
+        sessionId: "sess-1",
+        update: {
+          sessionUpdate: "agent_thought_chunk",
+          content: "Checking",
+        },
+      });
+      updateListener?.({
+        sessionId: "sess-1",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "t1",
+          title: "Read",
+          status: "in_progress",
+        },
+      });
+      updateListener?.({
+        sessionId: "sess-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: "Phone reply",
+        },
+      });
+      return { configOptions: [], modes: [], currentModeId: "" };
+    });
+
+    await vi.advanceTimersByTimeAsync(12_000);
+    await flushMicrotasks();
+
+    expect(panel.posted).toHaveLength(1);
+    const postedState = panel.posted[0] as { type: string; state: ChatState };
+    expect(postedState.type).toBe("state");
+    expect(postedState.state.messages.map((m) => m.text)).toEqual([
+      "Hello",
+      "Hi",
+      "From phone",
+      "Phone reply",
+    ]);
+    expect(postedState.state.messages[3].streaming).toBe(false);
+    expect(postedState.state.messages[3].tools?.[0].status).toBe("failed");
+
+    panel.emitMessage({ type: "stopRemote" });
+    await flushMicrotasks();
+    const callsAfterStop = listSessionsMock.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(24_000);
+    await flushMicrotasks();
+    expect(listSessionsMock).toHaveBeenCalledTimes(callsAfterStop);
+
+    chat.dispose();
+  });
+
+  it("discards in-flight quiet refresh when user sends a prompt mid-load", async () => {
+    mocks.getRemoteControlStatus.mockResolvedValue({
+      running: true,
+      statusText: "Running",
+      dashboardUrl: "https://antigravity.google",
+    });
+
+    const chat = makeController();
+    await flushMicrotasks();
+
+    loadSessionMock.mockImplementationOnce(async () => {
+      updateListener?.({
+        sessionId: "sess-1",
+        update: { sessionUpdate: "user_message_chunk", content: "Old" },
+      });
+      return { configOptions: [], modes: [], currentModeId: "" };
+    });
+
+    await chat.openExistingSession("sess-1", "Chat", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    panel.posted.length = 0;
+
+    let resolveQuietLoad!: () => void;
+    loadSessionMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          updateListener?.({
+            sessionId: "sess-1",
+            update: { sessionUpdate: "user_message_chunk", content: "Stale" },
+          });
+          resolveQuietLoad = () =>
+            resolve({ configOptions: [], modes: [], currentModeId: "" });
+        }),
+    );
+
+    listSessionsMock.mockResolvedValueOnce([
+      {
+        sessionId: "sess-1",
+        cwd: "/repo",
+        title: "Chat",
+        updatedAt: "2026-05-01T10:05:00Z",
+      },
+    ]);
+
+    mocks.emitWindowFocus(true);
+    await flushMicrotasks();
+
+    let resolvePrompt!: () => void;
+    promptMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePrompt = () => resolve({ stopReason: "end_turn" });
+        }),
+    );
+
+    panel.emitMessage({ type: "send", text: "Live prompt", attachments: [] });
+    await flushMicrotasks();
+
+    updateListener?.({
+      sessionId: "sess-1",
+      update: { sessionUpdate: "agent_message_chunk", content: "Live reply" },
+    });
+
+    resolveQuietLoad();
+    await flushMicrotasks();
+
+    resolvePrompt();
+    await flushMicrotasks();
+
+    const streamEvents = panel.posted.filter(
+      (m) => (m as { type: string }).type === "streamDelta",
+    );
+    expect(streamEvents).toHaveLength(1);
+    const statePosts = panel.posted.filter(
+      (m) => (m as { type: string }).type === "state",
+    ) as Array<{ state: ChatState }>;
+    const lastState = statePosts.at(-1)?.state;
+    expect(lastState?.messages.map((m) => m.text)).toEqual([
+      "Old",
+      "Live prompt",
+      "Live reply",
+    ]);
+
+    chat.dispose();
+  });
+
+  it("discards quiet refresh on dispose, preserves messages on empty/error reload, and avoids overlapping syncs", async () => {
+    mocks.getRemoteControlStatus.mockResolvedValue({
+      running: true,
+      statusText: "Running",
+      dashboardUrl: "https://antigravity.google",
+    });
+
+    const chat = makeController();
+    await flushMicrotasks();
+
+    loadSessionMock.mockImplementationOnce(async () => {
+      updateListener?.({
+        sessionId: "sess-1",
+        update: { sessionUpdate: "user_message_chunk", content: "Keep me" },
+      });
+      return { configOptions: [], modes: [], currentModeId: "" };
+    });
+
+    await chat.openExistingSession("sess-1", "Chat", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    panel.posted.length = 0;
+
+    let resolveList!: (sessions: SessionSummary[]) => void;
+    listSessionsMock.mockImplementationOnce(
+      () =>
+        new Promise<SessionSummary[]>((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+
+    mocks.emitWindowFocus(true);
+    mocks.emitWindowFocus(true);
+    await flushMicrotasks();
+    expect(listSessionsMock).toHaveBeenCalledTimes(1);
+
+    loadSessionMock.mockResolvedValueOnce({
+      configOptions: [],
+      modes: [],
+      currentModeId: "",
+    });
+    resolveList([
+      {
+        sessionId: "sess-1",
+        cwd: "/repo",
+        title: "Chat",
+        updatedAt: "2026-05-01T10:05:00Z",
+      },
+    ]);
+    await flushMicrotasks();
+    expect(panel.posted).toEqual([]);
+
+    listSessionsMock.mockResolvedValueOnce([
+      {
+        sessionId: "sess-1",
+        cwd: "/repo",
+        title: "Chat",
+        updatedAt: "2026-05-01T10:06:00Z",
+      },
+    ]);
+    loadSessionMock.mockRejectedValueOnce(new Error("transient failure"));
+    mocks.emitWindowFocus(true);
+    await flushMicrotasks();
+    expect(panel.posted).toEqual([]);
+
+    let resolveSlowLoad!: () => void;
+    listSessionsMock.mockResolvedValueOnce([
+      {
+        sessionId: "sess-1",
+        cwd: "/repo",
+        title: "Chat",
+        updatedAt: "2026-05-01T10:07:00Z",
+      },
+    ]);
+    loadSessionMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          updateListener?.({
+            sessionId: "sess-1",
+            update: { sessionUpdate: "user_message_chunk", content: "Late" },
+          });
+          resolveSlowLoad = () =>
+            resolve({ configOptions: [], modes: [], currentModeId: "" });
+        }),
+    );
+    mocks.emitWindowFocus(true);
+    await flushMicrotasks();
+
+    panel.dispose();
+    resolveSlowLoad();
+    await flushMicrotasks();
+    expect(panel.posted).toEqual([]);
+
+    chat.dispose();
+  });
+
+  it("skips interval polling while window is unfocused and activates via startRemote", async () => {
+    const chat = makeController();
+    await flushMicrotasks();
+
+    await chat.openExistingSession("sess-1", "Chat", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+
+    panel.emitMessage({ type: "startRemote" });
+    await flushMicrotasks();
+
+    mocks.windowState.focused = false;
+    await vi.advanceTimersByTimeAsync(24_000);
+    await flushMicrotasks();
+    expect(listSessionsMock).not.toHaveBeenCalled();
+
+    mocks.emitWindowFocus(true);
+    await flushMicrotasks();
+    expect(listSessionsMock).toHaveBeenCalledTimes(1);
+
+    chat.dispose();
   });
 });

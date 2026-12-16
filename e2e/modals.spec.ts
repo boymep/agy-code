@@ -8,6 +8,7 @@ import type {
   PermissionsConfig,
   PluginEntry,
   QuotaGroup,
+  RemoteControlStatus,
 } from "../src/types";
 import {
   attachErrorGuards,
@@ -565,6 +566,7 @@ test.describe("Built-in slash command modals", () => {
 
     await expect(helpDialog).toContainText("/permissions");
     await expect(helpDialog).toContainText("/mcp");
+    await expect(helpDialog).toContainText("/remote");
     await expect(helpDialog).toContainText("Focus / unfocus chat");
     await expect(helpDialog).toContainText("/review");
     await expect(helpDialog).toContainText("/plan");
@@ -620,6 +622,132 @@ test.describe("Built-in slash command modals", () => {
     await expect(alert).toBeVisible();
     await expect(alert).toHaveText("Failed to read mcp_config.json");
     await expect(dialog.getByRole("button", { name: "Refresh" })).toBeEnabled();
+
+    errors.assertClean();
+  });
+
+  test("/remote and /remote-control manage remote control lifecycle with zero overflow", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await setupChat(page, "dark", 820, 720);
+
+    await runSlash(page, "/remote");
+    const dialog = page.getByRole("dialog", { name: "Remote control" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("Checking remote control status…");
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "loadModal", kind: "remote" },
+    ]);
+
+    const stopped: RemoteControlStatus = {
+      running: false,
+      statusText: "Not running",
+      dashboardUrl: "https://antigravity.google",
+    };
+    await sendHostMessage(page, {
+      type: "modalData",
+      data: { kind: "remote", data: stopped },
+    });
+
+    await expect(dialog.getByText("Not running", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("https://antigravity.google")).toBeVisible();
+    const nameInput = dialog.getByLabel("Instance name");
+    const sessionCheck = dialog.getByLabel("Stop when I log out");
+    const startBtn = dialog.getByRole("button", {
+      name: "Start remote control",
+    });
+    await expect(nameInput).toBeVisible();
+    await expect(sessionCheck).toBeVisible();
+    await expect(startBtn).toBeEnabled();
+    await assertNoHorizontalOverflow(page);
+
+    await clearPosted(page);
+    await nameInput.fill("Studio Mac");
+    await sessionCheck.check();
+    await startBtn.click();
+
+    await expect(
+      dialog.getByRole("button", { name: "Starting…" })
+    ).toBeDisabled();
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "startRemote", name: "Studio Mac", sessionOnly: true },
+    ]);
+
+    const running: RemoteControlStatus = {
+      running: true,
+      statusText: "Running",
+      instanceName: "Studio Mac",
+      dashboardUrl: "https://antigravity.google",
+    };
+    await sendHostMessage(page, {
+      type: "modalData",
+      data: { kind: "remote", data: running },
+    });
+
+    await expect(dialog.getByText("Running", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("Instance: Studio Mac")).toBeVisible();
+    const openBtn = dialog.getByRole("button", { name: "Open dashboard" });
+    const copyBtn = dialog.getByRole("button", { name: "Copy link" });
+    const stopBtn = dialog.getByRole("button", { name: "Stop remote control" });
+    await expect(openBtn).toBeVisible();
+    await expect(copyBtn).toBeVisible();
+    await expect(stopBtn).toBeEnabled();
+    await assertNoHorizontalOverflow(page);
+
+    await clearPosted(page);
+    await openBtn.click();
+    await copyBtn.click();
+    await expect(dialog.getByRole("button", { name: "Copied" })).toBeVisible();
+    await stopBtn.click();
+    await expect(
+      dialog.getByRole("button", { name: "Stopping…" })
+    ).toBeDisabled();
+
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "openUrl", url: "https://antigravity.google" },
+      { type: "copyText", text: "https://antigravity.google" },
+      { type: "stopRemote" },
+    ]);
+
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await clearPosted(page);
+
+    await runSlash(page, "/remote-control");
+    await expect(dialog).toBeVisible();
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "loadModal", kind: "remote" },
+    ]);
+
+    await page.setViewportSize({ width: 480, height: 720 });
+    await assertNoHorizontalOverflow(page);
+
+    errors.assertClean();
+  });
+
+  test("/remote renders cleanly in light theme at 480px", async ({ page }) => {
+    const errors = attachErrorGuards(page);
+    await setupChat(page, "light", 480, 720);
+
+    await runSlash(page, "/remote");
+    const dialog = page.getByRole("dialog", { name: "Remote control" });
+    await expect(dialog).toBeVisible();
+
+    await sendHostMessage(page, {
+      type: "modalData",
+      data: {
+        kind: "remote",
+        data: {
+          running: true,
+          statusText: "Running",
+          instanceName: "Studio Mac",
+          dashboardUrl: "https://antigravity.google",
+        },
+      },
+    });
+    await expect(dialog.getByText("Instance: Studio Mac")).toBeVisible();
+    await assertNoHorizontalOverflow(page);
 
     errors.assertClean();
   });

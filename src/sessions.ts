@@ -417,6 +417,22 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     this.post({ type: "status", status, message });
   }
 
+  applyServerSessions(sessions: SessionSummary[]): void {
+    this.serverSessions = sessions;
+    for (const item of sessions) {
+      this.localSessions.delete(item.sessionId);
+    }
+    this.hasLoaded = true;
+    this.postSessions();
+  }
+
+  getSessionUpdatedAt(sessionId: string): string | undefined {
+    return (
+      this.serverSessions.find((item) => item.sessionId === sessionId)
+        ?.updatedAt ?? this.localSessions.get(sessionId)?.updatedAt
+    );
+  }
+
   getCustomTitle(sessionId: string): string | undefined {
     return this.store.getTitle(sessionId);
   }

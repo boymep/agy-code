@@ -872,14 +872,16 @@
   function resolvePermission(
     requestId: string,
     optionId?: string,
-    cancelled?: boolean
+    cancelled?: boolean,
+    alwaysAllow?: boolean
   ): void {
     chat.pendingPermission = undefined;
     vscode.postMessage({
       type: "resolvePermission",
       requestId,
       optionId,
-      cancelled,
+      cancelled: cancelled || undefined,
+      alwaysAllow: alwaysAllow || undefined,
     });
   }
 
@@ -897,15 +899,19 @@
     });
   }
 
+  function isAllowOption(option: PermissionOption): boolean {
+    return option.kind.toLowerCase().includes("allow");
+  }
+
   function permissionButtonClass(option: PermissionOption): string {
     const kind = option.kind.toLowerCase();
     if (kind.includes("allow_once") || kind === "allow") {
-      return "btn btn-primary";
+      return "btn btn-primary perm-btn";
     }
     if (kind.includes("reject") || kind.includes("deny")) {
-      return "btn btn-danger";
+      return "btn btn-danger perm-btn";
     }
-    return "btn";
+    return "btn perm-btn";
   }
 </script>
 
@@ -1105,6 +1111,16 @@
 
   {#if chat.pendingPermission}
     {@const perm = chat.pendingPermission}
+    {@const showAlwaysAllow = Boolean(
+      perm.alwaysAllowRule &&
+        !perm.options.some((o) => o.kind === "allow_always")
+    )}
+    {@const allowOption =
+      perm.options.find(
+        (o) => o.kind === "allow_once" || o.kind === "allow_always"
+      ) ?? perm.options[0]}
+    {@const allowOptions = perm.options.filter(isAllowOption)}
+    {@const otherOptions = perm.options.filter((o) => !isAllowOption(o))}
     <div class="banner-wrap">
       <section class="perm-card" aria-label="Permission request">
         <div class="perm-head">
@@ -1149,7 +1165,32 @@
         {/if}
 
         <div class="perm-actions">
-          {#each perm.options as option (option.optionId)}
+          {#each allowOptions as option (option.optionId)}
+            <button
+              type="button"
+              class={permissionButtonClass(option)}
+              onclick={() => resolvePermission(perm.requestId, option.optionId)}
+            >
+              {option.name}
+            </button>
+          {/each}
+          {#if showAlwaysAllow && perm.alwaysAllowRule}
+            <button
+              type="button"
+              class="btn perm-btn perm-btn-always"
+              title={`Always allow ${perm.alwaysAllowRule.pattern}`}
+              onclick={() =>
+                resolvePermission(
+                  perm.requestId,
+                  allowOption?.optionId,
+                  false,
+                  true
+                )}
+            >
+              Always allow
+            </button>
+          {/if}
+          {#each otherOptions as option (option.optionId)}
             <button
               type="button"
               class={permissionButtonClass(option)}
@@ -1670,6 +1711,9 @@
     z-index: 55;
     min-width: 184px;
     padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
     border-radius: var(--agy-r-md);
     background: var(--agy-menu-bg);
     border: 1px solid var(--agy-border);
@@ -1759,6 +1803,17 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 6px;
+  }
+
+  .perm-btn-always {
+    background: var(--agy-surface-2);
+    border-color: var(--agy-border-strong);
+    color: var(--agy-fg);
+  }
+
+  .perm-btn-always:hover:not(:disabled) {
+    background: var(--agy-surface-active);
+    border-color: var(--agy-fg-subtle);
   }
 
   .queued-list {

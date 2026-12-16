@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { BYPASS_MODE_ID } from "../../../src/permissions";
   import type {
     BuiltinModalKind,
     ConfigOption,
@@ -82,6 +83,7 @@
     { id: "accept-edits", label: "Accept edits" },
     { id: "auto", label: "Auto" },
     { id: "plan", label: "Plan" },
+    { id: BYPASS_MODE_ID, label: "Bypass permissions" },
   ];
 
   const HELP_PANELS: { name: string; desc: string }[] = [
@@ -449,6 +451,7 @@
                 type="button"
                 class="seg-pill"
                 class:active={mode.id === currentModeId}
+                class:is-bypass={mode.id === BYPASS_MODE_ID}
                 title={mode.description}
                 onclick={() => onSetMode(mode.id)}
               >
@@ -926,6 +929,7 @@
                   type="button"
                   class="seg-pill"
                   class:active={ext.defaultMode === mode.id}
+                  class:is-bypass={mode.id === BYPASS_MODE_ID}
                   onclick={() => onUpdateSetting("defaultMode", mode.id)}
                 >
                   {mode.label}
@@ -1390,6 +1394,23 @@
     background: var(--agy-accent);
     border-color: transparent;
     color: var(--agy-accent-fg);
+  }
+
+  .seg-pill.is-bypass {
+    color: var(--agy-warn);
+    border-color: color-mix(in srgb, var(--agy-warn) 34%, transparent);
+  }
+
+  .seg-pill.is-bypass:hover {
+    background: color-mix(in srgb, var(--agy-warn) 14%, transparent);
+    border-color: color-mix(in srgb, var(--agy-warn) 48%, transparent);
+    color: var(--agy-warn);
+  }
+
+  .seg-pill.is-bypass.active {
+    background: color-mix(in srgb, var(--agy-warn) 22%, transparent);
+    border-color: color-mix(in srgb, var(--agy-warn) 56%, transparent);
+    color: var(--agy-warn);
   }
 
   .tab-bar {

@@ -1488,4 +1488,109 @@ test.describe("Chat webview", () => {
 
     errors.assertClean();
   });
+
+  test("renders Always allow in permission card order and posts alwaysAllow", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+    await clearPosted(page);
+
+    await sendHostMessage(page, {
+      type: "permissionRequest",
+      prompt: {
+        requestId: "req-always",
+        sessionId: "session-1",
+        title: "Use mcp_chrome_devtools_navigate_page",
+        detail: '{"url":"https://example.com"}',
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ],
+        alwaysAllowRule: {
+          scope: "mcp",
+          pattern: "mcp_chrome_devtools_navigate_page",
+        },
+      },
+    });
+
+    const buttons = page.locator(".perm-actions button");
+    await expect(buttons).toHaveText(["Allow", "Always allow", "Deny"]);
+    await expect(buttons.nth(1)).toHaveAttribute(
+      "title",
+      "Always allow mcp_chrome_devtools_navigate_page"
+    );
+
+    await buttons.nth(1).click();
+    await expect(page.locator(".perm-card")).toHaveCount(0);
+
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      {
+        type: "resolvePermission",
+        requestId: "req-always",
+        optionId: "allow",
+        alwaysAllow: true,
+      },
+    ]);
+
+    errors.assertClean();
+  });
+
+  test("supports Bypass permissions mode styling and 2px gap between popover items", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    const base = makeChatState();
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        modes: [
+          ...base.modes,
+          {
+            id: "bypass",
+            name: "Bypass permissions",
+            description: "Auto-approve all tool, command, and MCP requests without asking.",
+          },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    await page.locator(".model-pill").click();
+    const modelItems = page.locator(".config-popover .popover-item");
+    const modelBox0 = await modelItems.nth(0).boundingBox();
+    const modelBox1 = await modelItems.nth(1).boundingBox();
+    expect(modelBox0).not.toBeNull();
+    expect(modelBox1).not.toBeNull();
+    expect(modelBox1!.y - (modelBox0!.y + modelBox0!.height)).toBeGreaterThanOrEqual(
+      1.5
+    );
+
+    await page.locator(".mode-pill").click();
+    const modeItems = page.locator(".popover .popover-item");
+    const modeBox0 = await modeItems.nth(0).boundingBox();
+    const modeBox1 = await modeItems.nth(1).boundingBox();
+    expect(modeBox0).not.toBeNull();
+    expect(modeBox1).not.toBeNull();
+    expect(modeBox1!.y - (modeBox0!.y + modeBox0!.height)).toBeGreaterThanOrEqual(
+      1.5
+    );
+
+    const bypassOption = page
+      .locator(".popover .popover-item")
+      .filter({ hasText: "Bypass permissions" });
+    await expect(bypassOption).toBeVisible();
+    await expect(bypassOption).toHaveClass(/is-bypass/);
+    await bypassOption.click();
+
+    await expect(page.locator(".mode-pill")).toHaveClass(/is-bypass/);
+    await expect(page.locator(".mode-pill")).toContainText("Bypass permissions");
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "setMode", modeId: "bypass" },
+    ]);
+
+    errors.assertClean();
+  });
 });

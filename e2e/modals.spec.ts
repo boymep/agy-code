@@ -530,6 +530,13 @@ test.describe("Built-in slash command modals", () => {
       .getByRole("switch", { name: "Mask sensitive data and PII" })
       .click();
     await dialog.getByRole("button", { name: "Plan", exact: true }).click();
+    const bypassBtn = dialog.getByRole("button", {
+      name: "Bypass permissions",
+      exact: true,
+    });
+    await expect(bypassBtn).toBeVisible();
+    await expect(bypassBtn).toHaveClass(/is-bypass/);
+    await bypassBtn.click();
     await dialog
       .getByRole("button", { name: "Open VS Code Settings" })
       .click();
@@ -537,6 +544,7 @@ test.describe("Built-in slash command modals", () => {
     expect(await getPosted<ChatToHostMessage>(page)).toEqual([
       { type: "updateSetting", key: "maskSensitiveData", value: false },
       { type: "updateSetting", key: "defaultMode", value: "plan" },
+      { type: "updateSetting", key: "defaultMode", value: "bypass" },
       { type: "openVsCodeSettings" },
     ]);
 

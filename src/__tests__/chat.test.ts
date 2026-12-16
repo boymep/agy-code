@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => {
   let workspaceFolders: Array<{ uri: { fsPath: string } }> = [
     { uri: { fsPath: "/repo" } },
   ];
+  let configValues: Record<string, unknown> = {};
 
   interface MockPanel {
     title: string;
@@ -102,6 +103,22 @@ const mocks = vi.hoisted(() => {
     statusText: "Stopped",
     dashboardUrl: "https://antigravity.google",
   }));
+  const addPermissionRule = vi.fn(async () => ({
+    allow: [],
+    ask: [],
+    deny: [],
+    allowNonWorkspaceAccess: false,
+    enableTerminalSandbox: false,
+    settingsPath: "/tmp/settings.json",
+  }));
+  const readPermissionsConfig = vi.fn(async () => ({
+    allow: [],
+    ask: [],
+    deny: [],
+    allowNonWorkspaceAccess: false,
+    enableTerminalSandbox: false,
+    settingsPath: "/tmp/settings.json",
+  }));
 
   return {
     windowState,
@@ -113,6 +130,12 @@ const mocks = vi.hoisted(() => {
     },
     setWorkspaceFolders(folders: Array<{ uri: { fsPath: string } }>) {
       workspaceFolders = folders;
+    },
+    setConfigValue(key: string, value: unknown) {
+      configValues[key] = value;
+    },
+    getConfigValue(key: string, fallback?: unknown) {
+      return key in configValues ? configValues[key] : fallback;
     },
     emitWindowFocus(focused: boolean) {
       windowState.focused = focused;
@@ -133,6 +156,7 @@ const mocks = vi.hoisted(() => {
       windowState.focused = true;
       windowStateListeners = [];
       workspaceFolders = [{ uri: { fsPath: "/repo" } }];
+      configValues = {};
       panels = [];
       getRemoteControlStatus.mockReset().mockResolvedValue({
         running: false,
@@ -149,10 +173,28 @@ const mocks = vi.hoisted(() => {
         statusText: "Stopped",
         dashboardUrl: "https://antigravity.google",
       });
+      addPermissionRule.mockReset().mockResolvedValue({
+        allow: [],
+        ask: [],
+        deny: [],
+        allowNonWorkspaceAccess: false,
+        enableTerminalSandbox: false,
+        settingsPath: "/tmp/settings.json",
+      });
+      readPermissionsConfig.mockReset().mockResolvedValue({
+        allow: [],
+        ask: [],
+        deny: [],
+        allowNonWorkspaceAccess: false,
+        enableTerminalSandbox: false,
+        settingsPath: "/tmp/settings.json",
+      });
     },
     getRemoteControlStatus,
     startRemoteControl,
     stopRemoteControl,
+    addPermissionRule,
+    readPermissionsConfig,
   };
 });
 
@@ -173,7 +215,7 @@ vi.mock("vscode", () => ({
       return mocks.workspaceFolders;
     },
     getConfiguration: () => ({
-      get: (_key: string, fallback?: unknown) => fallback,
+      get: (key: string, fallback?: unknown) => mocks.getConfigValue(key, fallback),
     }),
   },
   window: {
@@ -193,12 +235,12 @@ vi.mock("../panels", () => ({
   DEFAULT_MCP_CONFIG_PATH: "/tmp/mcp.json",
   DEFAULT_SETTINGS_PATH: "/tmp/settings.json",
   addMcpServer: vi.fn(),
-  addPermissionRule: vi.fn(),
+  addPermissionRule: mocks.addPermissionRule,
   getRemoteControlStatus: mocks.getRemoteControlStatus,
   listMcpServers: vi.fn(),
   listPlugins: vi.fn(),
   readExtensionSettings: vi.fn(),
-  readPermissionsConfig: vi.fn(),
+  readPermissionsConfig: mocks.readPermissionsConfig,
   removeMcpServer: vi.fn(),
   removePermissionRule: vi.fn(),
   setPermissionFlag: vi.fn(),
@@ -209,7 +251,12 @@ vi.mock("../panels", () => ({
   updateExtensionSetting: vi.fn(),
 }));
 
-import type { AcpClient, AcpSessionUpdateEvent } from "../acp";
+import type {
+  AcpClient,
+  AcpPermissionRequest,
+  AcpSessionUpdateEvent,
+  PermissionOutcome,
+} from "../acp";
 import {
   ChatController,
   DiffContentProvider,
@@ -1508,6 +1555,294 @@ describe("ChatController remote control auto-sync", () => {
     mocks.emitWindowFocus(true);
     await flushMicrotasks();
     expect(listSessionsMock).toHaveBeenCalledTimes(1);
+
+    chat.dispose();
+  });
+});
+
+describe("ChatController bypass mode and always-allow rules", () => {
+  let updateListener: ((event: AcpSessionUpdateEvent) => void) | undefined;
+  let permissionListener: ((req: AcpPermissionRequest) => void) | undefined;
+  let newSessionMock: ReturnType<typeof vi.fn>;
+  let setModeMock: ReturnType<typeof vi.fn>;
+  let promptMock: ReturnType<typeof vi.fn>;
+
+  const defaultModes = [
+    { id: "default", name: "Default" },
+    { id: "auto", name: "Auto" },
+    { id: "plan", name: "Plan" },
+  ];
+
+  const defaultConfigOptions = [
+    {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      currentValue: "default",
+      options: [
+        { value: "default", name: "Default" },
+        { value: "auto", name: "Auto" },
+        { value: "plan", name: "Plan" },
+      ],
+    },
+  ];
+
+  const makeController = (): ChatController => {
+    updateListener = undefined;
+    permissionListener = undefined;
+    newSessionMock = vi.fn(async () => ({
+      sessionId: "sess-1",
+      configOptions: defaultConfigOptions,
+      modes: defaultModes,
+      currentModeId: "default",
+    }));
+    setModeMock = vi.fn(async () => undefined);
+    promptMock = vi.fn(() => new Promise(() => undefined));
+
+    const acp = {
+      onUpdate: (cb: (event: AcpSessionUpdateEvent) => void) => {
+        updateListener = cb;
+        return () => {
+          updateListener = undefined;
+        };
+      },
+      onPermission: (cb: (req: AcpPermissionRequest) => void) => {
+        permissionListener = cb;
+        return () => {
+          permissionListener = undefined;
+        };
+      },
+      onElicitation: () => () => undefined,
+      newSession: newSessionMock,
+      listSessions: vi.fn(async () => []),
+      loadSession: vi.fn(async () => ({
+        configOptions: defaultConfigOptions,
+        modes: defaultModes,
+        currentModeId: "default",
+      })),
+      prompt: promptMock,
+      setMode: setModeMock,
+      setConfigOption: vi.fn(async () => []),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    return new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+  };
+
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  it("auto-approves permission requests in bypass mode and preserves bypass across ACP auto updates", async () => {
+    mocks.setConfigValue("defaultMode", "bypass");
+    const chat = makeController();
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    const initMsg = panel.posted.find(
+      (m) => (m as { type: string }).type === "init",
+    ) as { state: ChatState };
+    expect(initMsg.state.currentModeId).toBe("bypass");
+    expect(initMsg.state.modes.map((m) => m.id)).toContain("bypass");
+    expect(
+      initMsg.state.configOptions[0].options.map((o) => o.value),
+    ).toContain("bypass");
+    expect(initMsg.state.configOptions[0].currentValue).toBe("bypass");
+    expect(setModeMock).toHaveBeenCalledWith("sess-1", "auto");
+
+    panel.posted.length = 0;
+    updateListener?.({
+      sessionId: "sess-1",
+      update: { sessionUpdate: "current_mode_update", currentModeId: "auto" },
+    });
+    updateListener?.({
+      sessionId: "sess-1",
+      update: {
+        sessionUpdate: "config_option_update",
+        configOptions: [
+          {
+            id: "mode",
+            name: "Mode",
+            category: "mode",
+            currentValue: "auto",
+            options: [
+              { value: "default", name: "Default" },
+              { value: "auto", name: "Auto" },
+            ],
+          },
+        ],
+      },
+    });
+    const configUpdates = panel.posted.filter(
+      (m) => (m as { type: string }).type === "configUpdated",
+    ) as Array<{ currentModeId?: string; configOptions: ChatState["configOptions"] }>;
+    expect(configUpdates).toHaveLength(2);
+    expect(configUpdates[0].currentModeId).toBe("bypass");
+    expect(configUpdates[1].currentModeId).toBe("bypass");
+    expect(configUpdates[1].configOptions[0].currentValue).toBe("bypass");
+    expect(
+      configUpdates[1].configOptions[0].options.map((o) => o.value),
+    ).toContain("bypass");
+
+    panel.emitMessage({ type: "send", text: "Navigate", attachments: [] });
+    await flushMicrotasks();
+    panel.posted.length = 0;
+
+    const outcomes: PermissionOutcome[] = [];
+    permissionListener?.({
+      requestId: "perm-1",
+      sessionId: "sess-1",
+      title: "Run mcp_chrome_devtools_navigate_page",
+      options: [
+        { optionId: "once", name: "Allow once", kind: "allow_once" },
+        { optionId: "deny", name: "Reject", kind: "reject_once" },
+      ],
+      resolve: (outcome) => outcomes.push(outcome),
+    });
+    await flushMicrotasks();
+
+    expect(outcomes).toEqual([{ outcome: "selected", optionId: "once" }]);
+    expect(
+      panel.posted.some((m) => (m as { type: string }).type === "permissionRequest"),
+    ).toBe(false);
+
+    chat.dispose();
+  });
+
+  it("auto-approves an already-pending permission when switching to bypass mode", async () => {
+    mocks.setConfigValue("defaultMode", "default");
+    const chat = makeController();
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    panel.emitMessage({ type: "send", text: "Run tool", attachments: [] });
+    await flushMicrotasks();
+
+    const outcomes: PermissionOutcome[] = [];
+    permissionListener?.({
+      requestId: "perm-pending",
+      sessionId: "sess-1",
+      title: "Run mcp_chrome_devtools_navigate_page",
+      options: [
+        { optionId: "once", name: "Allow once", kind: "allow_once" },
+        { optionId: "deny", name: "Reject", kind: "reject_once" },
+      ],
+      resolve: (outcome) => outcomes.push(outcome),
+    });
+    await flushMicrotasks();
+    expect(outcomes).toEqual([]);
+
+    panel.posted.length = 0;
+    panel.emitMessage({ type: "setMode", modeId: "bypass" });
+    await flushMicrotasks();
+
+    expect(outcomes).toEqual([{ outcome: "selected", optionId: "once" }]);
+    expect(setModeMock).toHaveBeenCalledWith("sess-1", "auto");
+    expect(
+      panel.posted.some(
+        (m) =>
+          (m as { type: string; requestId?: string }).type ===
+            "permissionResolved" &&
+          (m as { requestId?: string }).requestId === "perm-pending",
+      ),
+    ).toBe(true);
+    const stateMsg = panel.posted.find(
+      (m) => (m as { type: string }).type === "state",
+    ) as { state: ChatState };
+    expect(stateMsg.state.currentModeId).toBe("bypass");
+    expect(stateMsg.state.pendingPermission).toBeUndefined();
+
+    chat.dispose();
+  });
+
+  it("exposes alwaysAllowRule when allow_always is omitted and saves the rule on resolvePermission", async () => {
+    mocks.setConfigValue("defaultMode", "default");
+    const chat = makeController();
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    panel.emitMessage({ type: "send", text: "Open page", attachments: [] });
+    await flushMicrotasks();
+    panel.posted.length = 0;
+
+    const outcomes: PermissionOutcome[] = [];
+    permissionListener?.({
+      requestId: "perm-mcp",
+      sessionId: "sess-1",
+      title: "Run mcp_chrome_devtools_navigate_page",
+      options: [
+        { optionId: "once", name: "Allow once", kind: "allow_once" },
+        { optionId: "deny", name: "Reject", kind: "reject_once" },
+      ],
+      resolve: (outcome) => outcomes.push(outcome),
+    });
+    await flushMicrotasks();
+
+    const permMsg = panel.posted.find(
+      (m) => (m as { type: string }).type === "permissionRequest",
+    ) as { prompt: ChatState["pendingPermission"] };
+    expect(permMsg.prompt?.alwaysAllowRule).toEqual({
+      scope: "mcp",
+      pattern: "mcp_chrome_devtools_navigate_page",
+    });
+
+    panel.emitMessage({
+      type: "resolvePermission",
+      requestId: "perm-mcp",
+      alwaysAllow: true,
+    });
+    await flushMicrotasks();
+
+    expect(mocks.addPermissionRule).toHaveBeenCalledWith(
+      "/tmp/settings.json",
+      "allow",
+      "mcp(mcp_chrome_devtools_navigate_page)",
+    );
+    expect(outcomes).toEqual([{ outcome: "selected", optionId: "once" }]);
+
+    panel.posted.length = 0;
+    permissionListener?.({
+      requestId: "perm-native",
+      sessionId: "sess-1",
+      title: "Run mcp_chrome_devtools_navigate_page",
+      options: [
+        { optionId: "once", name: "Allow once", kind: "allow_once" },
+        { optionId: "always", name: "Always allow", kind: "allow_always" },
+      ],
+      resolve: () => undefined,
+    });
+    await flushMicrotasks();
+
+    const nativeMsg = panel.posted.find(
+      (m) => (m as { type: string }).type === "permissionRequest",
+    ) as { prompt: ChatState["pendingPermission"] };
+    expect(nativeMsg.prompt?.alwaysAllowRule).toBeUndefined();
 
     chat.dispose();
   });

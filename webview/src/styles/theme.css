@@ -16,6 +16,7 @@
   --agy-accent-fg: var(--vscode-button-foreground, #ffffff);
   --agy-link: var(--vscode-textLink-foreground, #3794ff);
   --agy-danger: var(--vscode-errorForeground, #f14c4c);
+  --agy-warn: var(--vscode-editorWarning-foreground, var(--vscode-charts-yellow, #cca700));
   --agy-success: var(--vscode-testing-iconPassed, #73c991);
   --agy-menu-bg: var(--vscode-menu-background, var(--vscode-editorWidget-background, #252526));
   --agy-font: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
@@ -163,6 +164,9 @@ textarea:focus-visible {
   min-width: 176px;
   max-width: 280px;
   padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   border-radius: 8px;
   background: var(--agy-menu-bg);
   border: 1px solid var(--agy-border);
@@ -176,12 +180,14 @@ textarea:focus-visible {
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--agy-fg-subtle);
+  flex-shrink: 0;
 }
 
 .popover-sep {
   height: 1px;
-  margin: 4px;
+  margin: 2px 4px;
   background: var(--agy-border);
+  flex-shrink: 0;
 }
 
 .popover-item {
@@ -196,6 +202,7 @@ textarea:focus-visible {
   text-align: left;
   font-size: 12px;
   color: var(--agy-fg);
+  flex-shrink: 0;
   transition: background 100ms ease;
 }
 

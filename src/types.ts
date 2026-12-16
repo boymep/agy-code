@@ -98,6 +98,11 @@ export interface PermissionOption {
   kind: string;
 }
 
+export interface PermissionAutoRule {
+  scope: "mcp" | "command";
+  pattern: string;
+}
+
 export interface PermissionPrompt {
   requestId: string;
   sessionId: string;
@@ -105,6 +110,7 @@ export interface PermissionPrompt {
   title: string;
   detail?: string;
   options: PermissionOption[];
+  alwaysAllowRule?: PermissionAutoRule;
 }
 
 export interface ElicitationEnumOption {
@@ -339,6 +345,7 @@ export type ChatToHostMessage =
       requestId: string;
       optionId?: string;
       cancelled?: boolean;
+      alwaysAllow?: boolean;
     }
   | {
       type: "resolveElicitation";

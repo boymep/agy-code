@@ -3,7 +3,7 @@
   "displayName": "Agy Code",
   "description": "Unofficial VS Code extension for Antigravity CLI (agy) — multi-tab chat, session manager, quota limits, attachments, and built-in slash command panels.",
   "publisher": "boymep",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "license": "MIT",
   "icon": "media/icon.png",
   "repository": {
@@ -114,7 +114,8 @@
             "default",
             "accept-edits",
             "auto",
-            "plan"
+            "plan",
+            "bypass"
           ],
           "default": "auto",
           "description": "Default permission mode for new sessions."

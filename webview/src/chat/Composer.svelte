@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { BYPASS_MODE_ID } from "../../../src/permissions";
   import type {
     Attachment,
     ConfigOption,
@@ -201,6 +202,8 @@
   const currentMode = $derived(
     modes.find((m) => m.id === currentModeId) ?? modes[0]
   );
+
+  const isBypassMode = $derived(currentModeId === BYPASS_MODE_ID);
 
   const canSend = $derived(draft.trim().length > 0 || attachments.length > 0);
 
@@ -757,6 +760,7 @@
               class="mode-pill"
               class:active={openMenu === "mode"}
               class:is-plan={currentMode.id === "plan"}
+              class:is-bypass={isBypassMode}
               title="Switch mode (Shift+Tab)"
               onclick={() => toggleMenu("mode")}
             >
@@ -768,6 +772,22 @@
                     stroke-width="1.5"
                     stroke-linecap="round"
                   />
+                </svg>
+              {:else if currentMode.id === BYPASS_MODE_ID}
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                  <path
+                    d="M8 1.8 2.8 4v3.8c0 3.2 2.2 5.6 5.2 6.4 3-.8 5.2-3.2 5.2-6.4V4L8 1.8Z"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linejoin="round"
+                  />
+                  <path
+                    d="M8 5.4v3.2"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                  />
+                  <circle cx="8" cy="10.9" r="0.8" fill="currentColor" />
                 </svg>
               {:else if currentMode.id === "auto"}
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
@@ -808,6 +828,7 @@
                     type="button"
                     class="popover-item"
                     class:selected={mode.id === currentModeId}
+                    class:is-bypass={mode.id === BYPASS_MODE_ID}
                     onclick={() => {
                       onSetMode(mode.id);
                       openMenu = null;
@@ -1213,6 +1234,28 @@
   .mode-pill.is-plan:hover,
   .mode-pill.is-plan.active {
     background: color-mix(in srgb, var(--agy-accent) 24%, transparent);
+  }
+
+  .mode-pill.is-bypass {
+    background: color-mix(in srgb, var(--agy-warn) 16%, transparent);
+    color: var(--agy-warn);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--agy-warn) 34%, transparent);
+  }
+
+  .mode-pill.is-bypass:hover,
+  .mode-pill.is-bypass.active {
+    background: color-mix(in srgb, var(--agy-warn) 24%, transparent);
+    color: var(--agy-warn);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--agy-warn) 48%, transparent);
+  }
+
+  .popover-item.is-bypass {
+    color: var(--agy-warn);
+  }
+
+  .popover-item.is-bypass:hover,
+  .popover-item.is-bypass.selected {
+    background: color-mix(in srgb, var(--agy-warn) 14%, transparent);
   }
 
   .action-btn {

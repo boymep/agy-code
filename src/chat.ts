@@ -31,7 +31,15 @@ import {
   togglePlugin,
   updateExtensionSetting,
 } from "./panels";
-import { evaluatePermission, pickAllowOption } from "./permissions";
+import {
+  BYPASS_MODE_ID,
+  BYPASS_MODE_OPTION,
+  deriveAlwaysAllowRule,
+  evaluatePermission,
+  formatPermissionRule,
+  pickAllowOption,
+  withBypassMode,
+} from "./permissions";
 import { expandHome, normalizeAcpCwd } from "./proxy";
 import { fetchQuota } from "./quota";
 import { maskSensitiveText } from "./redact";
@@ -41,6 +49,7 @@ import type {
   ChatMessage,
   ChatState,
   ChatToHostMessage,
+  ConfigOption,
   ElicitationAction,
   ElicitationResult,
   HostToChatMessage,
@@ -48,6 +57,8 @@ import type {
   LoadableModalKind,
   ModalData,
   NoticeTone,
+  PermissionAutoRule,
+  PermissionOption,
   PersistedWebviewState,
   QueuedPrompt,
   SelectionContext,
@@ -516,6 +527,12 @@ export interface ChatSidebarBridge {
   applyServerSessions: (sessions: SessionSummary[]) => void;
 }
 
+interface PendingPermissionEntry {
+  resolve: (outcome: PermissionOutcome) => void;
+  options: PermissionOption[];
+  alwaysAllowRule?: PermissionAutoRule;
+}
+
 interface ChatTab {
   panel: vscode.WebviewPanel;
   state: ChatState;
@@ -530,8 +547,49 @@ interface ChatTab {
   refreshing: boolean;
   refreshBuffer?: ChatMessage[];
   refreshAssistantId?: string;
-  pendingPermissions: Map<string, (outcome: PermissionOutcome) => void>;
+  pendingPermissions: Map<string, PendingPermissionEntry>;
   pendingElicitations: Map<string, (result: ElicitationResult) => void>;
+}
+
+function isModeConfigOption(opt: ConfigOption): boolean {
+  return opt.id === "mode" || opt.category === "mode";
+}
+
+function withBypassConfigOptions(
+  options: ConfigOption[],
+  preserveBypass = false,
+): ConfigOption[] {
+  return options.map((opt) => {
+    if (!isModeConfigOption(opt)) {
+      return opt;
+    }
+    const choices =
+      opt.options.length > 0 &&
+      !opt.options.some((choice) => choice.value === BYPASS_MODE_ID)
+        ? [
+            ...opt.options,
+            {
+              value: BYPASS_MODE_ID,
+              name: BYPASS_MODE_OPTION.name,
+              description: BYPASS_MODE_OPTION.description,
+            },
+          ]
+        : opt.options;
+    const currentValue =
+      preserveBypass && opt.currentValue === "auto"
+        ? BYPASS_MODE_ID
+        : opt.currentValue;
+    return { ...opt, options: choices, currentValue };
+  });
+}
+
+function setModeConfigValue(
+  options: ConfigOption[],
+  modeId: string,
+): ConfigOption[] {
+  return options.map((opt) =>
+    isModeConfigOption(opt) ? { ...opt, currentValue: modeId } : opt,
+  );
 }
 
 function asString(value: unknown): string | undefined {
@@ -1191,8 +1249,8 @@ export class ChatController implements vscode.Disposable {
       }
       this.tabs.delete(pendingId);
       tab.state.sessionId = created.sessionId;
-      tab.state.configOptions = created.configOptions;
-      tab.state.modes = created.modes;
+      tab.state.configOptions = withBypassConfigOptions(created.configOptions);
+      tab.state.modes = withBypassMode(created.modes);
       tab.state.currentModeId = created.currentModeId;
       this.tabs.set(created.sessionId, tab);
 
@@ -1238,10 +1296,10 @@ export class ChatController implements vscode.Disposable {
         this.sidebar.getSessionUpdatedAt(sessionId) ?? new Date().toISOString();
 
       if (loaded.configOptions.length > 0) {
-        tab.state.configOptions = loaded.configOptions;
+        tab.state.configOptions = withBypassConfigOptions(loaded.configOptions);
       }
       if (loaded.modes.length > 0) {
-        tab.state.modes = loaded.modes;
+        tab.state.modes = withBypassMode(loaded.modes);
       }
       if (loaded.currentModeId) {
         tab.state.currentModeId = loaded.currentModeId;
@@ -1571,24 +1629,93 @@ export class ChatController implements vscode.Disposable {
     tab?.panel.dispose();
   }
 
+  private hasAutoMode(tab: ChatTab): boolean {
+    return (
+      tab.state.modes.some((mode) => mode.id === "auto") ||
+      tab.state.configOptions.some(
+        (opt) =>
+          isModeConfigOption(opt) &&
+          opt.options.some((choice) => choice.value === "auto"),
+      )
+    );
+  }
+
+  private resolvePendingWithAllow(tab: ChatTab): void {
+    for (const [requestId, entry] of Array.from(tab.pendingPermissions.entries())) {
+      const option = pickAllowOption(entry.options);
+      if (!option) {
+        continue;
+      }
+      tab.pendingPermissions.delete(requestId);
+      if (tab.state.pendingPermission?.requestId === requestId) {
+        tab.state.pendingPermission = undefined;
+      }
+      entry.resolve({ outcome: "selected", optionId: option.optionId });
+      this.post(tab, { type: "permissionResolved", requestId });
+    }
+  }
+
+  private async enableBypassMode(tab: ChatTab, notify: boolean): Promise<void> {
+    const previousMode = tab.state.currentModeId;
+    tab.state.currentModeId = BYPASS_MODE_ID;
+    tab.state.configOptions = setModeConfigValue(
+      tab.state.configOptions,
+      BYPASS_MODE_ID,
+    );
+    this.resolvePendingWithAllow(tab);
+    if (
+      previousMode !== "auto" &&
+      previousMode !== BYPASS_MODE_ID &&
+      this.hasAutoMode(tab)
+    ) {
+      try {
+        await this.acp.setMode(tab.state.sessionId, "auto");
+      } catch {
+        this.output?.appendLine(
+          "[warn] Failed to switch underlying ACP mode to auto for bypass mode",
+        );
+      }
+    }
+    if (tab.disposed) {
+      return;
+    }
+    this.resolvePendingWithAllow(tab);
+    if (notify) {
+      this.post(tab, { type: "state", state: tab.state });
+    }
+  }
+
   private async applyDefaultMode(tab: ChatTab): Promise<void> {
     const defaultMode =
       vscode.workspace.getConfiguration("agyCode").get<string>("defaultMode") ||
       "auto";
-    if (
-      defaultMode === tab.state.currentModeId ||
-      !tab.state.modes.some((mode) => mode.id === defaultMode)
-    ) {
+    if (defaultMode === tab.state.currentModeId) {
+      return;
+    }
+    if (defaultMode === BYPASS_MODE_ID) {
+      const supportsBypass =
+        tab.state.modes.some((mode) => mode.id === BYPASS_MODE_ID) ||
+        tab.state.configOptions.some(
+          (opt) =>
+            isModeConfigOption(opt) &&
+            opt.options.some((choice) => choice.value === BYPASS_MODE_ID),
+        );
+      if (!supportsBypass) {
+        return;
+      }
+      await this.enableBypassMode(tab, false);
+      return;
+    }
+    if (!tab.state.modes.some((mode) => mode.id === defaultMode)) {
       return;
     }
     const previousMode = tab.state.currentModeId;
     try {
       await this.acp.setMode(tab.state.sessionId, defaultMode);
       tab.state.currentModeId = defaultMode;
-      tab.state.configOptions = tab.state.configOptions.map((opt) =>
-        opt.id === "mode" || opt.category === "mode"
-          ? { ...opt, currentValue: defaultMode }
-          : opt,
+      tab.state.configOptions = setModeConfigValue(
+        tab.state.configOptions,
+        defaultMode,
       );
     } catch {
       tab.state.currentModeId = previousMode;
@@ -1711,8 +1838,8 @@ export class ChatController implements vscode.Disposable {
 
     panel.onDidDispose(() => {
       tab.disposed = true;
-      for (const resolvePerm of tab.pendingPermissions.values()) {
-        resolvePerm({ outcome: "cancelled" });
+      for (const entry of tab.pendingPermissions.values()) {
+        entry.resolve({ outcome: "cancelled" });
       }
       tab.pendingPermissions.clear();
       for (const resolveElicit of tab.pendingElicitations.values()) {
@@ -1785,11 +1912,12 @@ export class ChatController implements vscode.Disposable {
         await this.handleSetMode(tab, msg.modeId);
         return;
       case "resolvePermission":
-        this.handleResolvePermission(
+        await this.handleResolvePermission(
           tab,
           msg.requestId,
           msg.optionId,
           msg.cancelled,
+          msg.alwaysAllow,
         );
         return;
       case "resolveElicitation":
@@ -2372,8 +2500,8 @@ export class ChatController implements vscode.Disposable {
 
   private handleCancel(tab: ChatTab): void {
     tab.turnToken += 1;
-    for (const [requestId, resolvePerm] of tab.pendingPermissions) {
-      resolvePerm({ outcome: "cancelled" });
+    for (const [requestId, entry] of tab.pendingPermissions) {
+      entry.resolve({ outcome: "cancelled" });
       this.post(tab, { type: "permissionResolved", requestId });
     }
     tab.pendingPermissions.clear();
@@ -2417,14 +2545,30 @@ export class ChatController implements vscode.Disposable {
     if (tab.state.sessionId.startsWith("pending-")) {
       return;
     }
+    const isModeOption =
+      configId === "mode" ||
+      tab.state.configOptions.some(
+        (opt) => opt.id === configId && isModeConfigOption(opt),
+      );
+    if (isModeOption && value === BYPASS_MODE_ID) {
+      await this.enableBypassMode(tab, true);
+      return;
+    }
     try {
       const updated = await this.acp.setConfigOption(
         tab.state.sessionId,
         configId,
         value,
       );
+      if (isModeOption) {
+        tab.state.currentModeId = value;
+      }
+      const preserveBypass = tab.state.currentModeId === BYPASS_MODE_ID;
       if (updated.length > 0) {
-        tab.state.configOptions = updated;
+        tab.state.configOptions = withBypassConfigOptions(
+          updated,
+          preserveBypass,
+        );
       } else {
         tab.state.configOptions = tab.state.configOptions.map((opt) =>
           opt.id === configId ? { ...opt, currentValue: value } : opt,
@@ -2433,6 +2577,8 @@ export class ChatController implements vscode.Disposable {
       this.post(tab, {
         type: "configUpdated",
         configOptions: tab.state.configOptions,
+        modes: isModeOption ? tab.state.modes : undefined,
+        currentModeId: isModeOption ? value : undefined,
       });
     } catch (err) {
       this.post(tab, {
@@ -2446,9 +2592,17 @@ export class ChatController implements vscode.Disposable {
     if (tab.state.sessionId.startsWith("pending-")) {
       return;
     }
+    if (modeId === BYPASS_MODE_ID) {
+      await this.enableBypassMode(tab, true);
+      return;
+    }
     try {
       await this.acp.setMode(tab.state.sessionId, modeId);
       tab.state.currentModeId = modeId;
+      tab.state.configOptions = setModeConfigValue(
+        tab.state.configOptions,
+        modeId,
+      );
       this.post(tab, {
         type: "configUpdated",
         configOptions: tab.state.configOptions,
@@ -2463,25 +2617,42 @@ export class ChatController implements vscode.Disposable {
     }
   }
 
-  private handleResolvePermission(
+  private async handleResolvePermission(
     tab: ChatTab,
     requestId: string,
     optionId?: string,
     cancelled?: boolean,
-  ): void {
-    const resolvePerm = tab.pendingPermissions.get(requestId);
-    if (!resolvePerm) {
+    alwaysAllow?: boolean,
+  ): Promise<void> {
+    const entry = tab.pendingPermissions.get(requestId);
+    if (!entry) {
       return;
     }
     tab.pendingPermissions.delete(requestId);
     if (tab.state.pendingPermission?.requestId === requestId) {
       tab.state.pendingPermission = undefined;
     }
+    if (alwaysAllow && entry.alwaysAllowRule && !cancelled) {
+      const ruleText = formatPermissionRule(entry.alwaysAllowRule);
+      try {
+        await addPermissionRule(DEFAULT_SETTINGS_PATH, "allow", ruleText);
+      } catch (err) {
+        this.output?.appendLine(
+          `[warn] Failed to save always-allow rule "${ruleText}": ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+    const chosenId = cancelled
+      ? undefined
+      : (optionId ??
+          (alwaysAllow ? pickAllowOption(entry.options)?.optionId : undefined));
     const outcome: PermissionOutcome =
-      cancelled || !optionId
+      cancelled || !chosenId
         ? { outcome: "cancelled" }
-        : { outcome: "selected", optionId };
-    resolvePerm(outcome);
+        : { outcome: "selected", optionId: chosenId };
+    entry.resolve(outcome);
     this.post(tab, { type: "permissionResolved", requestId });
   }
 
@@ -2820,6 +2991,14 @@ export class ChatController implements vscode.Disposable {
       return;
     }
 
+    if (tab.state.currentModeId === BYPASS_MODE_ID) {
+      const option = pickAllowOption(req.options);
+      if (option) {
+        req.resolve({ outcome: "selected", optionId: option.optionId });
+        return;
+      }
+    }
+
     let decision: "allow" | "deny" | "ask" = "ask";
     try {
       const config = await readPermissionsConfig(DEFAULT_SETTINGS_PATH);
@@ -2833,7 +3012,7 @@ export class ChatController implements vscode.Disposable {
       return;
     }
 
-    if (decision === "allow") {
+    if (tab.state.currentModeId === BYPASS_MODE_ID || decision === "allow") {
       const option = pickAllowOption(req.options);
       if (option) {
         req.resolve({ outcome: "selected", optionId: option.optionId });
@@ -2846,7 +3025,15 @@ export class ChatController implements vscode.Disposable {
       return;
     }
 
-    tab.pendingPermissions.set(req.requestId, req.resolve);
+    const alwaysAllowRule = req.options.some((opt) => opt.kind === "allow_always")
+      ? undefined
+      : deriveAlwaysAllowRule(req.title, req.detail);
+
+    tab.pendingPermissions.set(req.requestId, {
+      resolve: req.resolve,
+      options: req.options,
+      alwaysAllowRule,
+    });
     tab.state.pendingPermission = {
       requestId: req.requestId,
       sessionId: req.sessionId,
@@ -2854,6 +3041,7 @@ export class ChatController implements vscode.Disposable {
       title: req.title,
       detail: formatPermissionDetail(req.detail),
       options: req.options,
+      alwaysAllowRule,
     };
     this.post(tab, {
       type: "permissionRequest",
@@ -3005,13 +3193,21 @@ export class ChatController implements vscode.Disposable {
         if (!modeId) {
           return;
         }
-        tab.state.currentModeId = modeId;
+        const nextModeId =
+          tab.state.currentModeId === BYPASS_MODE_ID && modeId === "auto"
+            ? BYPASS_MODE_ID
+            : modeId;
+        tab.state.currentModeId = nextModeId;
+        tab.state.configOptions = setModeConfigValue(
+          tab.state.configOptions,
+          nextModeId,
+        );
         if (!tab.replayMode) {
           this.post(tab, {
             type: "configUpdated",
             configOptions: tab.state.configOptions,
             modes: tab.state.modes,
-            currentModeId: modeId,
+            currentModeId: nextModeId,
           });
         }
         return;
@@ -3020,10 +3216,25 @@ export class ChatController implements vscode.Disposable {
         if (buffering) {
           return;
         }
-        const configOptions = normalizeConfigOptions(update.configOptions);
+        const rawOptions = normalizeConfigOptions(update.configOptions);
+        const preserveBypass = tab.state.currentModeId === BYPASS_MODE_ID;
+        const configOptions = withBypassConfigOptions(
+          rawOptions,
+          preserveBypass,
+        );
         tab.state.configOptions = configOptions;
+        tab.state.modes = withBypassMode(tab.state.modes);
+        const modeOpt = configOptions.find(isModeConfigOption);
+        if (modeOpt?.currentValue) {
+          tab.state.currentModeId = modeOpt.currentValue;
+        }
         if (!tab.replayMode) {
-          this.post(tab, { type: "configUpdated", configOptions });
+          this.post(tab, {
+            type: "configUpdated",
+            configOptions,
+            modes: tab.state.modes.length > 0 ? tab.state.modes : undefined,
+            currentModeId: tab.state.currentModeId || undefined,
+          });
         }
         return;
       }

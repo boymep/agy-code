@@ -1,12 +1,34 @@
 import type {
+  ModeOption,
+  PermissionAutoRule,
   PermissionOption,
   PermissionRuleBucket,
   PermissionsConfig,
 } from "./types";
 
+export const BYPASS_MODE_ID = "bypass";
+
+export const BYPASS_MODE_OPTION: ModeOption = {
+  id: BYPASS_MODE_ID,
+  name: "Bypass permissions",
+  description:
+    "Auto-approve all tool, command, and MCP requests without asking.",
+};
+
+const MAX_COMMAND_RULE_LEN = 200;
+const MCP_TITLE_RE = /\bmcp_([a-z0-9][a-z0-9_-]*)/i;
+
 type PermissionTarget =
   | { kind: "mcp"; server: string; tool: string }
+  | { kind: "mcpName"; name: string }
   | { kind: "command"; commandLine: string };
+
+export function withBypassMode(modes: ModeOption[]): ModeOption[] {
+  if (modes.length === 0 || modes.some((mode) => mode.id === BYPASS_MODE_ID)) {
+    return modes;
+  }
+  return [...modes, BYPASS_MODE_OPTION];
+}
 
 function asNonEmptyString(value: unknown): string | undefined {
   if (typeof value !== "string") {
@@ -16,7 +38,13 @@ function asNonEmptyString(value: unknown): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
-function extractTarget(detail: string | undefined): PermissionTarget | undefined {
+function normalizeMcpToken(value: string): string {
+  return value.toLowerCase().replace(/-/g, "_");
+}
+
+function extractDetailTarget(
+  detail: string | undefined,
+): PermissionTarget | undefined {
   if (!detail) {
     return undefined;
   }
@@ -58,6 +86,21 @@ function extractTarget(detail: string | undefined): PermissionTarget | undefined
   return undefined;
 }
 
+function extractTarget(
+  title: string,
+  detail: string | undefined,
+): PermissionTarget | undefined {
+  const fromDetail = extractDetailTarget(detail);
+  if (fromDetail) {
+    return fromDetail;
+  }
+  const match = title.match(MCP_TITLE_RE);
+  if (match) {
+    return { kind: "mcpName", name: match[0].toLowerCase() };
+  }
+  return undefined;
+}
+
 function matchesMcpRule(pattern: string, server: string, tool: string): boolean {
   if (!pattern) {
     return false;
@@ -66,24 +109,69 @@ function matchesMcpRule(pattern: string, server: string, tool: string): boolean 
     return true;
   }
   const slashIdx = pattern.indexOf("/");
-  if (slashIdx <= 0) {
+  if (slashIdx > 0) {
+    const serverPat = pattern.slice(0, slashIdx);
+    const toolPat = pattern.slice(slashIdx + 1);
+    if (!toolPat) {
+      return false;
+    }
+    if (serverPat !== "*" && serverPat !== server) {
+      return false;
+    }
+    if (toolPat === "*") {
+      return true;
+    }
+    if (toolPat.endsWith("*")) {
+      return tool.startsWith(toolPat.slice(0, -1));
+    }
+    return tool === toolPat;
+  }
+  if (slashIdx === 0) {
     return false;
   }
-  const serverPat = pattern.slice(0, slashIdx);
-  const toolPat = pattern.slice(slashIdx + 1);
-  if (!toolPat) {
+  const canonical = `mcp_${normalizeMcpToken(server)}_${normalizeMcpToken(tool)}`;
+  const normPat = normalizeMcpToken(pattern);
+  if (normPat.endsWith("*")) {
+    return canonical.startsWith(normPat.slice(0, -1));
+  }
+  return canonical === normPat;
+}
+
+function matchesMcpNameRule(pattern: string, name: string): boolean {
+  if (!pattern) {
     return false;
   }
-  if (serverPat !== "*" && serverPat !== server) {
-    return false;
-  }
-  if (toolPat === "*") {
+  if (pattern === "*") {
     return true;
   }
-  if (toolPat.endsWith("*")) {
-    return tool.startsWith(toolPat.slice(0, -1));
+  const targetName = name.toLowerCase();
+  const slashIdx = pattern.indexOf("/");
+  if (slashIdx > 0) {
+    const serverPat = pattern.slice(0, slashIdx);
+    const toolPat = pattern.slice(slashIdx + 1).toLowerCase();
+    if (!toolPat) {
+      return false;
+    }
+    if (serverPat === "*") {
+      return toolPat === "*";
+    }
+    const prefix = `mcp_${normalizeMcpToken(serverPat)}_`;
+    if (toolPat === "*") {
+      return targetName.startsWith(prefix);
+    }
+    if (toolPat.endsWith("*")) {
+      return targetName.startsWith(prefix + toolPat.slice(0, -1));
+    }
+    return targetName === prefix + toolPat;
   }
-  return tool === toolPat;
+  if (slashIdx === 0) {
+    return false;
+  }
+  const pat = pattern.toLowerCase();
+  if (pat.endsWith("*")) {
+    return targetName.startsWith(pat.slice(0, -1));
+  }
+  return targetName === pat;
 }
 
 function matchesCommandRule(pattern: string, commandLine: string): boolean {
@@ -107,10 +195,14 @@ function matchesCommandRule(pattern: string, commandLine: string): boolean {
 function matchesRule(rule: string, target: PermissionTarget): boolean {
   const trimmed = rule.trim();
   if (trimmed.startsWith("mcp(") && trimmed.endsWith(")")) {
-    if (target.kind !== "mcp") {
-      return false;
+    const pattern = trimmed.slice(4, -1).trim();
+    if (target.kind === "mcp") {
+      return matchesMcpRule(pattern, target.server, target.tool);
     }
-    return matchesMcpRule(trimmed.slice(4, -1).trim(), target.server, target.tool);
+    if (target.kind === "mcpName") {
+      return matchesMcpNameRule(pattern, target.name);
+    }
+    return false;
   }
   if (trimmed.startsWith("command(") && trimmed.endsWith(")")) {
     if (target.kind !== "command") {
@@ -121,12 +213,37 @@ function matchesRule(rule: string, target: PermissionTarget): boolean {
   return false;
 }
 
+export function deriveAlwaysAllowRule(
+  title: string,
+  detail?: string,
+): PermissionAutoRule | undefined {
+  const target = extractTarget(title, detail);
+  if (!target) {
+    return undefined;
+  }
+  if (target.kind === "mcp") {
+    return { scope: "mcp", pattern: `${target.server}/${target.tool}` };
+  }
+  if (target.kind === "mcpName") {
+    return { scope: "mcp", pattern: target.name };
+  }
+  const pattern = target.commandLine.trim();
+  if (!pattern || pattern.length > MAX_COMMAND_RULE_LEN || /[\r\n]/.test(pattern)) {
+    return undefined;
+  }
+  return { scope: "command", pattern };
+}
+
+export function formatPermissionRule(rule: PermissionAutoRule): string {
+  return `${rule.scope}(${rule.pattern})`;
+}
+
 export function evaluatePermission(
-  _title: string,
+  title: string,
   detail: string | undefined,
   config: PermissionsConfig,
 ): PermissionRuleBucket {
-  const target = extractTarget(detail);
+  const target = extractTarget(title, detail);
   if (!target) {
     return "ask";
   }

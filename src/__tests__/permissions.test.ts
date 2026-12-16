@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { evaluatePermission, pickAllowOption } from "../permissions";
-import type { PermissionOption, PermissionsConfig } from "../types";
+import {
+  BYPASS_MODE_ID,
+  BYPASS_MODE_OPTION,
+  deriveAlwaysAllowRule,
+  evaluatePermission,
+  formatPermissionRule,
+  pickAllowOption,
+  withBypassMode,
+} from "../permissions";
+import type { ModeOption, PermissionOption, PermissionsConfig } from "../types";
 
 function makeConfig(
   overrides: Partial<Pick<PermissionsConfig, "allow" | "ask" | "deny">> = {},
@@ -86,6 +94,96 @@ describe("evaluatePermission", () => {
           globalWildcard,
         ),
       ).toBe("allow");
+    });
+
+    it("matches JSON server/tool detail against mcp_<server>_<tool> rules", () => {
+      const detail = JSON.stringify({
+        ServerName: "chrome-devtools",
+        ToolName: "navigate_page",
+      });
+
+      expect(
+        evaluatePermission(
+          "MCP tool",
+          detail,
+          makeConfig({ allow: ["mcp(mcp_chrome_devtools_navigate_page)"] }),
+        ),
+      ).toBe("allow");
+      expect(
+        evaluatePermission(
+          "MCP tool",
+          detail,
+          makeConfig({ allow: ["mcp(MCP_CHROME-DEVTOOLS_NAVIGATE_PAGE)"] }),
+        ),
+      ).toBe("allow");
+      expect(
+        evaluatePermission(
+          "MCP tool",
+          detail,
+          makeConfig({ allow: ["mcp(mcp_chrome_devtools_*)"] }),
+        ),
+      ).toBe("allow");
+      expect(
+        evaluatePermission(
+          "MCP tool",
+          detail,
+          makeConfig({ allow: ["mcp(mcp_github_*)"] }),
+        ),
+      ).toBe("ask");
+    });
+
+    it("matches mcp_* tool names from title against exact, wildcard, and server/tool rules", () => {
+      const title = "Run mcp_chrome_devtools_navigate_page";
+
+      expect(
+        evaluatePermission(
+          title,
+          undefined,
+          makeConfig({ allow: ["mcp(mcp_chrome_devtools_navigate_page)"] }),
+        ),
+      ).toBe("allow");
+      expect(
+        evaluatePermission(
+          title,
+          undefined,
+          makeConfig({ allow: ["mcp(MCP_CHROME_DEVTOOLS_NAVIGATE_PAGE)"] }),
+        ),
+      ).toBe("allow");
+      expect(
+        evaluatePermission(
+          title,
+          undefined,
+          makeConfig({ allow: ["mcp(mcp_chrome_devtools_*)"] }),
+        ),
+      ).toBe("allow");
+      expect(
+        evaluatePermission(
+          title,
+          undefined,
+          makeConfig({ allow: ["mcp(chrome-devtools/navigate_page)"] }),
+        ),
+      ).toBe("allow");
+      expect(
+        evaluatePermission(
+          title,
+          undefined,
+          makeConfig({ allow: ["mcp(chrome-devtools/*)"] }),
+        ),
+      ).toBe("allow");
+      expect(
+        evaluatePermission(
+          title,
+          undefined,
+          makeConfig({ allow: ["mcp(*)"] }),
+        ),
+      ).toBe("allow");
+      expect(
+        evaluatePermission(
+          title,
+          undefined,
+          makeConfig({ allow: ["mcp(chrome-devtools/click)", "mcp(github/*)"] }),
+        ),
+      ).toBe("ask");
     });
   });
 
@@ -261,5 +359,69 @@ describe("pickAllowOption", () => {
     expect(
       pickAllowOption([{ optionId: "no", name: "Cancel", kind: "reject_once" }]),
     ).toBeUndefined();
+  });
+});
+
+describe("withBypassMode", () => {
+  it("appends bypass mode once and leaves empty lists unchanged", () => {
+    expect(withBypassMode([])).toEqual([]);
+
+    const base: ModeOption[] = [
+      { id: "default", name: "Default" },
+      { id: "auto", name: "Auto" },
+    ];
+    const withBypass = withBypassMode(base);
+    expect(withBypass).toEqual([...base, BYPASS_MODE_OPTION]);
+    expect(withBypass.at(-1)?.id).toBe(BYPASS_MODE_ID);
+    expect(withBypassMode(withBypass)).toBe(withBypass);
+  });
+});
+
+describe("deriveAlwaysAllowRule", () => {
+  it("derives rules for mcp title names, JSON MCP details, and single-line commands", () => {
+    expect(
+      deriveAlwaysAllowRule("Run mcp_chrome_devtools_navigate_page"),
+    ).toEqual({
+      scope: "mcp",
+      pattern: "mcp_chrome_devtools_navigate_page",
+    });
+
+    expect(
+      deriveAlwaysAllowRule(
+        "MCP tool",
+        JSON.stringify({ ServerName: "chrome-devtools", ToolName: "navigate_page" }),
+      ),
+    ).toEqual({
+      scope: "mcp",
+      pattern: "chrome-devtools/navigate_page",
+    });
+
+    const cmdRule = deriveAlwaysAllowRule(
+      "Run command",
+      JSON.stringify({ CommandLine: "  npm test -- --watch  " }),
+    );
+    expect(cmdRule).toEqual({
+      scope: "command",
+      pattern: "npm test -- --watch",
+    });
+    expect(cmdRule && formatPermissionRule(cmdRule)).toBe(
+      "command(npm test -- --watch)",
+    );
+  });
+
+  it("returns undefined for multiline, oversized, or unrecognized requests", () => {
+    expect(
+      deriveAlwaysAllowRule(
+        "Run command",
+        JSON.stringify({ CommandLine: "echo hi\necho bye" }),
+      ),
+    ).toBeUndefined();
+    expect(
+      deriveAlwaysAllowRule(
+        "Run command",
+        JSON.stringify({ CommandLine: "a".repeat(201) }),
+      ),
+    ).toBeUndefined();
+    expect(deriveAlwaysAllowRule("Edit file", undefined)).toBeUndefined();
   });
 });

@@ -398,24 +398,80 @@ function extractHttpsUrl(raw: string): string | undefined {
   return /^https:\/\/.+/i.test(cleaned) ? cleaned : undefined;
 }
 
+const STATUS_LINE_RE =
+  /^(?:daemon\s+)?(?:status|state|active|состояние)\s*[:=]\s*(.+)$/i;
+const NEGATIVE_STATUS_RE =
+  /\b(not running|stopped|inactive|disabled|dead|failed|ready|not installed|unregistered)\b|не запущен|остановлен|готово|отключено/i;
+const POSITIVE_STATUS_RE =
+  /\b(running|active|started|online|connected|live)\b|выполняется|работает|wird ausgeführt|en cours|en ejecución|正在运行|実行中/i;
+const LIVE_PID_RE = /^\s*(?:daemon\s+)?pid\s*[:=]\s*[1-9]\d*\b/im;
+const ACTIVE_COUNT_RE = /^\s*active count\s*=\s*[1-9]\d*\b/im;
+const ZERO_ACTIVE_COUNT_RE = /^\s*active count\s*=\s*0\b/im;
+const INSTANCE_NAME_RE = /^\s*instance name\s*[:=]\s*(.+)$/im;
+const TRAILING_URL_HINT_RE = /\s*\((?:find it at\s+)?https?:\/\/[^)]+\)\s*$/i;
+const START_RETRY_DELAYS_MS = [600, 1000] as const;
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isPositiveStatus(text: string): boolean {
+  return POSITIVE_STATUS_RE.test(text) && !NEGATIVE_STATUS_RE.test(text);
+}
+
+function resolveRemoteStatus(
+  trimmed: string,
+  lines: string[],
+): { running: boolean; statusText: string } {
+  const statusValues: string[] = [];
+  for (const line of lines) {
+    const value = line.match(STATUS_LINE_RE)?.[1]?.trim();
+    if (value) {
+      statusValues.push(value);
+    }
+  }
+
+  const positive = statusValues.find(isPositiveStatus);
+  if (positive) {
+    return { running: true, statusText: positive };
+  }
+
+  const negative = statusValues.find((value) => NEGATIVE_STATUS_RE.test(value));
+  if (negative) {
+    return { running: false, statusText: negative };
+  }
+
+  if (LIVE_PID_RE.test(trimmed) || ACTIVE_COUNT_RE.test(trimmed)) {
+    return { running: true, statusText: "running" };
+  }
+
+  const fallbackRunning =
+    statusValues.length === 0 &&
+    !ZERO_ACTIVE_COUNT_RE.test(trimmed) &&
+    isPositiveStatus(trimmed);
+  return {
+    running: fallbackRunning,
+    statusText: lines[0] || "Unknown",
+  };
+}
+
 export function parseRemoteControlOutput(
   stdout: string,
   fallbackUrl?: string,
 ): RemoteControlStatus {
   const trimmed = stdout.trim();
-  const statusLine = trimmed.match(/^\s*daemon status:\s*(.+)$/im)?.[1]?.trim();
-  const firstLine = trimmed
+  const lines = trimmed
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .find(Boolean);
-  const statusText = statusLine || firstLine || "Unknown";
-  const running =
-    /\b(running|active|started)\b/i.test(statusText) &&
-    !/\b(not running|stopped|inactive|disabled)\b/i.test(statusText);
+    .filter(Boolean);
+  const { running, statusText } = resolveRemoteStatus(trimmed, lines);
 
-  const rawName = trimmed.match(/^\s*instance name:\s*(.+)$/im)?.[1]?.trim();
+  const rawName = trimmed.match(INSTANCE_NAME_RE)?.[1]?.trim();
+  const cleanedName = rawName?.replace(TRAILING_URL_HINT_RE, "").trim();
   const instanceName =
-    rawName && !/not assigned|none|n\/a/i.test(rawName) ? rawName : undefined;
+    cleanedName && !/not assigned|none|n\/a/i.test(cleanedName)
+      ? cleanedName
+      : undefined;
   const dashboardUrl =
     extractHttpsUrl(stdout) ?? fallbackUrl ?? REMOTE_DASHBOARD_URL;
 
@@ -476,7 +532,16 @@ export async function startRemoteControl(
     args.push("--session");
   }
   const stdout = await runRemoteAgy(args, output);
-  return getRemoteControlStatus(output, extractHttpsUrl(stdout));
+  const startUrl = extractHttpsUrl(stdout);
+  let status = await getRemoteControlStatus(output, startUrl);
+  for (const delayMs of START_RETRY_DELAYS_MS) {
+    if (status.running) {
+      break;
+    }
+    await wait(delayMs);
+    status = await getRemoteControlStatus(output, startUrl);
+  }
+  return status;
 }
 
 export async function stopRemoteControl(

@@ -330,4 +330,162 @@ describe("parseRemoteControlOutput", () => {
       rawOutput: "Stopped by user",
     });
   });
+
+  it("parses Daemon state/pid output and strips parenthetical URL from instance name", () => {
+    const raw = [
+      "Daemon state = running",
+      "Daemon pid = 4321",
+      "Instance name: Dani (find it at https://antigravity.google.com)",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(raw)).toEqual({
+      running: true,
+      statusText: "running",
+      instanceName: "Dani",
+      dashboardUrl: "https://antigravity.google.com",
+      rawOutput: raw,
+    });
+  });
+
+  it("parses macOS launchctl print output", () => {
+    const runningRaw = [
+      "gui/501/com.google.antigravity.remote-control = {",
+      "    active count = 1",
+      "    state = running",
+      "    pid = 8812",
+      "}",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(runningRaw)).toEqual({
+      running: true,
+      statusText: "running",
+      dashboardUrl: REMOTE_DASHBOARD_URL,
+      rawOutput: runningRaw,
+    });
+
+    const pidOnlyRaw = [
+      "gui/501/com.google.antigravity.remote-control = {",
+      "    active count = 1",
+      "    pid = 8812",
+      "}",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(pidOnlyRaw)).toEqual({
+      running: true,
+      statusText: "running",
+      dashboardUrl: REMOTE_DASHBOARD_URL,
+      rawOutput: pidOnlyRaw,
+    });
+
+    const idleRaw = [
+      "gui/501/com.google.antigravity.remote-control = {",
+      "    active count = 0",
+      "    state = waiting",
+      "}",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(idleRaw).running).toBe(false);
+  });
+
+  it("parses Linux systemctl active and inactive outputs", () => {
+    const activeRaw = [
+      "● agy-remote-control.service - Antigravity Remote Control",
+      "     Loaded: loaded (/etc/systemd/user/agy-remote-control.service; enabled)",
+      "     Active: active (running) since Mon 2026-04-20 10:00:00 UTC; 2h ago",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(activeRaw)).toEqual({
+      running: true,
+      statusText: "active (running) since Mon 2026-04-20 10:00:00 UTC; 2h ago",
+      dashboardUrl: REMOTE_DASHBOARD_URL,
+      rawOutput: activeRaw,
+    });
+
+    const inactiveRaw = [
+      "○ agy-remote-control.service - Antigravity Remote Control",
+      "     Loaded: loaded (/etc/systemd/user/agy-remote-control.service; disabled)",
+      "     Active: inactive (dead)",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(inactiveRaw)).toEqual({
+      running: false,
+      statusText: "inactive (dead)",
+      dashboardUrl: REMOTE_DASHBOARD_URL,
+      rawOutput: inactiveRaw,
+    });
+  });
+
+  it("parses English Windows schtasks output", () => {
+    const runningRaw = [
+      "Folder: \\",
+      "HostName:      WORKSTATION",
+      "TaskName:      \\AntigravityRemoteControl",
+      "Status:        Running",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(runningRaw)).toEqual({
+      running: true,
+      statusText: "Running",
+      dashboardUrl: REMOTE_DASHBOARD_URL,
+      rawOutput: runningRaw,
+    });
+
+    const readyRaw = [
+      "Folder: \\",
+      "HostName:      WORKSTATION",
+      "TaskName:      \\AntigravityRemoteControl",
+      "Status:        Ready",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(readyRaw)).toEqual({
+      running: false,
+      statusText: "Ready",
+      dashboardUrl: REMOTE_DASHBOARD_URL,
+      rawOutput: readyRaw,
+    });
+  });
+
+  it("parses Russian Windows schtasks output", () => {
+    const runningRaw = [
+      "Имя узла:      PC",
+      "Имя задачи:    \\AntigravityRemoteControl",
+      "Состояние:     Выполняется",
+      "Instance name: Dani (find it at https://antigravity.google.com)",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(runningRaw)).toEqual({
+      running: true,
+      statusText: "Выполняется",
+      instanceName: "Dani",
+      dashboardUrl: "https://antigravity.google.com",
+      rawOutput: runningRaw,
+    });
+
+    const readyRaw = [
+      "Имя узла:      PC",
+      "Состояние:     Готово",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(readyRaw)).toEqual({
+      running: false,
+      statusText: "Готово",
+      dashboardUrl: REMOTE_DASHBOARD_URL,
+      rawOutput: readyRaw,
+    });
+  });
+
+  it("keeps cleaned instance name and URL when daemon is not running", () => {
+    const raw = [
+      "Daemon status: not running",
+      "Instance name: Dani (find it at https://antigravity.google.com)",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(raw)).toEqual({
+      running: false,
+      statusText: "not running",
+      instanceName: "Dani",
+      dashboardUrl: "https://antigravity.google.com",
+      rawOutput: raw,
+    });
+  });
 });

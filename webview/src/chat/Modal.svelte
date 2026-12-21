@@ -1056,12 +1056,31 @@
                 />
               </label>
 
-              <label class="check-row">
-                <input type="checkbox" bind:checked={remoteSessionOnly} />
-                <span>Stop when I log out</span>
-              </label>
+              <div class="item-row">
+                <div class="row-info">
+                  <span class="row-title">Stop when I log out</span>
+                  <span class="row-sub">
+                    Run for this login session only instead of starting at boot
+                  </span>
+                </div>
+                {@render toggleSwitch(
+                  remoteSessionOnly,
+                  "Stop when I log out",
+                  () => (remoteSessionOnly = !remoteSessionOnly)
+                )}
+              </div>
 
               <div class="remote-actions">
+                {#if status.instanceName}
+                  <button
+                    type="button"
+                    class="btn"
+                    disabled={loading}
+                    onclick={onStopRemote}
+                  >
+                    Stop
+                  </button>
+                {/if}
                 <button
                   type="submit"
                   class="btn btn-primary"
@@ -1082,6 +1101,13 @@
                 {loading ? "Stopping…" : "Stop remote control"}
               </button>
             </div>
+          {/if}
+
+          {#if status.rawOutput}
+            <details class="remote-details">
+              <summary class="remote-details-summary">Details</summary>
+              <pre class="remote-raw">{status.rawOutput}</pre>
+            </details>
           {/if}
         {/if}
       {:else if kind === "help"}
@@ -1933,23 +1959,13 @@
     flex-shrink: 0;
   }
 
-  .check-row {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 12px;
-    color: var(--agy-fg);
-    cursor: pointer;
-    user-select: none;
-    align-self: flex-start;
+  .remote-form .item-row {
+    background: var(--agy-surface-2);
   }
 
-  .check-row input[type="checkbox"] {
-    accent-color: var(--agy-accent);
-    width: 13px;
-    height: 13px;
-    cursor: pointer;
-    flex-shrink: 0;
+  .remote-form .row-sub {
+    white-space: normal;
+    line-height: 1.35;
   }
 
   .remote-actions {
@@ -1957,5 +1973,35 @@
     align-items: center;
     justify-content: flex-end;
     gap: 6px;
+  }
+
+  .remote-details {
+    border: 1px solid var(--agy-border);
+    border-radius: var(--agy-r-md);
+    background: var(--agy-surface-1);
+    min-width: 0;
+  }
+
+  .remote-details-summary {
+    padding: 6px 10px;
+    font-size: 11.5px;
+    color: var(--agy-fg-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .remote-details-summary:hover {
+    color: var(--agy-fg);
+  }
+
+  .remote-raw {
+    margin: 0;
+    padding: 0 10px 8px;
+    font-family: var(--agy-mono);
+    font-size: 11px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--agy-fg-muted);
   }
 </style>

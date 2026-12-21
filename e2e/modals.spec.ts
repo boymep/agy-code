@@ -652,6 +652,7 @@ test.describe("Built-in slash command modals", () => {
       running: false,
       statusText: "Not running",
       dashboardUrl: "https://antigravity.google",
+      rawOutput: "Status: stopped\nDaemon: inactive",
     };
     await sendHostMessage(page, {
       type: "modalData",
@@ -661,18 +662,31 @@ test.describe("Built-in slash command modals", () => {
     await expect(dialog.getByText("Not running", { exact: true })).toBeVisible();
     await expect(dialog.getByText("https://antigravity.google")).toBeVisible();
     const nameInput = dialog.getByLabel("Instance name");
-    const sessionCheck = dialog.getByLabel("Stop when I log out");
+    const sessionToggle = dialog.getByRole("switch", {
+      name: "Stop when I log out",
+    });
     const startBtn = dialog.getByRole("button", {
       name: "Start remote control",
     });
     await expect(nameInput).toBeVisible();
-    await expect(sessionCheck).toBeVisible();
+    await expect(sessionToggle).toBeVisible();
+    await expect(sessionToggle).toHaveAttribute("aria-checked", "false");
     await expect(startBtn).toBeEnabled();
+    await expect(
+      dialog.getByRole("button", { name: "Stop", exact: true })
+    ).toHaveCount(0);
+
+    const detailsSummary = dialog.getByText("Details", { exact: true });
+    await expect(detailsSummary).toBeVisible();
+    await expect(dialog.getByText("Daemon: inactive")).not.toBeVisible();
+    await detailsSummary.click();
+    await expect(dialog.getByText("Daemon: inactive")).toBeVisible();
     await assertNoHorizontalOverflow(page);
 
     await clearPosted(page);
     await nameInput.fill("Studio Mac");
-    await sessionCheck.check();
+    await sessionToggle.click();
+    await expect(sessionToggle).toHaveAttribute("aria-checked", "true");
     await startBtn.click();
 
     await expect(
@@ -687,6 +701,7 @@ test.describe("Built-in slash command modals", () => {
       statusText: "Running",
       instanceName: "Studio Mac",
       dashboardUrl: "https://antigravity.google",
+      rawOutput: "Status: running\nInstance: Studio Mac",
     };
     await sendHostMessage(page, {
       type: "modalData",
@@ -694,7 +709,9 @@ test.describe("Built-in slash command modals", () => {
     });
 
     await expect(dialog.getByText("Running", { exact: true })).toBeVisible();
-    await expect(dialog.getByText("Instance: Studio Mac")).toBeVisible();
+    await expect(
+      dialog.getByText("Instance: Studio Mac", { exact: true })
+    ).toBeVisible();
     const openBtn = dialog.getByRole("button", { name: "Open dashboard" });
     const copyBtn = dialog.getByRole("button", { name: "Copy link" });
     const stopBtn = dialog.getByRole("button", { name: "Stop remote control" });
@@ -728,15 +745,41 @@ test.describe("Built-in slash command modals", () => {
       { type: "loadModal", kind: "remote" },
     ]);
 
+    await sendHostMessage(page, {
+      type: "modalData",
+      data: {
+        kind: "remote",
+        data: {
+          running: false,
+          statusText: "Not running",
+          instanceName: "Studio Mac",
+          dashboardUrl: "https://antigravity.google",
+          rawOutput: "Service state: unknown",
+        },
+      },
+    });
+    const fallbackStopBtn = dialog.getByRole("button", {
+      name: "Stop",
+      exact: true,
+    });
+    await expect(fallbackStopBtn).toBeEnabled();
     await page.setViewportSize({ width: 480, height: 720 });
     await assertNoHorizontalOverflow(page);
+
+    await clearPosted(page);
+    await fallbackStopBtn.click();
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "stopRemote" },
+    ]);
 
     errors.assertClean();
   });
 
-  test("/remote renders cleanly in light theme at 480px", async ({ page }) => {
+  test("/remote renders cleanly in light theme at 820px and 480px", async ({
+    page,
+  }) => {
     const errors = attachErrorGuards(page);
-    await setupChat(page, "light", 480, 720);
+    await setupChat(page, "light", 820, 720);
 
     await runSlash(page, "/remote");
     const dialog = page.getByRole("dialog", { name: "Remote control" });
@@ -747,10 +790,34 @@ test.describe("Built-in slash command modals", () => {
       data: {
         kind: "remote",
         data: {
+          running: false,
+          statusText: "Not running",
+          instanceName: "Studio Mac",
+          dashboardUrl: "https://antigravity.google",
+          rawOutput: "Status: stopped\nURL: https://antigravity.google",
+        },
+      },
+    });
+    await expect(
+      dialog.getByRole("switch", { name: "Stop when I log out" })
+    ).toBeVisible();
+    await dialog.getByText("Details", { exact: true }).click();
+    await expect(dialog.getByText("Status: stopped")).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    await page.setViewportSize({ width: 480, height: 720 });
+    await assertNoHorizontalOverflow(page);
+
+    await sendHostMessage(page, {
+      type: "modalData",
+      data: {
+        kind: "remote",
+        data: {
           running: true,
           statusText: "Running",
           instanceName: "Studio Mac",
           dashboardUrl: "https://antigravity.google",
+          rawOutput: "Status: running",
         },
       },
     });

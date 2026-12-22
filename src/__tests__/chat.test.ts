@@ -122,30 +122,34 @@ const mocks = vi.hoisted(() => {
     enableTerminalSandbox: false,
     settingsPath: "/tmp/settings.json",
   }));
+  const executeCommand = vi.fn(async () => undefined);
   const readQueueBehavior = () =>
     configValues.queueBehavior === "interrupt" ? "interrupt" : "queue";
-  const updateExtensionSetting = vi.fn(
-    async (key: string, value: string | boolean) => {
-      configValues[key] = value;
-      return {
-        defaultMode:
-          typeof configValues.defaultMode === "string"
-            ? configValues.defaultMode
-            : "auto",
-        queueBehavior: readQueueBehavior(),
-        maskSensitiveData: Boolean(configValues.maskSensitiveData),
-        useProxy: Boolean(configValues.useProxy),
-        proxyEnvPath:
-          typeof configValues.proxyEnvPath === "string"
-            ? configValues.proxyEnvPath
-            : "",
-        binaryPath:
-          typeof configValues.binaryPath === "string"
-            ? configValues.binaryPath
-            : "agy",
-      };
-    },
-  );
+  const readExtensionSettings = vi.fn(() => ({
+    defaultMode:
+      typeof configValues.defaultMode === "string"
+        ? configValues.defaultMode
+        : "auto",
+    queueBehavior: readQueueBehavior(),
+    maskSensitiveData: Boolean(configValues.maskSensitiveData),
+    useProxy: Boolean(configValues.useProxy),
+    proxyEnvPath:
+      typeof configValues.proxyEnvPath === "string"
+        ? configValues.proxyEnvPath
+        : "",
+    binaryPath:
+      typeof configValues.binaryPath === "string"
+        ? configValues.binaryPath
+        : "agy",
+  }));
+  const defaultUpdateExtensionSetting = async (
+    key: string,
+    value: string | boolean,
+  ) => {
+    configValues[key] = value;
+    return readExtensionSettings();
+  };
+  const updateExtensionSetting = vi.fn(defaultUpdateExtensionSetting);
 
   return {
     windowState,
@@ -236,13 +240,19 @@ const mocks = vi.hoisted(() => {
         enableTerminalSandbox: false,
         settingsPath: "/tmp/settings.json",
       });
-      updateExtensionSetting.mockClear();
+      executeCommand.mockClear();
+      readExtensionSettings.mockClear();
+      updateExtensionSetting
+        .mockReset()
+        .mockImplementation(defaultUpdateExtensionSetting);
     },
+    executeCommand,
     getRemoteControlStatus,
     startRemoteControl,
     stopRemoteControl,
     addPermissionRule,
     readPermissionsConfig,
+    readExtensionSettings,
     readQueueBehavior,
     updateExtensionSetting,
   };
@@ -282,28 +292,36 @@ vi.mock("vscode", () => ({
       mocks.addWindowStateListener(cb),
     createWebviewPanel: () => mocks.createPanel(),
   },
+  commands: {
+    executeCommand: mocks.executeCommand,
+  },
 }));
 
-vi.mock("../panels", () => ({
-  DEFAULT_MCP_CONFIG_PATH: "/tmp/mcp.json",
-  DEFAULT_SETTINGS_PATH: "/tmp/settings.json",
-  addMcpServer: vi.fn(),
-  addPermissionRule: mocks.addPermissionRule,
-  getRemoteControlStatus: mocks.getRemoteControlStatus,
-  listMcpServers: vi.fn(),
-  listPlugins: vi.fn(),
-  readExtensionSettings: vi.fn(),
-  readPermissionsConfig: mocks.readPermissionsConfig,
-  readQueueBehavior: () => mocks.readQueueBehavior(),
-  removeMcpServer: vi.fn(),
-  removePermissionRule: vi.fn(),
-  setPermissionFlag: vi.fn(),
-  startRemoteControl: mocks.startRemoteControl,
-  stopRemoteControl: mocks.stopRemoteControl,
-  toggleMcpServer: vi.fn(),
-  togglePlugin: vi.fn(),
-  updateExtensionSetting: mocks.updateExtensionSetting,
-}));
+vi.mock("../panels", async () => {
+  const actual =
+    await vi.importActual<typeof import("../panels")>("../panels");
+  return {
+    DEFAULT_MCP_CONFIG_PATH: "/tmp/mcp.json",
+    DEFAULT_SETTINGS_PATH: "/tmp/settings.json",
+    addMcpServer: vi.fn(),
+    addPermissionRule: mocks.addPermissionRule,
+    formatSettingUpdateError: actual.formatSettingUpdateError,
+    getRemoteControlStatus: mocks.getRemoteControlStatus,
+    listMcpServers: vi.fn(),
+    listPlugins: vi.fn(),
+    readExtensionSettings: mocks.readExtensionSettings,
+    readPermissionsConfig: mocks.readPermissionsConfig,
+    readQueueBehavior: () => mocks.readQueueBehavior(),
+    removeMcpServer: vi.fn(),
+    removePermissionRule: vi.fn(),
+    setPermissionFlag: vi.fn(),
+    startRemoteControl: mocks.startRemoteControl,
+    stopRemoteControl: mocks.stopRemoteControl,
+    toggleMcpServer: vi.fn(),
+    togglePlugin: vi.fn(),
+    updateExtensionSetting: mocks.updateExtensionSetting,
+  };
+});
 
 import type {
   AcpClient,
@@ -2790,6 +2808,63 @@ describe("ChatController queueBehavior setting", () => {
     ) as { state: ChatState } | undefined;
     expect(nextA?.state.queueBehavior).toBe("queue");
     expect(nextB?.state.queueBehavior).toBe("queue");
+
+    chat.dispose();
+  });
+
+  it("rolls back settings modalData and posts reloadWindow modalError when updateSetting fails with unregistered config", async () => {
+    mocks.setConfigValue("queueBehavior", "queue");
+    mocks.updateExtensionSetting.mockRejectedValueOnce(
+      new Error(
+        "Unable to write to User Settings because agyCode.queueBehavior is not a registered configuration.",
+      ),
+    );
+    const { chat } = makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+    panel.posted.length = 0;
+
+    panel.emitMessage({
+      type: "updateSetting",
+      key: "queueBehavior",
+      value: "interrupt",
+    });
+    await flushMicrotasks();
+
+    expect(panel.posted).toEqual([
+      {
+        type: "modalData",
+        data: {
+          kind: "settings",
+          settings: {
+            defaultMode: "auto",
+            queueBehavior: "queue",
+            maskSensitiveData: false,
+            useProxy: false,
+            proxyEnvPath: "",
+            binaryPath: "agy",
+          },
+          settingsPath: "/tmp/settings.json",
+          mcpConfigPath: "/tmp/mcp.json",
+        },
+      },
+      {
+        type: "modalError",
+        kind: "settings",
+        message:
+          "Reload the VS Code window to register this setting after updating Agy Code.",
+        action: "reloadWindow",
+      },
+    ]);
+
+    panel.emitMessage({ type: "reloadWindow" });
+    await flushMicrotasks();
+    expect(mocks.executeCommand).toHaveBeenCalledWith(
+      "workbench.action.reloadWindow",
+    );
 
     chat.dispose();
   });

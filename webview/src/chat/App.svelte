@@ -11,6 +11,7 @@
     LoadableModalKind,
     McpServer,
     MessagePart,
+    ModalErrorAction,
     NoticeAction,
     PermissionOption,
     PermissionRuleBucket,
@@ -108,6 +109,7 @@
   let activeModal = $state<BuiltinModalKind | null>(null);
   let modalLoading = $state(false);
   let modalError = $state<string | null>(null);
+  let modalErrorAction = $state<ModalErrorAction | null>(null);
   let permissionsData = $state<PermissionsConfig | null>(null);
   let mcpData = $state<{ servers: McpServer[]; configPath: string } | null>(null);
   let pluginsData = $state<PluginEntry[] | null>(null);
@@ -334,7 +336,7 @@
         }
         if (activeModal === data.kind) {
           modalLoading = false;
-          modalError = null;
+          clearModalError();
         }
         break;
       }
@@ -342,6 +344,7 @@
         if (activeModal === msg.kind) {
           modalLoading = false;
           modalError = msg.message;
+          modalErrorAction = msg.action ?? null;
         }
         break;
       case "imageResolved":
@@ -902,9 +905,14 @@
     return kind !== "models" && kind !== "help";
   }
 
+  function clearModalError(): void {
+    modalError = null;
+    modalErrorAction = null;
+  }
+
   function requestModalLoad(kind: LoadableModalKind): void {
     modalLoading = true;
-    modalError = null;
+    clearModalError();
     vscode.postMessage({ type: "loadModal", kind });
   }
 
@@ -917,12 +925,12 @@
     if (target === "new") {
       activeModal = null;
       modalLoading = false;
-      modalError = null;
+      clearModalError();
       vscode.postMessage({ type: "newSession" });
       return;
     }
     activeModal = target;
-    modalError = null;
+    clearModalError();
     if (isLoadableModal(target)) {
       requestModalLoad(target);
     } else {
@@ -933,7 +941,7 @@
   function closeModal(): void {
     activeModal = null;
     modalLoading = false;
-    modalError = null;
+    clearModalError();
     focusTick += 1;
   }
 
@@ -1018,19 +1026,23 @@
     vscode.postMessage({ type: "openVsCodeSettings" });
   }
 
+  function handleReloadWindow(): void {
+    vscode.postMessage({ type: "reloadWindow" });
+  }
+
   function handleRestartServer(): void {
     vscode.postMessage({ type: "restartServer" });
   }
 
   function handleStartRemote(name?: string, sessionOnly?: boolean): void {
     modalLoading = true;
-    modalError = null;
+    clearModalError();
     vscode.postMessage({ type: "startRemote", name, sessionOnly });
   }
 
   function handleStopRemote(): void {
     modalLoading = true;
-    modalError = null;
+    clearModalError();
     vscode.postMessage({ type: "stopRemote" });
   }
 
@@ -1475,6 +1487,7 @@
       kind={activeModal}
       loading={modalLoading}
       error={modalError}
+      errorAction={modalErrorAction}
       modes={chat.modes}
       currentModeId={chat.currentModeId}
       configOptions={chat.configOptions}
@@ -1491,6 +1504,7 @@
       onOpenBuiltin={openBuiltinCommand}
       onOpenFile={handleOpenFile}
       onOpenVsCodeSettings={handleOpenVsCodeSettings}
+      onReloadWindow={handleReloadWindow}
       onRestartServer={handleRestartServer}
       onStartRemote={handleStartRemote}
       onStopRemote={handleStopRemote}

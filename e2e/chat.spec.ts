@@ -2290,4 +2290,98 @@ test.describe("Chat webview", () => {
 
     errors.assertClean();
   });
+
+  test("rolls back Settings pill and offers Reload window when updateSetting fails", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState(),
+    });
+    await clearPosted(page);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.click();
+    await input.fill("/settings");
+    await input.press("Enter");
+
+    const dialog = page.getByRole("dialog", { name: "Settings" });
+    await expect(dialog).toBeVisible();
+
+    const persistedSettings = {
+      defaultMode: "auto",
+      queueBehavior: "queue" as const,
+      maskSensitiveData: false,
+      useProxy: false,
+      proxyEnvPath: "",
+      binaryPath: "agy",
+    };
+
+    await sendHostMessage(page, {
+      type: "modalData",
+      data: {
+        kind: "settings",
+        settings: persistedSettings,
+        settingsPath: "/Users/alice/.gemini/antigravity/settings.json",
+        mcpConfigPath: "/Users/alice/.gemini/antigravity/mcp_config.json",
+      },
+    });
+
+    const queueBtn = dialog.getByRole("button", { name: "Queue", exact: true });
+    const immediateBtn = dialog.getByRole("button", {
+      name: "Send immediately",
+      exact: true,
+    });
+    await expect(queueBtn).toHaveClass(/active/);
+    await expect(immediateBtn).not.toHaveClass(/active/);
+
+    await clearPosted(page);
+    await immediateBtn.click();
+    await expect(immediateBtn).toHaveClass(/active/);
+    await expect(queueBtn).not.toHaveClass(/active/);
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "updateSetting", key: "queueBehavior", value: "interrupt" },
+    ]);
+
+    await sendHostMessage(page, {
+      type: "modalData",
+      data: {
+        kind: "settings",
+        settings: persistedSettings,
+        settingsPath: "/Users/alice/.gemini/antigravity/settings.json",
+        mcpConfigPath: "/Users/alice/.gemini/antigravity/mcp_config.json",
+      },
+    });
+    await sendHostMessage(page, {
+      type: "modalError",
+      kind: "settings",
+      message:
+        "Reload the VS Code window to register this setting after updating Agy Code.",
+      action: "reloadWindow",
+    });
+
+    await expect(queueBtn).toHaveClass(/active/);
+    await expect(immediateBtn).not.toHaveClass(/active/);
+
+    const alert = dialog.getByRole("alert");
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText(
+      "Reload the VS Code window to register this setting after updating Agy Code."
+    );
+    const reloadBtn = alert.getByRole("button", {
+      name: "Reload window",
+      exact: true,
+    });
+    await expect(reloadBtn).toBeVisible();
+
+    await clearPosted(page);
+    await reloadBtn.click();
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "reloadWindow" },
+    ]);
+
+    errors.assertClean();
+  });
 });

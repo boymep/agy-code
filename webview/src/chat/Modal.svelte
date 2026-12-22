@@ -5,6 +5,7 @@
     ConfigOption,
     ExtensionSettings,
     McpServer,
+    ModalErrorAction,
     ModeOption,
     PermissionRuleBucket,
     PermissionsConfig,
@@ -20,6 +21,7 @@
     kind: BuiltinModalKind;
     loading: boolean;
     error: string | null;
+    errorAction: ModalErrorAction | null;
     modes: ModeOption[];
     currentModeId: string;
     configOptions: ConfigOption[];
@@ -40,6 +42,7 @@
     onOpenBuiltin: (name: string) => void;
     onOpenFile: (path: string) => void;
     onOpenVsCodeSettings: () => void;
+    onReloadWindow: () => void;
     onRestartServer: () => void;
     onStartRemote: (name?: string, sessionOnly?: boolean) => void;
     onStopRemote: () => void;
@@ -114,6 +117,7 @@
     kind,
     loading,
     error,
+    errorAction,
     modes,
     currentModeId,
     configOptions,
@@ -130,6 +134,7 @@
     onOpenBuiltin,
     onOpenFile,
     onOpenVsCodeSettings,
+    onReloadWindow,
     onRestartServer,
     onStartRemote,
     onStopRemote,
@@ -443,7 +448,18 @@
 
     <div class="modal-body">
       {#if error}
-        <div class="modal-error" role="alert">{error}</div>
+        <div class="modal-error" role="alert">
+          <span class="modal-error-text">{error}</span>
+          {#if errorAction === "reloadWindow"}
+            <button
+              type="button"
+              class="btn modal-error-btn"
+              onclick={onReloadWindow}
+            >
+              Reload window
+            </button>
+          {/if}
+        </div>
       {/if}
 
       {#if kind === "permissions"}
@@ -1361,6 +1377,11 @@
   }
 
   .modal-error {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
     padding: 7px 10px;
     border-radius: var(--agy-r-md);
     border: 1px solid color-mix(in srgb, var(--agy-danger) 35%, transparent);
@@ -1368,6 +1389,18 @@
     color: var(--agy-danger);
     font-size: 12px;
     word-break: break-word;
+  }
+
+  .modal-error-text {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+
+  .modal-error-btn {
+    flex-shrink: 0;
+    height: 24px;
+    padding: 0 8px;
+    font-size: 11.5px;
   }
 
   .modal-foot {

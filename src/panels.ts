@@ -15,6 +15,7 @@ import {
 import type {
   ExtensionSettings,
   McpServer,
+  ModalErrorAction,
   PermissionRuleBucket,
   PermissionsConfig,
   PluginEntry,
@@ -396,6 +397,23 @@ export async function updateExtensionSetting(
   const cfg = vscode.workspace.getConfiguration("agyCode");
   await cfg.update(key, value, vscode.ConfigurationTarget.Global);
   return readExtensionSettings();
+}
+
+const UNREGISTERED_CONFIG_RE = /not a registered configuration/i;
+
+export function formatSettingUpdateError(err: unknown): {
+  message: string;
+  action?: ModalErrorAction;
+} {
+  const message = err instanceof Error ? err.message : String(err);
+  if (UNREGISTERED_CONFIG_RE.test(message)) {
+    return {
+      message:
+        "Reload the VS Code window to register this setting after updating Agy Code.",
+      action: "reloadWindow",
+    };
+  }
+  return { message };
 }
 
 function extractHttpsUrl(raw: string): string | undefined {

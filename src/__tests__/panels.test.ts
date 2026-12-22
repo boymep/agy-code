@@ -8,6 +8,7 @@ vi.mock("vscode", () => ({}));
 import {
   REMOTE_DASHBOARD_URL,
   addPermissionRule,
+  formatSettingUpdateError,
   parseMcpListOutput,
   parsePluginListOutput,
   parseRemoteControlOutput,
@@ -486,6 +487,31 @@ describe("parseRemoteControlOutput", () => {
       instanceName: "Dani",
       dashboardUrl: "https://antigravity.google.com",
       rawOutput: raw,
+    });
+  });
+});
+
+describe("formatSettingUpdateError", () => {
+  it("returns a friendly reload message and action for unregistered configuration errors", () => {
+    const err = new Error(
+      "Unable to write to User Settings because agyCode.queueBehavior is not a registered configuration.",
+    );
+    expect(formatSettingUpdateError(err)).toEqual({
+      message:
+        "Reload the VS Code window to register this setting after updating Agy Code.",
+      action: "reloadWindow",
+    });
+  });
+
+  it("preserves generic Error messages without an action", () => {
+    expect(formatSettingUpdateError(new Error("Permission denied"))).toEqual({
+      message: "Permission denied",
+    });
+  });
+
+  it("stringifies non-Error throws without an action", () => {
+    expect(formatSettingUpdateError("Disk full")).toEqual({
+      message: "Disk full",
     });
   });
 });

@@ -23,6 +23,7 @@ import {
   DEFAULT_SETTINGS_PATH,
   addMcpServer,
   addPermissionRule,
+  formatSettingUpdateError,
   getRemoteControlStatus,
   listMcpServers,
   listPlugins,
@@ -2115,18 +2116,38 @@ export class ChatController implements vscode.Disposable {
         }));
         return;
       case "updateSetting":
-        await this.runModalTask(tab, "settings", async () => {
+        try {
           const settings = await updateExtensionSetting(msg.key, msg.value);
           if (msg.key === "queueBehavior") {
             this.syncQueueBehavior(settings.queueBehavior);
           }
-          return {
+          this.post(tab, {
+            type: "modalData",
+            data: {
+              kind: "settings",
+              settings,
+              settingsPath: DEFAULT_SETTINGS_PATH,
+              mcpConfigPath: DEFAULT_MCP_CONFIG_PATH,
+            },
+          });
+        } catch (err) {
+          this.post(tab, {
+            type: "modalData",
+            data: {
+              kind: "settings",
+              settings: readExtensionSettings(),
+              settingsPath: DEFAULT_SETTINGS_PATH,
+              mcpConfigPath: DEFAULT_MCP_CONFIG_PATH,
+            },
+          });
+          const { message, action } = formatSettingUpdateError(err);
+          this.post(tab, {
+            type: "modalError",
             kind: "settings",
-            settings,
-            settingsPath: DEFAULT_SETTINGS_PATH,
-            mcpConfigPath: DEFAULT_MCP_CONFIG_PATH,
-          };
-        });
+            message,
+            ...(action ? { action } : {}),
+          });
+        }
         return;
       case "startRemote":
         await this.runModalTask(tab, "remote", async () => {
@@ -2156,6 +2177,9 @@ export class ChatController implements vscode.Disposable {
           "workbench.action.openSettings",
           "@ext:boymep.agy-code",
         );
+        return;
+      case "reloadWindow":
+        void vscode.commands.executeCommand("workbench.action.reloadWindow");
         return;
       case "restartServer":
         try {

@@ -268,7 +268,12 @@ export type HostToChatMessage =
     }
   | { type: "turnDone"; messageId?: string; stopReason?: string }
   | { type: "modalData"; data: ModalData }
-  | { type: "modalError"; kind: BuiltinModalKind; message: string }
+  | {
+      type: "modalError";
+      kind: BuiltinModalKind;
+      message: string;
+      action?: ModalErrorAction;
+    }
   | { type: "imageResolved"; src: string; dataUrl?: string; error?: string }
   | { type: "clipboardText"; text: string }
   | { type: "imageCopied"; ok: boolean; error?: string };
@@ -282,6 +287,8 @@ export type BuiltinModalKind =
   | "settings"
   | "remote"
   | "help";
+
+export type ModalErrorAction = "reloadWindow";
 
 export type LoadableModalKind = Exclude<BuiltinModalKind, "models" | "help">;
 
@@ -405,6 +412,7 @@ export type ChatToHostMessage =
       value: string | boolean;
     }
   | { type: "openVsCodeSettings" }
+  | { type: "reloadWindow" }
   | { type: "restartServer" }
   | { type: "resolveImage"; src: string }
   | { type: "startRemote"; name?: string; sessionOnly?: boolean }

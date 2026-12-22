@@ -355,6 +355,7 @@ export type ChatToHostMessage =
       text: string;
       attachments: Attachment[];
       selection?: SelectionContext;
+      clientId?: string;
     }
   | { type: "cancel" }
   | { type: "setConfig"; configId: string; value: string }

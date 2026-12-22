@@ -300,6 +300,7 @@ export class AcpClient {
   private startPromise?: Promise<void>;
   private status: ServerStatus = "idle";
   private nextId = 1;
+  private generation = 0;
   private buffer = "";
   private stopping = false;
   private readonly pending = new Map<number, PendingRequest>();
@@ -345,16 +346,20 @@ export class AcpClient {
     if (this.startPromise) {
       return this.startPromise;
     }
-    this.startPromise = this.startInternal();
+    const promise = this.startInternal();
+    this.startPromise = promise;
     try {
-      await this.startPromise;
+      await promise;
     } finally {
-      this.startPromise = undefined;
+      if (this.startPromise === promise) {
+        this.startPromise = undefined;
+      }
     }
   }
 
   async restart(): Promise<void> {
     this.stop(false);
+    this.startPromise = undefined;
     await this.ensureStarted();
   }
 
@@ -466,6 +471,7 @@ export class AcpClient {
   }
 
   private async startInternal(): Promise<void> {
+    const gen = this.generation;
     this.stopping = false;
     this.setStatus("starting");
 
@@ -475,9 +481,17 @@ export class AcpClient {
         ? this.options.createTransport()
         : this.spawnTransport();
     } catch (err) {
+      if (this.generation !== gen || this.stopping) {
+        throw err;
+      }
       const message = err instanceof Error ? err.message : String(err);
       this.setStatus("error", message);
       throw err;
+    }
+
+    if (this.generation !== gen || this.stopping) {
+      transport.close();
+      return;
     }
 
     this.transport = transport;
@@ -485,6 +499,9 @@ export class AcpClient {
 
     transport.input.setEncoding("utf8");
     transport.input.on("data", (chunk: string | Buffer) => {
+      if (this.transport !== transport) {
+        return;
+      }
       this.onData(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
     });
 
@@ -520,8 +537,16 @@ export class AcpClient {
           elicitation: { form: {} },
         },
       });
+      if (this.generation !== gen || this.stopping || this.transport !== transport) {
+        transport.close();
+        return;
+      }
       this.setStatus("ready");
     } catch (err) {
+      if (this.generation !== gen || this.stopping || this.transport !== transport) {
+        transport.close();
+        throw err;
+      }
       const message = err instanceof Error ? err.message : String(err);
       this.stop(true, message);
       throw err;
@@ -542,16 +567,7 @@ export class AcpClient {
       shell: needsWindowsShell(binary),
     });
 
-    child.on("error", (err) => {
-      const message = formatSpawnError(err, binary);
-      this.options.log?.(`ACP spawn error: ${message}`);
-      this.cleanupTransport(new Error(message));
-      if (!this.stopping) {
-        this.setStatus("error", message);
-      }
-    });
-
-    return {
+    const transport: AcpTransport = {
       input: child.stdout,
       output: child.stdin,
       stderr: child.stderr,
@@ -564,10 +580,26 @@ export class AcpClient {
         }
       },
     };
+
+    child.on("error", (err) => {
+      if (this.transport !== transport) {
+        return;
+      }
+      const message = formatSpawnError(err, binary);
+      this.options.log?.(`ACP spawn error: ${message}`);
+      this.cleanupTransport(new Error(message));
+      if (!this.stopping) {
+        this.setStatus("error", message);
+      }
+    });
+
+    return transport;
   }
 
   private stop(isError: boolean, errorMessage?: string): void {
+    this.generation += 1;
     this.stopping = true;
+    this.startPromise = undefined;
     const transport = this.transport;
     this.cleanupTransport(new Error(errorMessage ?? "ACP client stopped"));
     transport?.close();
@@ -621,10 +653,17 @@ export class AcpClient {
   }
 
   private writeMessage(message: JsonRpcMessage): void {
-    if (!this.transport) {
+    this.writeMessageTo(this.transport, message);
+  }
+
+  private writeMessageTo(
+    transport: AcpTransport | undefined,
+    message: JsonRpcMessage,
+  ): void {
+    if (!transport || this.transport !== transport) {
       return;
     }
-    this.transport.output.write(`${JSON.stringify(message)}\n`);
+    transport.output.write(`${JSON.stringify(message)}\n`);
   }
 
   private onData(chunk: string): void {
@@ -733,6 +772,7 @@ export class AcpClient {
     id: string | number,
     params: Record<string, unknown>,
   ): Promise<void> {
+    const transport = this.transport;
     const sessionId = asString(params.sessionId) ?? "";
     const toolCall =
       params.toolCall && typeof params.toolCall === "object"
@@ -757,7 +797,7 @@ export class AcpClient {
     }
 
     if (this.permissionListeners.size === 0) {
-      this.writeMessage({
+      this.writeMessageTo(transport, {
         jsonrpc: "2.0",
         id,
         result: { outcome: { outcome: "cancelled" } },
@@ -767,13 +807,18 @@ export class AcpClient {
 
     let settled = false;
     const outcome = await new Promise<PermissionOutcome>((resolve) => {
+      const cancelOnClose = () => {
+        finish({ outcome: "cancelled" });
+      };
       const finish = (value: PermissionOutcome) => {
         if (settled) {
           return;
         }
         settled = true;
+        this.pendingServerCancels.delete(cancelOnClose);
         resolve(value);
       };
+      this.pendingServerCancels.add(cancelOnClose);
       const request: AcpPermissionRequest = {
         requestId: String(id),
         sessionId,
@@ -792,7 +837,10 @@ export class AcpClient {
       }
     });
 
-    this.writeMessage({
+    if (!transport || this.transport !== transport) {
+      return;
+    }
+    this.writeMessageTo(transport, {
       jsonrpc: "2.0",
       id,
       result: { outcome },
@@ -803,9 +851,10 @@ export class AcpClient {
     id: string | number,
     params: Record<string, unknown>,
   ): Promise<void> {
+    const transport = this.transport;
     const mode = asString(params.mode) ?? "form";
     if (mode !== "form") {
-      this.writeMessage({
+      this.writeMessageTo(transport, {
         jsonrpc: "2.0",
         id,
         error: {
@@ -817,7 +866,7 @@ export class AcpClient {
     }
 
     if (this.elicitationListeners.size === 0) {
-      this.writeMessage({
+      this.writeMessageTo(transport, {
         jsonrpc: "2.0",
         id,
         result: { action: "cancel" },
@@ -858,7 +907,10 @@ export class AcpClient {
       }
     });
 
-    this.writeMessage({
+    if (!transport || this.transport !== transport) {
+      return;
+    }
+    this.writeMessageTo(transport, {
       jsonrpc: "2.0",
       id,
       result: formatElicitationResult(outcome),
@@ -869,9 +921,10 @@ export class AcpClient {
     id: string | number,
     params: Record<string, unknown>,
   ): Promise<void> {
+    const transport = this.transport;
     const filePath = asString(params.path);
     if (!filePath) {
-      this.writeMessage({
+      this.writeMessageTo(transport, {
         jsonrpc: "2.0",
         id,
         error: { code: -32602, message: "Missing path parameter" },
@@ -880,6 +933,9 @@ export class AcpClient {
     }
     try {
       let content = await readFile(filePath, "utf8");
+      if (!transport || this.transport !== transport) {
+        return;
+      }
       const line = typeof params.line === "number" ? params.line : undefined;
       const limit = typeof params.limit === "number" ? params.limit : undefined;
       if (line !== undefined || limit !== undefined) {
@@ -891,9 +947,12 @@ export class AcpClient {
       if (this.options.shouldMaskSensitive?.()) {
         content = maskSensitiveText(content).text;
       }
-      this.writeMessage({ jsonrpc: "2.0", id, result: { content } });
+      this.writeMessageTo(transport, { jsonrpc: "2.0", id, result: { content } });
     } catch (err) {
-      this.writeMessage({
+      if (!transport || this.transport !== transport) {
+        return;
+      }
+      this.writeMessageTo(transport, {
         jsonrpc: "2.0",
         id,
         error: {
@@ -908,10 +967,11 @@ export class AcpClient {
     id: string | number,
     params: Record<string, unknown>,
   ): Promise<void> {
+    const transport = this.transport;
     const filePath = asString(params.path);
     const content = asString(params.content);
     if (!filePath || content === undefined) {
-      this.writeMessage({
+      this.writeMessageTo(transport, {
         jsonrpc: "2.0",
         id,
         error: { code: -32602, message: "Missing path or content parameter" },
@@ -921,9 +981,15 @@ export class AcpClient {
     try {
       await mkdir(dirname(filePath), { recursive: true });
       await writeFile(filePath, content, "utf8");
-      this.writeMessage({ jsonrpc: "2.0", id, result: {} });
+      if (!transport || this.transport !== transport) {
+        return;
+      }
+      this.writeMessageTo(transport, { jsonrpc: "2.0", id, result: {} });
     } catch (err) {
-      this.writeMessage({
+      if (!transport || this.transport !== transport) {
+        return;
+      }
+      this.writeMessageTo(transport, {
         jsonrpc: "2.0",
         id,
         error: {

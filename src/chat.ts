@@ -66,8 +66,7 @@ import type {
   LoadableModalKind,
   ModalData,
   NoticeTone,
-  PermissionAutoRule,
-  PermissionOption,
+  PermissionPrompt,
   PersistedWebviewState,
   QueueBehavior,
   QueuedPrompt,
@@ -233,6 +232,13 @@ const MAX_TEXT_FILE_BYTES = 512 * 1024;
 const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_DIFF_ENTRIES = 60;
 const REMOTE_SYNC_INTERVAL_MS = 12_000;
+const CANCEL_DRAIN_TIMEOUT_MS = 10_000;
+const PROMPT_CANCELLING_RE = /the running prompt is being cancelled/i;
+const PROMPT_WAITING_INPUT_RE = /waiting for a permission or question answer/i;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 const IMAGE_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -542,8 +548,7 @@ export interface ChatSidebarBridge {
 
 interface PendingPermissionEntry {
   resolve: (outcome: PermissionOutcome) => void;
-  options: PermissionOption[];
-  alwaysAllowRule?: PermissionAutoRule;
+  prompt: PermissionPrompt;
 }
 
 interface PendingElicitationEntry {
@@ -562,6 +567,9 @@ interface ChatTab {
   initFailed: boolean;
   turnToken: number;
   activeAssistantId?: string;
+  activePrompt?: Promise<void>;
+  cancellingPrompt?: Promise<void>;
+  dispatchLock: Promise<void>;
   lastSyncedUpdatedAt?: string;
   refreshing: boolean;
   refreshBuffer?: ChatMessage[];
@@ -1281,6 +1289,9 @@ export class ChatController implements vscode.Disposable {
       this.tabs.set(created.sessionId, tab);
 
       await this.applyDefaultMode(tab);
+      if (tab.disposed) {
+        return;
+      }
 
       if (this.lastFocusedSessionId === pendingId || tab.panel.active) {
         this.lastFocusedSessionId = created.sessionId;
@@ -1405,11 +1416,18 @@ export class ChatController implements vscode.Disposable {
     }
   }
 
-  private finishStreaming(tab: ChatTab): void {
-    this.finishMessages(tab.state.messages);
+  private finishStreaming(
+    tab: ChatTab,
+    unfinishedToolStatus: "completed" | "failed" = "failed",
+  ): boolean {
+    return this.finishMessages(tab.state.messages, unfinishedToolStatus);
   }
 
-  private finishMessages(messages: ChatMessage[]): void {
+  private finishMessages(
+    messages: ChatMessage[],
+    unfinishedToolStatus: "completed" | "failed" = "failed",
+  ): boolean {
+    let toolsChanged = false;
     for (const msg of messages) {
       if (msg.streaming) {
         msg.streaming = false;
@@ -1417,11 +1435,13 @@ export class ChatController implements vscode.Disposable {
       if (msg.tools) {
         for (const tool of msg.tools) {
           if (tool.status === "pending" || tool.status === "in_progress") {
-            tool.status = "failed";
+            tool.status = unfinishedToolStatus;
+            toolsChanged = true;
           }
         }
       }
     }
+    return toolsChanged;
   }
 
   private setRemoteControlActive(active: boolean): void {
@@ -1595,6 +1615,9 @@ export class ChatController implements vscode.Disposable {
         tab.refreshAssistantId = undefined;
       }
       tab.refreshing = false;
+      if (!tab.disposed && !tab.state.running && tab.state.queued.length > 0) {
+        void this.drainQueue(tab);
+      }
     }
   }
 
@@ -1679,13 +1702,14 @@ export class ChatController implements vscode.Disposable {
 
   private resolvePendingWithAllow(tab: ChatTab): void {
     for (const [requestId, entry] of Array.from(tab.pendingPermissions.entries())) {
-      const option = pickAllowOption(entry.options);
+      const option = pickAllowOption(entry.prompt.options);
       if (!option) {
         continue;
       }
       tab.pendingPermissions.delete(requestId);
       if (tab.state.pendingPermission?.requestId === requestId) {
-        tab.state.pendingPermission = undefined;
+        tab.state.pendingPermission =
+          tab.pendingPermissions.values().next().value?.prompt;
       }
       entry.resolve({ outcome: "selected", optionId: option.optionId });
       this.post(tab, { type: "permissionResolved", requestId });
@@ -1850,6 +1874,7 @@ export class ChatController implements vscode.Disposable {
       persisted,
       initFailed: false,
       turnToken: 0,
+      dispatchLock: Promise.resolve(),
       refreshing: false,
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
@@ -1949,7 +1974,13 @@ export class ChatController implements vscode.Disposable {
         }
         return;
       case "send":
-        await this.handleSend(tab, msg.text, msg.attachments, msg.selection);
+        await this.handleSend(
+          tab,
+          msg.text,
+          msg.attachments,
+          msg.selection,
+          msg.clientId,
+        );
         return;
       case "cancel":
         this.handleCancel(tab);
@@ -2253,17 +2284,21 @@ export class ChatController implements vscode.Disposable {
 
   private handleRemoveQueued(tab: ChatTab, id: string): void {
     const next = tab.state.queued.filter((entry) => entry.id !== id);
-    if (next.length === tab.state.queued.length) {
-      return;
+    if (next.length !== tab.state.queued.length) {
+      tab.state.queued = next;
+      this.syncRecovery(tab);
     }
-    tab.state.queued = next;
-    this.syncRecovery(tab);
     this.post(tab, { type: "state", state: tab.state });
+  }
+
+  private shouldCancelBeforeImmediateSend(tab: ChatTab): boolean {
+    return tab.pendingPermissions.size > 0 || tab.pendingElicitations.size > 0;
   }
 
   private async handleSendQueuedNow(tab: ChatTab, id: string): Promise<void> {
     const idx = tab.state.queued.findIndex((entry) => entry.id === id);
     if (idx < 0) {
+      this.post(tab, { type: "state", state: tab.state });
       return;
     }
     const [entry] = tab.state.queued.splice(idx, 1);
@@ -2281,14 +2316,14 @@ export class ChatController implements vscode.Disposable {
       }
       return;
     }
-    if (tab.state.loading || tab.replayMode) {
+    if (tab.state.loading || tab.replayMode || tab.refreshing) {
       tab.state.queued.unshift(entry);
       this.syncRecovery(tab);
       this.post(tab, { type: "state", state: tab.state });
       return;
     }
     this.clearNoticeActions(tab);
-    if (tab.state.running) {
+    if (tab.state.running && this.shouldCancelBeforeImmediateSend(tab)) {
       this.cancelActiveTurn(tab, false);
     } else {
       this.syncRecovery(tab);
@@ -2302,24 +2337,28 @@ export class ChatController implements vscode.Disposable {
     text: string,
     attachments: Attachment[],
     selection?: SelectionContext,
+    clientId?: string,
   ): Promise<void> {
     this.clearNoticeActions(tab);
     const sessionNotReady =
       tab.replayMode ||
       tab.state.loading ||
+      tab.refreshing ||
       tab.state.sessionId.startsWith("pending-");
     if (
       tab.state.running &&
       !sessionNotReady &&
       readQueueBehavior() === "interrupt"
     ) {
-      this.cancelActiveTurn(tab, false);
+      if (this.shouldCancelBeforeImmediateSend(tab)) {
+        this.cancelActiveTurn(tab, false);
+      }
       await this.runPrompt(tab, text, attachments, selection);
       return;
     }
     if (sessionNotReady || tab.state.running) {
       tab.state.queued.push({
-        id: randomUUID(),
+        id: clientId || randomUUID(),
         text,
         attachments,
         selection,
@@ -2346,6 +2385,7 @@ export class ChatController implements vscode.Disposable {
       tab.state.running ||
       tab.replayMode ||
       tab.state.loading ||
+      tab.refreshing ||
       tab.state.sessionId.startsWith("pending-") ||
       tab.state.queued.length === 0
     ) {
@@ -2357,6 +2397,138 @@ export class ChatController implements vscode.Disposable {
     }
     this.syncRecovery(tab);
     await this.runPrompt(tab, next.text, next.attachments, next.selection);
+  }
+
+  private async withDispatchLock<T>(
+    tab: ChatTab,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = tab.dispatchLock;
+    let release!: () => void;
+    tab.dispatchLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private async waitForPromise(
+    promise: Promise<void>,
+    timeoutMs: number,
+  ): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        promise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private async waitForPendingCancel(tab: ChatTab): Promise<void> {
+    const pending = tab.cancellingPrompt;
+    if (!pending) {
+      return;
+    }
+    await this.waitForPromise(pending, CANCEL_DRAIN_TIMEOUT_MS);
+  }
+
+  private launchTrackedPrompt(
+    tab: ChatTab,
+    blocks: ContentBlock[],
+  ): Promise<{ stopReason?: string }> {
+    const raw = this.acp.prompt(tab.state.sessionId, blocks);
+    const tracked = raw.then(
+      () => undefined,
+      () => undefined,
+    );
+    tab.activePrompt = tracked;
+    void tracked.finally(() => {
+      if (tab.activePrompt === tracked) {
+        tab.activePrompt = undefined;
+      }
+    });
+    return raw;
+  }
+
+  private async awaitPromptWithRetry(
+    tab: ChatTab,
+    token: number,
+    blocks: ContentBlock[],
+    initialRaw: Promise<{ stopReason?: string }>,
+    prevPrompt?: Promise<void>,
+  ): Promise<{ stopReason?: string }> {
+    let currentRaw = initialRaw;
+    let retriedWaitingInput = false;
+    let cancelRetries = 0;
+
+    for (;;) {
+      try {
+        return await currentRaw;
+      } catch (err) {
+        if (tab.disposed || tab.turnToken !== token) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (PROMPT_WAITING_INPUT_RE.test(msg) && !retriedWaitingInput) {
+          retriedWaitingInput = true;
+          this.clearPendingPermissions(tab);
+          this.clearPendingElicitations(tab);
+          if (
+            !tab.cancellingPrompt &&
+            !tab.state.sessionId.startsWith("pending-")
+          ) {
+            if (prevPrompt) {
+              tab.cancellingPrompt = prevPrompt;
+              void prevPrompt.finally(() => {
+                if (tab.cancellingPrompt === prevPrompt) {
+                  tab.cancellingPrompt = undefined;
+                }
+              });
+            }
+            this.acp.cancel(tab.state.sessionId);
+          }
+          if (tab.cancellingPrompt) {
+            await this.waitForPendingCancel(tab);
+          } else if (prevPrompt) {
+            await this.waitForPromise(prevPrompt, CANCEL_DRAIN_TIMEOUT_MS);
+          } else {
+            await sleep(150);
+          }
+          if (tab.disposed || tab.turnToken !== token) {
+            throw err;
+          }
+          currentRaw = this.launchTrackedPrompt(tab, blocks);
+          continue;
+        }
+        if (PROMPT_CANCELLING_RE.test(msg) && cancelRetries < 3) {
+          cancelRetries += 1;
+          if (tab.cancellingPrompt) {
+            await this.waitForPendingCancel(tab);
+          } else if (cancelRetries === 1 && prevPrompt) {
+            await this.waitForPromise(prevPrompt, 500);
+          } else {
+            await sleep(150 * cancelRetries);
+          }
+          if (tab.disposed || tab.turnToken !== token) {
+            throw err;
+          }
+          currentRaw = this.launchTrackedPrompt(tab, blocks);
+          continue;
+        }
+        throw err;
+      }
+    }
   }
 
   private shouldMaskSensitive(): boolean {
@@ -2567,19 +2739,42 @@ export class ChatController implements vscode.Disposable {
     const usageBefore = tab.state.usage?.used;
 
     try {
-      const { blocks, maskedCategories } = await this.buildPromptBlocks(
-        text,
-        attachments,
-        selection,
-        maskSensitive,
-      );
-      if (tab.disposed || tab.turnToken !== token) {
+      const launched = await this.withDispatchLock(tab, async () => {
+        if (tab.disposed || tab.turnToken !== token) {
+          return undefined;
+        }
+        const { blocks, maskedCategories } = await this.buildPromptBlocks(
+          text,
+          attachments,
+          selection,
+          maskSensitive,
+        );
+        if (tab.disposed || tab.turnToken !== token) {
+          return undefined;
+        }
+        userMessage.masked =
+          maskedCategories.length > 0 ? maskedCategories : undefined;
+        this.post(tab, { type: "state", state: tab.state });
+        if (tab.cancellingPrompt) {
+          await this.waitForPendingCancel(tab);
+          if (tab.disposed || tab.turnToken !== token) {
+            return undefined;
+          }
+        }
+        const prevPrompt = tab.activePrompt;
+        const rawPrompt = this.launchTrackedPrompt(tab, blocks);
+        return { blocks, prevPrompt, rawPrompt };
+      });
+      if (!launched || tab.disposed || tab.turnToken !== token) {
         return;
       }
-      userMessage.masked =
-        maskedCategories.length > 0 ? maskedCategories : undefined;
-      this.post(tab, { type: "state", state: tab.state });
-      const res = await this.acp.prompt(tab.state.sessionId, blocks);
+      const res = await this.awaitPromptWithRetry(
+        tab,
+        token,
+        launched.blocks,
+        launched.rawPrompt,
+        launched.prevPrompt,
+      );
       if (tab.disposed || tab.turnToken !== token) {
         return;
       }
@@ -2589,9 +2784,11 @@ export class ChatController implements vscode.Disposable {
           : undefined) ?? assistantMessage;
       assistantMessage.streaming = false;
       finalAssistant.streaming = false;
+      const toolsFinalized = this.finishStreaming(tab, "completed");
       tab.state.running = false;
       tab.activeAssistantId = undefined;
       tab.lastSyncedUpdatedAt = new Date().toISOString();
+      this.clearPendingPermissions(tab);
       this.clearPendingElicitations(tab);
       this.sidebar.setRunning(tab.state.sessionId, false);
       this.sidebar.touchSession(tab.state.sessionId);
@@ -2612,6 +2809,8 @@ export class ChatController implements vscode.Disposable {
           tab.state.messages.splice(idx, 1);
           this.post(tab, { type: "state", state: tab.state });
         }
+      } else if (toolsFinalized) {
+        this.post(tab, { type: "state", state: tab.state });
       }
       this.post(tab, {
         type: "turnDone",
@@ -2629,8 +2828,10 @@ export class ChatController implements vscode.Disposable {
           : undefined) ?? assistantMessage;
       assistantMessage.streaming = false;
       finalAssistant.streaming = false;
+      const toolsFinalized = this.finishStreaming(tab, "failed");
       tab.state.running = false;
       tab.activeAssistantId = undefined;
+      this.clearPendingPermissions(tab);
       this.clearPendingElicitations(tab);
       this.sidebar.setRunning(tab.state.sessionId, false);
       this.syncRecovery(tab);
@@ -2650,28 +2851,44 @@ export class ChatController implements vscode.Disposable {
           this.post(tab, { type: "state", state: tab.state });
         } else {
           tab.state.error = message;
+          if (toolsFinalized) {
+            this.post(tab, { type: "state", state: tab.state });
+          }
         }
         this.post(tab, { type: "error", message });
       }
       this.post(tab, { type: "turnDone", messageId: finalAssistant.id });
-      void this.drainQueue(tab);
     }
   }
 
-  private cancelActiveTurn(tab: ChatTab, appendNotice: boolean): void {
-    tab.turnToken += 1;
+  private clearPendingPermissions(tab: ChatTab): void {
     for (const [requestId, entry] of tab.pendingPermissions) {
       entry.resolve({ outcome: "cancelled" });
       this.post(tab, { type: "permissionResolved", requestId });
     }
     tab.pendingPermissions.clear();
     tab.state.pendingPermission = undefined;
+  }
+
+  private cancelActiveTurn(tab: ChatTab, appendNotice: boolean): void {
+    tab.turnToken += 1;
+    this.clearPendingPermissions(tab);
     this.clearPendingElicitations(tab);
+    if (tab.activePrompt) {
+      const cancelling = tab.activePrompt;
+      tab.activePrompt = undefined;
+      tab.cancellingPrompt = cancelling;
+      void cancelling.finally(() => {
+        if (tab.cancellingPrompt === cancelling) {
+          tab.cancellingPrompt = undefined;
+        }
+      });
+    }
     if (!tab.state.sessionId.startsWith("pending-")) {
       this.acp.cancel(tab.state.sessionId);
     }
     const activeId = tab.activeAssistantId;
-    this.finishStreaming(tab);
+    this.finishStreaming(tab, "failed");
     tab.activeAssistantId = undefined;
     tab.state.running = false;
     this.sidebar.setRunning(tab.state.sessionId, false);
@@ -2700,6 +2917,14 @@ export class ChatController implements vscode.Disposable {
   }
 
   private handleCancel(tab: ChatTab): void {
+    if (
+      !tab.state.running &&
+      !tab.activePrompt &&
+      tab.pendingPermissions.size === 0 &&
+      tab.pendingElicitations.size === 0
+    ) {
+      return;
+    }
     this.cancelActiveTurn(tab, true);
   }
 
@@ -2747,6 +2972,7 @@ export class ChatController implements vscode.Disposable {
         currentModeId: isModeOption ? value : undefined,
       });
     } catch (err) {
+      this.post(tab, { type: "state", state: tab.state });
       this.post(tab, {
         type: "error",
         message: err instanceof Error ? err.message : String(err),
@@ -2776,6 +3002,7 @@ export class ChatController implements vscode.Disposable {
         currentModeId: modeId,
       });
     } catch (err) {
+      this.post(tab, { type: "state", state: tab.state });
       this.post(tab, {
         type: "error",
         message: err instanceof Error ? err.message : String(err),
@@ -2794,12 +3021,15 @@ export class ChatController implements vscode.Disposable {
     if (!entry) {
       return;
     }
+    const token = tab.turnToken;
     tab.pendingPermissions.delete(requestId);
-    if (tab.state.pendingPermission?.requestId === requestId) {
-      tab.state.pendingPermission = undefined;
+    const wasShown = tab.state.pendingPermission?.requestId === requestId;
+    if (wasShown) {
+      tab.state.pendingPermission =
+        tab.pendingPermissions.values().next().value?.prompt;
     }
-    if (alwaysAllow && entry.alwaysAllowRule && !cancelled) {
-      const ruleText = formatPermissionRule(entry.alwaysAllowRule);
+    if (alwaysAllow && entry.prompt.alwaysAllowRule && !cancelled) {
+      const ruleText = formatPermissionRule(entry.prompt.alwaysAllowRule);
       try {
         await addPermissionRule(DEFAULT_SETTINGS_PATH, "allow", ruleText);
       } catch (err) {
@@ -2810,16 +3040,26 @@ export class ChatController implements vscode.Disposable {
         );
       }
     }
-    const chosenId = cancelled
-      ? undefined
-      : (optionId ??
-          (alwaysAllow ? pickAllowOption(entry.options)?.optionId : undefined));
+    const stale = tab.disposed || tab.turnToken !== token;
+    const chosenId =
+      cancelled || stale
+        ? undefined
+        : (optionId ??
+            (alwaysAllow
+              ? pickAllowOption(entry.prompt.options)?.optionId
+              : undefined));
     const outcome: PermissionOutcome =
-      cancelled || !chosenId
+      cancelled || stale || !chosenId
         ? { outcome: "cancelled" }
         : { outcome: "selected", optionId: chosenId };
     entry.resolve(outcome);
     this.post(tab, { type: "permissionResolved", requestId });
+    if (!stale && wasShown && tab.state.pendingPermission) {
+      this.post(tab, {
+        type: "permissionRequest",
+        prompt: tab.state.pendingPermission,
+      });
+    }
   }
 
   private clearPendingElicitations(tab: ChatTab): void {
@@ -2842,8 +3082,10 @@ export class ChatController implements vscode.Disposable {
       return;
     }
     tab.pendingElicitations.delete(requestId);
-    if (tab.state.pendingElicitation?.requestId === requestId) {
-      tab.state.pendingElicitation = undefined;
+    const wasShown = tab.state.pendingElicitation?.requestId === requestId;
+    if (wasShown) {
+      tab.state.pendingElicitation =
+        tab.pendingElicitations.values().next().value?.prompt;
     }
     if (action === "accept") {
       const answers = buildElicitationAnswers(entry.prompt, content);
@@ -2876,6 +3118,12 @@ export class ChatController implements vscode.Disposable {
       entry.resolve({ action });
     }
     this.post(tab, { type: "elicitationResolved", requestId });
+    if (wasShown && tab.state.pendingElicitation) {
+      this.post(tab, {
+        type: "elicitationRequest",
+        prompt: tab.state.pendingElicitation,
+      });
+    }
   }
 
   private async handlePickFiles(tab: ChatTab, imagesOnly: boolean): Promise<void> {
@@ -3233,6 +3481,7 @@ export class ChatController implements vscode.Disposable {
       }
     }
 
+    const token = tab.turnToken;
     let decision: "allow" | "deny" | "ask" = "ask";
     try {
       const config = await readPermissionsConfig(DEFAULT_SETTINGS_PATH);
@@ -3241,7 +3490,7 @@ export class ChatController implements vscode.Disposable {
       decision = "ask";
     }
 
-    if (tab.disposed || !tab.state.running) {
+    if (tab.disposed || !tab.state.running || tab.turnToken !== token) {
       req.resolve({ outcome: "cancelled" });
       return;
     }
@@ -3263,12 +3512,7 @@ export class ChatController implements vscode.Disposable {
       ? undefined
       : deriveAlwaysAllowRule(req.title, req.detail);
 
-    tab.pendingPermissions.set(req.requestId, {
-      resolve: req.resolve,
-      options: req.options,
-      alwaysAllowRule,
-    });
-    tab.state.pendingPermission = {
+    const prompt: PermissionPrompt = {
       requestId: req.requestId,
       sessionId: req.sessionId,
       toolCallId: req.toolCallId,
@@ -3277,9 +3521,14 @@ export class ChatController implements vscode.Disposable {
       options: req.options,
       alwaysAllowRule,
     };
+    tab.pendingPermissions.set(req.requestId, {
+      resolve: req.resolve,
+      prompt,
+    });
+    tab.state.pendingPermission = prompt;
     this.post(tab, {
       type: "permissionRequest",
-      prompt: tab.state.pendingPermission,
+      prompt,
     });
   }
 
@@ -3321,8 +3570,16 @@ export class ChatController implements vscode.Disposable {
     }
 
     const buffering = Boolean(tab.refreshBuffer);
+    const ignoringCancelledTurn =
+      !tab.replayMode &&
+      !buffering &&
+      Boolean(tab.cancellingPrompt) &&
+      !tab.activePrompt;
     switch (kind) {
       case "user_message_chunk": {
+        if (ignoringCancelledTurn) {
+          return;
+        }
         const delta = extractUpdateText(update);
         const images = extractUpdateImages(update);
         if (!delta && images.length === 0) {
@@ -3357,7 +3614,7 @@ export class ChatController implements vscode.Disposable {
         return;
       }
       case "agent_message_chunk": {
-        if (!tab.replayMode && !buffering && !tab.state.running) {
+        if (ignoringCancelledTurn || (!tab.replayMode && !buffering && !tab.state.running)) {
           return;
         }
         const delta = extractUpdateText(update);
@@ -3383,7 +3640,7 @@ export class ChatController implements vscode.Disposable {
         return;
       }
       case "agent_thought_chunk": {
-        if (!tab.replayMode && !buffering && !tab.state.running) {
+        if (ignoringCancelledTurn || (!tab.replayMode && !buffering && !tab.state.running)) {
           return;
         }
         const delta = extractUpdateText(update);
@@ -3400,7 +3657,7 @@ export class ChatController implements vscode.Disposable {
       }
       case "tool_call":
       case "tool_call_update": {
-        if (!tab.replayMode && !buffering && !tab.state.running) {
+        if (ignoringCancelledTurn || (!tab.replayMode && !buffering && !tab.state.running)) {
           return;
         }
         const msg = this.ensureAssistantMessage(tab);

@@ -159,11 +159,14 @@ test.describe("Chat webview", () => {
     await input.press("Enter");
     await expect(input).toHaveValue("");
     const posted = await getPosted<ChatToHostMessage>(page);
-    expect(posted).toContainEqual({
-      type: "send",
-      text: "First line\nSecond line",
-      attachments: [],
-    });
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: "send",
+        text: "First line\nSecond line",
+        attachments: [],
+        clientId: expect.any(String),
+      })
+    );
     await expect(page.locator(".user-text")).toHaveText(
       "First line\nSecond line"
     );
@@ -199,11 +202,14 @@ test.describe("Chat webview", () => {
 
     await input.press("Enter");
     let posted = await getPosted<ChatToHostMessage>(page);
-    expect(posted).toContainEqual({
-      type: "send",
-      text: "Also update tests",
-      attachments: [],
-    });
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: "send",
+        text: "Also update tests",
+        attachments: [],
+        clientId: expect.any(String),
+      })
+    );
     await expect(stopBtn).toBeVisible();
 
     await clearPosted(page);
@@ -338,12 +344,15 @@ test.describe("Chat webview", () => {
     await input.press("Enter");
 
     let posted = await getPosted<ChatToHostMessage>(page);
-    expect(posted).toContainEqual({
-      type: "send",
-      text: "Explain this",
-      attachments: [],
-      selection,
-    });
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: "send",
+        text: "Explain this",
+        attachments: [],
+        selection,
+        clientId: expect.any(String),
+      })
+    );
 
     await clearPosted(page);
     await page.getByRole("button", { name: "Dismiss selection" }).click();
@@ -1619,11 +1628,14 @@ test.describe("Chat webview", () => {
     );
 
     const posted = await getPosted<ChatToHostMessage>(page);
-    expect(posted).toContainEqual({
-      type: "send",
-      text: "Early follow-up",
-      attachments: [],
-    });
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: "send",
+        text: "Early follow-up",
+        attachments: [],
+        clientId: expect.any(String),
+      })
+    );
 
     errors.assertClean();
   });
@@ -2381,6 +2393,193 @@ test.describe("Chat webview", () => {
     expect(await getPosted<ChatToHostMessage>(page)).toEqual([
       { type: "reloadWindow" },
     ]);
+
+    errors.assertClean();
+  });
+
+  test("aligns optimistic queued clientId with Send now before host state arrives", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        running: true,
+        queueBehavior: "queue",
+        messages: [
+          {
+            id: "u-1",
+            role: "user",
+            text: "Initial task",
+            timestamp: Date.now(),
+          },
+          {
+            id: "a-1",
+            role: "assistant",
+            text: "Working on initial task",
+            streaming: true,
+            timestamp: Date.now(),
+          },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.fill("Urgent follow-up");
+    await input.press("Enter");
+
+    const row = page.locator(".queued-row");
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText("Urgent follow-up");
+
+    const postedAfterSend = await getPosted<ChatToHostMessage>(page);
+    const sendMsg = postedAfterSend.find((m) => m.type === "send");
+    expect(sendMsg).toBeDefined();
+    expect(sendMsg?.type === "send" ? sendMsg.clientId : "").toMatch(/^q-/);
+    const clientId = sendMsg && sendMsg.type === "send" ? sendMsg.clientId : "";
+
+    await clearPosted(page);
+    await row.getByRole("button", { name: "Send now" }).click();
+    await expect(row).toHaveCount(0);
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "sendQueuedNow", id: clientId },
+    ]);
+
+    await sendHostMessage(page, {
+      type: "state",
+      state: makeChatState({
+        running: true,
+        queueBehavior: "interrupt",
+        messages: [
+          {
+            id: "u-1",
+            role: "user",
+            text: "Initial task",
+            timestamp: Date.now(),
+          },
+          {
+            id: "a-1",
+            role: "assistant",
+            text: "Partial response",
+            streaming: true,
+            timestamp: Date.now(),
+          },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    await input.fill("Steer now");
+    await input.press("Enter");
+
+    await expect(page.locator(".queued-row")).toHaveCount(0);
+    const msgs = page.locator(".stream .msg");
+    await expect(msgs).toHaveCount(4);
+    await expect(msgs.nth(1).locator(".stream-indicator")).toHaveCount(0);
+    await expect(msgs.nth(2)).toContainText("Steer now");
+    await expect(msgs.nth(3).locator(".stream-indicator")).toBeVisible();
+
+    errors.assertClean();
+  });
+
+  test("shows error banner on non-turn error without stopping active running state", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        running: true,
+        messages: [
+          {
+            id: "u-1",
+            role: "user",
+            text: "Keep streaming",
+            timestamp: Date.now(),
+          },
+          {
+            id: "a-1",
+            role: "assistant",
+            text: "Streaming answer",
+            streaming: true,
+            timestamp: Date.now(),
+          },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    await sendHostMessage(page, {
+      type: "error",
+      message: "Mode switch failed",
+    });
+
+    const banner = page.locator(".error-banner");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("Mode switch failed");
+    await expect(
+      page.getByRole("button", { name: "Stop generation" })
+    ).toBeVisible();
+    await expect(page.locator(".stream-indicator")).toBeVisible();
+
+    errors.assertClean();
+  });
+
+  test("cancels pending elicitation on Escape from focused composer without cancelling the turn", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({ running: true }),
+    });
+    await clearPosted(page);
+
+    await sendHostMessage(page, {
+      type: "elicitationRequest",
+      prompt: {
+        requestId: "elicit-composer-esc",
+        sessionId: "session-1",
+        mode: "form",
+        message: "Choose an option",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            q0: {
+              type: "string",
+              title: "Target",
+              oneOf: [
+                { const: "a", title: "Option A" },
+                { const: "b", title: "Option B" },
+              ],
+            },
+          },
+          required: ["q0"],
+        },
+      },
+    });
+
+    const card = page.locator(".elicit-card");
+    await expect(card).toBeVisible();
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.focus();
+    await input.press("Escape");
+
+    await expect(card).toHaveCount(0);
+    const posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toEqual([
+      {
+        type: "resolveElicitation",
+        requestId: "elicit-composer-esc",
+        action: "cancel",
+      },
+    ]);
+    expect(posted.some((m) => m.type === "cancel")).toBe(false);
 
     errors.assertClean();
   });

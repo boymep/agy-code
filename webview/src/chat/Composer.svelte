@@ -29,6 +29,7 @@
 
   interface Props {
     running: boolean;
+    hasPendingCard?: boolean;
     configOptions: ConfigOption[];
     modes: ModeOption[];
     currentModeId: string;
@@ -119,6 +120,7 @@
 
   let {
     running,
+    hasPendingCard = false,
     configOptions,
     modes,
     currentModeId,
@@ -539,6 +541,9 @@
       if (openMenu) {
         event.preventDefault();
         openMenu = null;
+        return;
+      }
+      if (hasPendingCard) {
         return;
       }
       if (running) {

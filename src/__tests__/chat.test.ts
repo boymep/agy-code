@@ -328,6 +328,7 @@ import type {
   AcpElicitationRequest,
   AcpPermissionRequest,
   AcpSessionUpdateEvent,
+  ContentBlock,
   PermissionOutcome,
 } from "../acp";
 import {
@@ -358,6 +359,8 @@ import type {
   ChatMessage,
   ChatState,
   ElicitationResult,
+  ElicitationSchema,
+  PermissionOption,
   SessionSummary,
 } from "../types";
 
@@ -1471,7 +1474,7 @@ describe("ChatController remote control auto-sync", () => {
     chat.dispose();
   });
 
-  it("discards in-flight quiet refresh when user sends a prompt mid-load", async () => {
+  it("queues prompts sent during quiet refresh and drains them after refresh completes without mixing replay", async () => {
     mocks.getRemoteControlStatus.mockResolvedValue({
       running: true,
       statusText: "Running",
@@ -1500,10 +1503,18 @@ describe("ChatController remote control auto-sync", () => {
         new Promise((resolve) => {
           updateListener?.({
             sessionId: "sess-1",
-            update: { sessionUpdate: "user_message_chunk", content: "Stale" },
+            update: { sessionUpdate: "user_message_chunk", content: "Old" },
           });
-          resolveQuietLoad = () =>
+          resolveQuietLoad = () => {
+            updateListener?.({
+              sessionId: "sess-1",
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: "Synced reply",
+              },
+            });
             resolve({ configOptions: [], modes: [], currentModeId: "" });
+          };
         }),
     );
 
@@ -1530,13 +1541,22 @@ describe("ChatController remote control auto-sync", () => {
     panel.emitMessage({ type: "send", text: "Live prompt", attachments: [] });
     await flushMicrotasks();
 
+    expect(promptMock).not.toHaveBeenCalled();
+    const queuedState = panel.posted.filter(
+      (m) => (m as { type: string }).type === "state",
+    ) as Array<{ state: ChatState }>;
+    expect(queuedState.at(-1)?.state.queued.map((q) => q.text)).toEqual([
+      "Live prompt",
+    ]);
+
+    resolveQuietLoad();
+    await flushMicrotasks();
+
+    expect(promptMock).toHaveBeenCalledTimes(1);
     updateListener?.({
       sessionId: "sess-1",
       update: { sessionUpdate: "agent_message_chunk", content: "Live reply" },
     });
-
-    resolveQuietLoad();
-    await flushMicrotasks();
 
     resolvePrompt();
     await flushMicrotasks();
@@ -1549,8 +1569,10 @@ describe("ChatController remote control auto-sync", () => {
       (m) => (m as { type: string }).type === "state",
     ) as Array<{ state: ChatState }>;
     const lastState = statePosts.at(-1)?.state;
+    expect(lastState?.queued).toEqual([]);
     expect(lastState?.messages.map((m) => m.text)).toEqual([
       "Old",
+      "Synced reply",
       "Live prompt",
       "Live reply",
     ]);
@@ -2341,7 +2363,7 @@ describe("ChatController sendQueuedNow and pending-session recovery", () => {
     mocks.reset();
   });
 
-  it("cancels an active turn and immediately sends the chosen queued prompt", async () => {
+  it("steers an active turn without cancelling and immediately sends the chosen queued prompt", async () => {
     let resolveFirst!: (res: { stopReason: string }) => void;
     let resolveSecond!: (res: { stopReason: string }) => void;
     const promptMock = vi
@@ -2420,14 +2442,14 @@ describe("ChatController sendQueuedNow and pending-session recovery", () => {
     panel.emitMessage({ type: "sendQueuedNow", id: queued[1].id });
     await flushMicrotasks();
 
-    expect(cancelMock).toHaveBeenCalledWith("sess-q");
+    expect(cancelMock).not.toHaveBeenCalled();
     expect(promptMock).toHaveBeenCalledTimes(2);
     expect(promptMock.mock.calls[1]).toEqual([
       "sess-q",
       [{ type: "text", text: "Queued B" }],
     ]);
 
-    resolveFirst({ stopReason: "cancelled" });
+    resolveFirst({ stopReason: "end_turn" });
     await flushMicrotasks();
 
     const statesAfter = panel.posted.filter(
@@ -2721,7 +2743,7 @@ describe("ChatController queueBehavior setting", () => {
     chat.dispose();
   });
 
-  it("cancels active turn and sends immediately when running and queueBehavior is interrupt", async () => {
+  it("steers active turn without cancelling when running and queueBehavior is interrupt", async () => {
     mocks.setConfigValue("queueBehavior", "interrupt");
     const { chat, promptMock, cancelMock, resolveFirst, resolveSecond } =
       makeHarness();
@@ -2742,14 +2764,14 @@ describe("ChatController queueBehavior setting", () => {
     panel.emitMessage({ type: "send", text: "Interrupt now", attachments: [] });
     await flushMicrotasks();
 
-    expect(cancelMock).toHaveBeenCalledWith("sess-qb-1");
+    expect(cancelMock).not.toHaveBeenCalled();
     expect(promptMock).toHaveBeenCalledTimes(2);
     expect(promptMock.mock.calls[1]).toEqual([
       "sess-qb-1",
       [{ type: "text", text: "Interrupt now" }],
     ]);
 
-    resolveFirst({ stopReason: "cancelled" });
+    resolveFirst({ stopReason: "end_turn" });
     await flushMicrotasks();
 
     const states = panel.posted.filter(
@@ -2866,6 +2888,944 @@ describe("ChatController queueBehavior setting", () => {
       "workbench.action.reloadWindow",
     );
 
+    chat.dispose();
+  });
+});
+
+interface SimTurn {
+  id: number;
+  sessionId: string;
+  blocks: ContentBlock[];
+  resolve: (res: { stopReason: string }) => void;
+  reject: (err: Error) => void;
+  settled: boolean;
+  stopReason?: string;
+}
+
+interface SimSession {
+  active?: SimTurn;
+  cancelling?: SimTurn;
+  pendingPermissions: Set<string>;
+  pendingElicitations: Set<string>;
+}
+
+function createStatefulAcpMock() {
+  const updateListeners = new Set<(event: AcpSessionUpdateEvent) => void>();
+  const permissionListeners = new Set<(req: AcpPermissionRequest) => void>();
+  const elicitationListeners = new Set<(req: AcpElicitationRequest) => void>();
+  const sessions = new Map<string, SimSession>();
+  const turns: SimTurn[] = [];
+  let sessionSeq = 0;
+  let turnSeq = 0;
+
+  const ensureSession = (sessionId: string): SimSession => {
+    let sess = sessions.get(sessionId);
+    if (!sess) {
+      sess = {
+        pendingPermissions: new Set(),
+        pendingElicitations: new Set(),
+      };
+      sessions.set(sessionId, sess);
+    }
+    return sess;
+  };
+
+  const promptMock = vi.fn(
+    (sessionId: string, blocks: ContentBlock[]): Promise<{ stopReason: string }> => {
+      const sess = ensureSession(sessionId);
+      if (sess.cancelling && !sess.cancelling.settled) {
+        return Promise.reject(
+          new Error(
+            `Can't add this prompt to session ${sessionId}: the running prompt is being cancelled; wait for it to finish, then send this prompt again (code -32603)`,
+          ),
+        );
+      }
+      if (
+        sess.active &&
+        !sess.active.settled &&
+        (sess.pendingPermissions.size > 0 || sess.pendingElicitations.size > 0)
+      ) {
+        return Promise.reject(
+          new Error(
+            `Can't add this prompt to session ${sessionId}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again (code -32603)`,
+          ),
+        );
+      }
+      if (sess.active && !sess.active.settled) {
+        const previous = sess.active;
+        previous.settled = true;
+        previous.stopReason = "end_turn";
+        previous.resolve({ stopReason: "end_turn" });
+      }
+      return new Promise<{ stopReason: string }>((resolve, reject) => {
+        const turn: SimTurn = {
+          id: ++turnSeq,
+          sessionId,
+          blocks,
+          resolve,
+          reject,
+          settled: false,
+        };
+        sess.active = turn;
+        turns.push(turn);
+      });
+    },
+  );
+
+  const cancelMock = vi.fn((sessionId: string) => {
+    const sess = ensureSession(sessionId);
+    if (sess.active && !sess.active.settled) {
+      sess.cancelling = sess.active;
+      sess.active = undefined;
+    }
+  });
+
+  const setModeMock = vi.fn(async () => undefined);
+  const setConfigOptionMock = vi.fn(async () => []);
+
+  const acp = {
+    onUpdate: (listener: (event: AcpSessionUpdateEvent) => void) => {
+      updateListeners.add(listener);
+      return () => updateListeners.delete(listener);
+    },
+    onPermission: (listener: (req: AcpPermissionRequest) => void) => {
+      permissionListeners.add(listener);
+      return () => permissionListeners.delete(listener);
+    },
+    onElicitation: (listener: (req: AcpElicitationRequest) => void) => {
+      elicitationListeners.add(listener);
+      return () => elicitationListeners.delete(listener);
+    },
+    newSession: vi.fn(async () => ({
+      sessionId: `sim-sess-${++sessionSeq}`,
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "gemini-2.5-pro",
+          options: [
+            { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+            { value: "gemini-2.5-flash", name: "Gemini 2.5 Flash" },
+          ],
+        },
+      ],
+      modes: [
+        { id: "default", name: "Default" },
+        { id: "auto", name: "Auto" },
+      ],
+      currentModeId: "auto",
+    })),
+    listSessions: vi.fn(async () => []),
+    loadSession: vi.fn(async () => ({
+      configOptions: [],
+      modes: [],
+      currentModeId: "",
+    })),
+    prompt: promptMock,
+    setMode: setModeMock,
+    setConfigOption: setConfigOptionMock,
+    cancel: cancelMock,
+  } as unknown as AcpClient;
+
+  return {
+    acp,
+    turns,
+    promptMock,
+    cancelMock,
+    setModeMock,
+    setConfigOptionMock,
+    emitUpdate(sessionId: string, update: Record<string, unknown>) {
+      for (const listener of updateListeners) {
+        listener({ sessionId, update });
+      }
+    },
+    requestPermission(
+      sessionId: string,
+      requestId: string,
+      title: string,
+      options: PermissionOption[] = [
+        { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+        { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+      ],
+      detail?: string,
+    ): Promise<PermissionOutcome> {
+      const sess = ensureSession(sessionId);
+      sess.pendingPermissions.add(requestId);
+      return new Promise<PermissionOutcome>((resolve) => {
+        const req: AcpPermissionRequest = {
+          requestId,
+          sessionId,
+          title,
+          detail,
+          options,
+          resolve: (outcome) => {
+            sess.pendingPermissions.delete(requestId);
+            resolve(outcome);
+          },
+        };
+        for (const listener of permissionListeners) {
+          listener(req);
+        }
+      });
+    },
+    requestElicitation(
+      sessionId: string,
+      requestId: string,
+      message: string,
+      requestedSchema: ElicitationSchema = {
+        type: "object",
+        properties: {
+          q0: {
+            type: "string",
+            title: "Choose?",
+            oneOf: [{ const: "yes", title: "Yes" }],
+          },
+        },
+        required: ["q0"],
+      },
+    ): Promise<ElicitationResult> {
+      const sess = ensureSession(sessionId);
+      sess.pendingElicitations.add(requestId);
+      return new Promise<ElicitationResult>((resolve) => {
+        const req: AcpElicitationRequest = {
+          requestId,
+          sessionId,
+          mode: "form",
+          message,
+          requestedSchema,
+          resolve: (result) => {
+            sess.pendingElicitations.delete(requestId);
+            resolve(result);
+          },
+        };
+        for (const listener of elicitationListeners) {
+          listener(req);
+        }
+      });
+    },
+    settleActive(sessionId: string, stopReason = "end_turn") {
+      const sess = ensureSession(sessionId);
+      const active = sess.active;
+      if (!active || active.settled) {
+        return;
+      }
+      active.settled = true;
+      active.stopReason = stopReason;
+      sess.active = undefined;
+      active.resolve({ stopReason });
+    },
+    rejectActive(sessionId: string, err: Error) {
+      const sess = ensureSession(sessionId);
+      const active = sess.active;
+      if (!active || active.settled) {
+        return;
+      }
+      active.settled = true;
+      sess.active = undefined;
+      active.reject(err);
+    },
+    settleCancel(sessionId: string, stopReason = "cancelled") {
+      const sess = ensureSession(sessionId);
+      const cancelling = sess.cancelling;
+      if (!cancelling || cancelling.settled) {
+        return;
+      }
+      cancelling.settled = true;
+      cancelling.stopReason = stopReason;
+      sess.cancelling = undefined;
+      cancelling.resolve({ stopReason });
+    },
+  };
+}
+
+describe("ChatController ACP protocol, steering, cancel-and-await, permissions, and queue invariants", () => {
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 12; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  const makeSidebar = (): ChatSidebarBridge => ({
+    upsertSession: vi.fn(),
+    markDraft: vi.fn(),
+    discardSession: vi.fn(),
+    updateSessionTitle: vi.fn(),
+    touchSession: vi.fn(),
+    setActiveSession: vi.fn(),
+    setRunning: vi.fn(),
+    getCustomTitle: vi.fn(() => undefined),
+    getSessionUpdatedAt: vi.fn(() => undefined),
+    applyServerSessions: vi.fn(),
+  });
+
+  const latestState = (posted: unknown[]): ChatState => {
+    const states = posted.filter((m) => {
+      const type = (m as { type: string }).type;
+      return type === "state" || type === "init";
+    }) as Array<{ state: ChatState }>;
+    return states.at(-1)!.state;
+  };
+
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  it("steers a normal running turn under queueBehavior interrupt without session/cancel", async () => {
+    mocks.setConfigValue("queueBehavior", "interrupt");
+    const sim = createStatefulAcpMock();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      sim.acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Turn 1", attachments: [] });
+    await flushMicrotasks();
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "Part 1",
+    });
+
+    panel.emitMessage({ type: "send", text: "Steer 2", attachments: [] });
+    await flushMicrotasks();
+
+    expect(sim.cancelMock).not.toHaveBeenCalled();
+    expect(sim.promptMock).toHaveBeenCalledTimes(2);
+    expect(sim.turns[0].settled).toBe(true);
+    expect(sim.turns[0].stopReason).toBe("end_turn");
+
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "Steered reply",
+    });
+    sim.settleActive("sim-sess-1");
+    await flushMicrotasks();
+
+    const errors = panel.posted.filter(
+      (m) => (m as { type: string }).type === "error",
+    );
+    expect(errors).toEqual([]);
+    const state = latestState(panel.posted);
+    expect(state.running).toBe(false);
+    expect(state.messages.map((m) => [m.role, m.text])).toEqual([
+      ["user", "Turn 1"],
+      ["assistant", "Part 1"],
+      ["user", "Steer 2"],
+      ["assistant", "Steered reply"],
+    ]);
+    chat.dispose();
+  });
+
+  it("steers a normal running turn on Send now without session/cancel", async () => {
+    mocks.setConfigValue("queueBehavior", "queue");
+    const sim = createStatefulAcpMock();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      sim.acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Turn 1", attachments: [] });
+    await flushMicrotasks();
+    panel.emitMessage({
+      type: "send",
+      text: "Queued 1",
+      attachments: [],
+      clientId: "cid-1",
+    });
+    panel.emitMessage({
+      type: "send",
+      text: "Queued 2",
+      attachments: [],
+      clientId: "cid-2",
+    });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "sendQueuedNow", id: "cid-2" });
+    await flushMicrotasks();
+
+    expect(sim.cancelMock).not.toHaveBeenCalled();
+    expect(sim.promptMock).toHaveBeenCalledTimes(2);
+    expect(sim.turns[0].settled).toBe(true);
+
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "Reply 2",
+    });
+    sim.settleActive("sim-sess-1");
+    await flushMicrotasks();
+
+    expect(sim.promptMock).toHaveBeenCalledTimes(3);
+    sim.settleActive("sim-sess-1");
+    await flushMicrotasks();
+
+    const errors = panel.posted.filter(
+      (m) => (m as { type: string }).type === "error",
+    );
+    expect(errors).toEqual([]);
+    chat.dispose();
+  });
+
+  it("cancels and awaits settlement before sending when permission is pending under interrupt", async () => {
+    mocks.setConfigValue("queueBehavior", "interrupt");
+    const sim = createStatefulAcpMock();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      sim.acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Turn 1", attachments: [] });
+    await flushMicrotasks();
+
+    const permOutcomePromise = sim.requestPermission(
+      "sim-sess-1",
+      "perm-1",
+      "Run rm",
+    );
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "New direction", attachments: [] });
+    await flushMicrotasks();
+
+    expect(await permOutcomePromise).toEqual({ outcome: "cancelled" });
+    expect(sim.cancelMock).toHaveBeenCalledTimes(1);
+    expect(sim.promptMock).toHaveBeenCalledTimes(1);
+
+    sim.settleCancel("sim-sess-1");
+    await flushMicrotasks();
+
+    expect(sim.promptMock).toHaveBeenCalledTimes(2);
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "Fresh answer",
+    });
+    sim.settleActive("sim-sess-1");
+    await flushMicrotasks();
+
+    const errors = panel.posted.filter(
+      (m) => (m as { type: string }).type === "error",
+    );
+    expect(errors).toEqual([]);
+    expect(latestState(panel.posted).messages.at(-1)?.text).toBe(
+      "Fresh answer",
+    );
+    chat.dispose();
+  });
+
+  it("cancels and awaits settlement before Send now when elicitation is pending", async () => {
+    mocks.setConfigValue("queueBehavior", "queue");
+    const sim = createStatefulAcpMock();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      sim.acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Turn 1", attachments: [] });
+    await flushMicrotasks();
+    panel.emitMessage({
+      type: "send",
+      text: "Send me now",
+      attachments: [],
+      clientId: "cid-elicit",
+    });
+    await flushMicrotasks();
+
+    const elicitPromise = sim.requestElicitation(
+      "sim-sess-1",
+      "elicit-1",
+      "Need answer",
+    );
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "sendQueuedNow", id: "cid-elicit" });
+    await flushMicrotasks();
+
+    expect(await elicitPromise).toEqual({ action: "cancel" });
+    expect(sim.cancelMock).toHaveBeenCalledTimes(1);
+    expect(sim.promptMock).toHaveBeenCalledTimes(1);
+
+    sim.settleCancel("sim-sess-1");
+    await flushMicrotasks();
+
+    expect(sim.promptMock).toHaveBeenCalledTimes(2);
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "Done after elicit cancel",
+    });
+    sim.settleActive("sim-sess-1");
+    await flushMicrotasks();
+
+    const errors = panel.posted.filter(
+      (m) => (m as { type: string }).type === "error",
+    );
+    expect(errors).toEqual([]);
+    expect(latestState(panel.posted).messages.at(-1)?.text).toBe(
+      "Done after elicit cancel",
+    );
+    chat.dispose();
+  });
+
+  it("awaits cancel settlement and drops late Turn 1 chunks when sending immediately after Stop", async () => {
+    const sim = createStatefulAcpMock();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      sim.acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Turn 1", attachments: [] });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "cancel" });
+    await flushMicrotasks();
+    expect(sim.cancelMock).toHaveBeenCalledTimes(1);
+
+    panel.emitMessage({ type: "send", text: "Turn 2", attachments: [] });
+    await flushMicrotasks();
+    expect(sim.promptMock).toHaveBeenCalledTimes(1);
+
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "LATE_TURN_1_LEAK",
+    });
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "agent_thought_chunk",
+      content: "LATE_THOUGHT",
+    });
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "tool_call",
+      toolCallId: "late-tool",
+      title: "Late tool",
+      status: "in_progress",
+    });
+
+    sim.settleCancel("sim-sess-1");
+    await flushMicrotasks();
+
+    expect(sim.promptMock).toHaveBeenCalledTimes(2);
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "Clean Turn 2",
+    });
+    sim.settleActive("sim-sess-1");
+    await flushMicrotasks();
+
+    const errors = panel.posted.filter(
+      (m) => (m as { type: string }).type === "error",
+    );
+    expect(errors).toEqual([]);
+    const state = latestState(panel.posted);
+    const turn2Assistant = state.messages.at(-1)!;
+    expect(turn2Assistant.text).toBe("Clean Turn 2");
+    expect(turn2Assistant.thoughts).toBeUndefined();
+    expect(turn2Assistant.tools).toBeUndefined();
+    chat.dispose();
+  });
+
+  it("ignores duplicate Stop clicks without extra session/cancel or duplicate notice", async () => {
+    const sim = createStatefulAcpMock();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      sim.acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Turn 1", attachments: [] });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "cancel" });
+    panel.emitMessage({ type: "cancel" });
+    await flushMicrotasks();
+
+    expect(sim.cancelMock).toHaveBeenCalledTimes(1);
+    const notices = latestState(panel.posted).messages.filter(
+      (m) => m.role === "notice" && m.text === "Generation stopped",
+    );
+    expect(notices).toHaveLength(1);
+
+    sim.settleCancel("sim-sess-1");
+    await flushMicrotasks();
+    panel.emitMessage({ type: "cancel" });
+    await flushMicrotasks();
+    expect(sim.cancelMock).toHaveBeenCalledTimes(1);
+    chat.dispose();
+  });
+
+  it("preserves queued prompts, clears pendingPermissions, and fails in-progress tools on prompt error, while completing them on success", async () => {
+    const sim = createStatefulAcpMock();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      sim.acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Turn 1", attachments: [] });
+    await flushMicrotasks();
+    panel.emitMessage({ type: "send", text: "Keep queued", attachments: [] });
+    await flushMicrotasks();
+
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "tool_call",
+      toolCallId: "tool-err",
+      title: "Build",
+      status: "in_progress",
+    });
+    const permPromise = sim.requestPermission(
+      "sim-sess-1",
+      "perm-err",
+      "Run build",
+    );
+    await flushMicrotasks();
+
+    sim.rejectActive("sim-sess-1", new Error("Transient server failure"));
+    await flushMicrotasks();
+
+    expect(await permPromise).toEqual({ outcome: "cancelled" });
+    expect(sim.promptMock).toHaveBeenCalledTimes(1);
+    const errState = latestState(panel.posted);
+    expect(errState.queued.map((q) => q.text)).toEqual(["Keep queued"]);
+    expect(errState.pendingPermission).toBeUndefined();
+    expect(errState.messages.at(-1)?.tools?.[0].status).toBe("failed");
+
+    panel.emitMessage({
+      type: "sendQueuedNow",
+      id: errState.queued[0].id,
+    });
+    await flushMicrotasks();
+
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "tool_call",
+      toolCallId: "tool-ok",
+      title: "Lint",
+      status: "in_progress",
+    });
+    sim.settleActive("sim-sess-1");
+    await flushMicrotasks();
+
+    const okState = latestState(panel.posted);
+    expect(okState.messages.at(-1)?.tools?.[0].status).toBe("completed");
+    chat.dispose();
+  });
+
+  it("promotes remaining pending permissions and elicitations and cancels stale permissions after await", async () => {
+    const sim = createStatefulAcpMock();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      sim.acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Turn 1", attachments: [] });
+    await flushMicrotasks();
+
+    const p1 = sim.requestPermission("sim-sess-1", "p-1", "Cmd 1");
+    const p2 = sim.requestPermission("sim-sess-1", "p-2", "Cmd 2");
+    await flushMicrotasks();
+
+    panel.emitMessage({
+      type: "resolvePermission",
+      requestId: "p-2",
+      optionId: "allow_once",
+    });
+    await flushMicrotasks();
+
+    expect(await p2).toEqual({ outcome: "selected", optionId: "allow_once" });
+    const promotedPermEvents = panel.posted.filter(
+      (m) => (m as { type: string }).type === "permissionRequest",
+    ) as Array<{ prompt: { requestId: string } }>;
+    expect(promotedPermEvents.at(-1)?.prompt.requestId).toBe("p-1");
+
+    let resolveRuleSave!: () => void;
+    mocks.addPermissionRule.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRuleSave = () =>
+            resolve({
+              allow: [],
+              ask: [],
+              deny: [],
+              allowNonWorkspaceAccess: false,
+              enableTerminalSandbox: false,
+              settingsPath: "/tmp/settings.json",
+            });
+        }),
+    );
+
+    const pStaleSave = sim.requestPermission(
+      "sim-sess-1",
+      "p-save",
+      "Run shell command",
+      [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }],
+      JSON.stringify({ CommandLine: "git status" }),
+    );
+    await flushMicrotasks();
+
+    panel.emitMessage({
+      type: "resolvePermission",
+      requestId: "p-save",
+      optionId: "allow_once",
+      alwaysAllow: true,
+    });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "cancel" });
+    await flushMicrotasks();
+    resolveRuleSave();
+    await flushMicrotasks();
+
+    expect(await p1).toEqual({ outcome: "cancelled" });
+    expect(await pStaleSave).toEqual({ outcome: "cancelled" });
+    sim.settleCancel("sim-sess-1");
+    await flushMicrotasks();
+
+    let resolveConfigRead!: () => void;
+    mocks.readPermissionsConfig.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveConfigRead = () =>
+            resolve({
+              allow: [],
+              ask: [],
+              deny: [],
+              allowNonWorkspaceAccess: false,
+              enableTerminalSandbox: false,
+              settingsPath: "/tmp/settings.json",
+            });
+        }),
+    );
+
+    panel.emitMessage({ type: "send", text: "Turn 2", attachments: [] });
+    await flushMicrotasks();
+    const pStaleRead = sim.requestPermission("sim-sess-1", "p-read", "Cmd 3");
+    await flushMicrotasks();
+    panel.emitMessage({ type: "cancel" });
+    await flushMicrotasks();
+    resolveConfigRead();
+    await flushMicrotasks();
+    expect(await pStaleRead).toEqual({ outcome: "cancelled" });
+    sim.settleCancel("sim-sess-1");
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Turn 3", attachments: [] });
+    await flushMicrotasks();
+    const e1 = sim.requestElicitation("sim-sess-1", "e-1", "Question 1");
+    const e2 = sim.requestElicitation("sim-sess-1", "e-2", "Question 2");
+    await flushMicrotasks();
+
+    panel.emitMessage({
+      type: "resolveElicitation",
+      requestId: "e-2",
+      action: "decline",
+    });
+    await flushMicrotasks();
+
+    expect(await e2).toEqual({ action: "decline" });
+    const promotedElicitEvents = panel.posted.filter(
+      (m) => (m as { type: string }).type === "elicitationRequest",
+    ) as Array<{ prompt: { requestId: string } }>;
+    expect(promotedElicitEvents.at(-1)?.prompt.requestId).toBe("e-1");
+
+    panel.emitMessage({
+      type: "resolveElicitation",
+      requestId: "e-1",
+      action: "cancel",
+    });
+    await flushMicrotasks();
+    expect(await e1).toEqual({ action: "cancel" });
+    sim.settleActive("sim-sess-1");
+    await flushMicrotasks();
+    chat.dispose();
+  });
+
+  it("uses clientId for queued items and reconciles state on missing queue IDs and config/mode errors", async () => {
+    const sim = createStatefulAcpMock();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      sim.acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Turn 1", attachments: [] });
+    await flushMicrotasks();
+    panel.emitMessage({
+      type: "send",
+      text: "Queued with client id",
+      attachments: [],
+      clientId: "client-q-99",
+    });
+    await flushMicrotasks();
+
+    expect(latestState(panel.posted).queued[0].id).toBe("client-q-99");
+
+    panel.posted.length = 0;
+    panel.emitMessage({ type: "removeQueued", id: "non-existent" });
+    await flushMicrotasks();
+    expect(
+      panel.posted.some((m) => (m as { type: string }).type === "state"),
+    ).toBe(true);
+
+    panel.posted.length = 0;
+    panel.emitMessage({ type: "sendQueuedNow", id: "non-existent" });
+    await flushMicrotasks();
+    expect(
+      panel.posted.some((m) => (m as { type: string }).type === "state"),
+    ).toBe(true);
+
+    sim.setModeMock.mockRejectedValueOnce(new Error("mode failed"));
+    panel.posted.length = 0;
+    panel.emitMessage({ type: "setMode", modeId: "default" });
+    await flushMicrotasks();
+    expect(panel.posted.map((m) => (m as { type: string }).type)).toEqual([
+      "state",
+      "error",
+    ]);
+
+    sim.setConfigOptionMock.mockRejectedValueOnce(new Error("config failed"));
+    panel.posted.length = 0;
+    panel.emitMessage({
+      type: "setConfig",
+      configId: "model",
+      value: "gemini-2.5-flash",
+    });
+    await flushMicrotasks();
+    expect(panel.posted.map((m) => (m as { type: string }).type)).toEqual([
+      "state",
+      "error",
+    ]);
+
+    sim.settleActive("sim-sess-1");
+    await flushMicrotasks();
+    sim.settleActive("sim-sess-1");
+    await flushMicrotasks();
+    chat.dispose();
+  });
+
+  it("recovers from -32603 waiting-for-input and cancelling races via retry fallback", async () => {
+    mocks.setConfigValue("queueBehavior", "interrupt");
+    let resolveTurn1!: (res: { stopReason: string }) => void;
+    let promptCalls = 0;
+    const cancelMock = vi.fn(() => {
+      queueMicrotask(() => resolveTurn1({ stopReason: "cancelled" }));
+    });
+    const promptMock = vi.fn(() => {
+      promptCalls += 1;
+      if (promptCalls === 1) {
+        return new Promise<{ stopReason: string }>((resolve) => {
+          resolveTurn1 = resolve;
+        });
+      }
+      if (promptCalls === 2) {
+        return Promise.reject(
+          new Error(
+            "Can't add this prompt to session sess-fb: the running prompt is waiting for a permission or question answer (code -32603)",
+          ),
+        );
+      }
+      return Promise.resolve({ stopReason: "end_turn" });
+    });
+
+    const acp = {
+      onUpdate: () => () => undefined,
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      newSession: vi.fn(async () => ({
+        sessionId: "sess-fb",
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      })),
+      listSessions: vi.fn(async () => []),
+      loadSession: vi.fn(async () => ({
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      })),
+      prompt: promptMock,
+      setMode: vi.fn(async () => undefined),
+      cancel: cancelMock,
+    } as unknown as AcpClient;
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Turn 1", attachments: [] });
+    await flushMicrotasks();
+    panel.emitMessage({ type: "send", text: "Turn 2", attachments: [] });
+    await flushMicrotasks();
+
+    expect(cancelMock).toHaveBeenCalledWith("sess-fb");
+    expect(promptMock).toHaveBeenCalledTimes(3);
+    const errors = panel.posted.filter(
+      (m) => (m as { type: string }).type === "error",
+    );
+    expect(errors).toEqual([]);
     chat.dispose();
   });
 });

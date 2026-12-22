@@ -125,7 +125,22 @@
   let previewImage = $state<{ src: string; alt: string; filePath?: string } | null>(null);
   let imageCopied = $state(false);
   let imageCopiedTimer: number | null = null;
+  let clientSeq = 0;
   const revealLabel = $derived(chat.revealLabel ?? "Reveal in folder");
+
+  function nextClientId(): string {
+    clientSeq += 1;
+    return `q-${Date.now()}-${clientSeq}`;
+  }
+
+  function hasAssistantContent(msg: ChatMessage): boolean {
+    return (
+      Boolean(msg.text) ||
+      Boolean(msg.thoughts) ||
+      Boolean(msg.tools && msg.tools.length > 0) ||
+      Boolean(msg.images && msg.images.length > 0)
+    );
+  }
 
   function ensureAssistantMessage(messageId: string): ChatMessage {
     const existing = chat.messages.find((m) => m.id === messageId);
@@ -283,12 +298,6 @@
         break;
       case "error":
         errorBanner = msg.message;
-        chat.running = false;
-        for (const m of chat.messages) {
-          if (m.streaming) {
-            m.streaming = false;
-          }
-        }
         break;
       case "fileError":
         fileBanner = {
@@ -451,7 +460,13 @@
       return;
     }
     function handleEsc(event: KeyboardEvent): void {
-      if (event.key !== "Escape" || activeModal || previewImage || contextMenu) {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        activeModal ||
+        previewImage ||
+        contextMenu
+      ) {
         return;
       }
       event.preventDefault();
@@ -581,6 +596,7 @@
   function handleSend(text: string): void {
     const sentAttachments = [...attachments];
     const sentSelection = chat.selection;
+    const clientId = nextClientId();
     errorBanner = null;
 
     try {
@@ -589,6 +605,7 @@
         text,
         attachments: sentAttachments,
         selection: sentSelection,
+        clientId,
       });
     } catch (err) {
       errorBanner = err instanceof Error ? err.message : String(err);
@@ -603,32 +620,52 @@
       );
     }
 
-    if (
+    const shouldQueue =
       !chat.sessionId ||
       chat.sessionId.startsWith("pending-") ||
       chat.loading ||
-      (chat.running && (chat.queueBehavior ?? "queue") === "queue")
-    ) {
+      (chat.running && (chat.queueBehavior ?? "queue") === "queue");
+
+    if (shouldQueue) {
       chat.queued = [
         ...chat.queued,
         {
-          id: `local-queued-${Date.now()}`,
+          id: clientId,
           text,
           attachments: sentAttachments,
           selection: sentSelection,
         },
       ];
     } else {
+      const now = Date.now();
+      const prevMessages: ChatMessage[] = [];
+      for (const m of chat.messages) {
+        if (m.streaming) {
+          if (m.role === "assistant" && !hasAssistantContent(m)) {
+            continue;
+          }
+          prevMessages.push({ ...m, streaming: false });
+        } else {
+          prevMessages.push(m);
+        }
+      }
       userScrolledUp = false;
       chat.messages = [
-        ...chat.messages,
+        ...prevMessages,
         {
-          id: `local-${Date.now()}`,
+          id: `local-${now}-${clientSeq}`,
           role: "user",
           text,
           attachments: sentAttachments.length > 0 ? sentAttachments : undefined,
           selection: sentSelection,
-          timestamp: Date.now(),
+          timestamp: now,
+        },
+        {
+          id: `local-assistant-${now}-${clientSeq}`,
+          role: "assistant",
+          text: "",
+          timestamp: now,
+          streaming: true,
         },
       ];
       chat.running = true;
@@ -1457,6 +1494,7 @@
 
   <Composer
     running={chat.running}
+    hasPendingCard={Boolean(chat.pendingElicitation || chat.pendingPermission)}
     configOptions={chat.configOptions}
     modes={chat.modes}
     currentModeId={chat.currentModeId}

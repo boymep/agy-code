@@ -76,7 +76,7 @@ code --install-extension boymep.agy-code
 | --- | --- | --- | --- |
 | `agyCode.binaryPath` | `string` | `""` | Path to `agy` CLI binary. Leave empty to auto-detect on `PATH` and standard macOS, Linux, and Windows (including WinGet) locations. |
 | `agyCode.defaultMode` | `string` | `"auto"` | Default permission mode for new sessions (`default`, `accept-edits`, `auto`, `plan`, `bypass`). |
-| `agyCode.queueBehavior` | `string` | `"queue"` | Handle messages sent during an active turn: queue (`queue`) or cancel the active turn and send immediately (`interrupt`). |
+| `agyCode.queueBehavior` | `string` | `"queue"` | Handle messages sent during an active turn: queue (`queue`) or steer the active turn immediately (`interrupt`). |
 | `agyCode.maskSensitiveData` | `boolean` | `false` | Mask secrets and personal data before sending prompts or attached files. |
 | `agyCode.useProxy` | `boolean` | `false` | Load proxy environment variables from `agyCode.proxyEnvPath` when starting the ACP server. |
 | `agyCode.proxyEnvPath` | `string` | `""` | Path to an optional proxy `.env` file loaded when starting ACP. |

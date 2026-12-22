@@ -628,4 +628,157 @@ describe("AcpClient", () => {
       }
     }
   });
+
+  it("restarts cleanly during an in-flight ensureStarted without killing the new transport", async () => {
+    const server1 = createMockServer();
+    const server2 = createMockServer();
+    let server1InitId: string | number | undefined;
+    server1.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server1InitId = msg.id;
+      }
+    });
+    server2.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server2.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else if (msg.method === "session/list") {
+        server2.sendToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { sessions: [] },
+        });
+      }
+    });
+
+    const servers = [server1, server2];
+    let index = 0;
+    const client = new AcpClient({
+      createTransport: () => servers[index++].transport,
+    });
+
+    const firstStart = client.ensureStarted();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(server1InitId).toBeDefined();
+
+    const restartPromise = client.restart();
+    const concurrentStart = client.ensureStarted();
+    await expect(firstStart).rejects.toThrow(/stopped/i);
+    await expect(restartPromise).resolves.toBeUndefined();
+    await expect(concurrentStart).resolves.toBeUndefined();
+
+    expect(client.getStatus()).toBe("ready");
+    expect(await client.listSessions("/repo")).toEqual([]);
+    client.dispose();
+  });
+
+  it("drops stale permission, fs/read_text_file, and fs/write_text_file responses after restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-acp-stale-"));
+    tempDirs.push(dir);
+    const readTarget = join(dir, "sample.txt");
+    writeFileSync(readTarget, "hello world", "utf8");
+    const writeTarget = join(dir, "out.txt");
+
+    const server1 = createMockServer();
+    const server2 = createMockServer();
+    const respondInit = (server: MockServer) => {
+      server.onClientMessage((msg) => {
+        if (msg.method === "initialize") {
+          server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+        }
+      });
+    };
+    respondInit(server1);
+    respondInit(server2);
+
+    const servers = [server1, server2];
+    let index = 0;
+    const client = new AcpClient({
+      createTransport: () => servers[index++].transport,
+    });
+
+    let resolvePerm:
+      | ((outcome: { outcome: "selected"; optionId: string }) => void)
+      | undefined;
+    client.onPermission((req) => {
+      resolvePerm = req.resolve;
+    });
+
+    await client.ensureStarted();
+
+    server1.sendToClient({
+      jsonrpc: "2.0",
+      id: "perm-stale",
+      method: "session/request_permission",
+      params: {
+        sessionId: "sess-1",
+        title: "Run command",
+        options: [{ optionId: "allow_once", name: "Allow", kind: "allow_once" }],
+      },
+    });
+    server1.sendToClient({
+      jsonrpc: "2.0",
+      id: "fs-read-stale",
+      method: "fs/read_text_file",
+      params: { path: readTarget },
+    });
+    server1.sendToClient({
+      jsonrpc: "2.0",
+      id: "fs-write-stale",
+      method: "fs/write_text_file",
+      params: { path: writeTarget, content: "written" },
+    });
+
+    await client.restart();
+    resolvePerm?.({ outcome: "selected", optionId: "allow_once" });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    const leaked = server2.received.filter(
+      (m) =>
+        m.id === "perm-stale" ||
+        m.id === "fs-read-stale" ||
+        m.id === "fs-write-stale",
+    );
+    expect(leaked).toEqual([]);
+    client.dispose();
+  });
+
+  it("cancels pending permission handlers on dispose", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const client = new AcpClient({ createTransport: () => server.transport });
+    let capturedResolve:
+      | ((outcome: { outcome: "selected"; optionId: string }) => void)
+      | undefined;
+    client.onPermission((req) => {
+      capturedResolve = req.resolve;
+    });
+
+    await client.ensureStarted();
+    server.sendToClient({
+      jsonrpc: "2.0",
+      id: "perm-pending",
+      method: "session/request_permission",
+      params: {
+        sessionId: "sess-1",
+        title: "Pending permission",
+        options: [{ optionId: "allow_once", name: "Allow", kind: "allow_once" }],
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(capturedResolve).toBeDefined();
+
+    const receivedBefore = server.received.length;
+    client.dispose();
+    expect(() =>
+      capturedResolve?.({ outcome: "selected", optionId: "allow_once" }),
+    ).not.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(server.received.length).toBe(receivedBefore);
+  });
 });

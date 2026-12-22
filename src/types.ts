@@ -198,6 +198,8 @@ export interface SidebarSession {
   archived: boolean;
 }
 
+export type QueueBehavior = "queue" | "interrupt";
+
 export interface QueuedPrompt {
   id: string;
   text: string;
@@ -211,6 +213,7 @@ export interface ChatState {
   cwd: string;
   messages: ChatMessage[];
   queued: QueuedPrompt[];
+  queueBehavior?: QueueBehavior;
   running: boolean;
   loading?: boolean;
   revealLabel?: string;
@@ -266,7 +269,9 @@ export type HostToChatMessage =
   | { type: "turnDone"; messageId?: string; stopReason?: string }
   | { type: "modalData"; data: ModalData }
   | { type: "modalError"; kind: BuiltinModalKind; message: string }
-  | { type: "imageResolved"; src: string; dataUrl?: string; error?: string };
+  | { type: "imageResolved"; src: string; dataUrl?: string; error?: string }
+  | { type: "clipboardText"; text: string }
+  | { type: "imageCopied"; ok: boolean; error?: string };
 
 export type BuiltinModalKind =
   | "permissions"
@@ -308,6 +313,7 @@ export interface PluginEntry {
 
 export interface ExtensionSettings {
   defaultMode: string;
+  queueBehavior: QueueBehavior;
   maskSensitiveData: boolean;
   useProxy: boolean;
   proxyEnvPath: string;
@@ -369,8 +375,11 @@ export type ChatToHostMessage =
   | { type: "openDiff"; diff: ToolDiff }
   | { type: "newSession" }
   | { type: "copyText"; text: string }
+  | { type: "readClipboard" }
+  | { type: "copyImage"; dataUrl?: string; filePath?: string }
   | { type: "dismissSelection" }
   | { type: "removeQueued"; id: string }
+  | { type: "sendQueuedNow"; id: string }
   | { type: "noticeAction"; messageId: string; actionId: "continue" }
   | { type: "loadModal"; kind: LoadableModalKind }
   | { type: "addPermissionRule"; bucket: PermissionRuleBucket; rule: string }
@@ -392,7 +401,7 @@ export type ChatToHostMessage =
   | { type: "togglePlugin"; name: string; enabled: boolean }
   | {
       type: "updateSetting";
-      key: "defaultMode" | "maskSensitiveData" | "useProxy";
+      key: "defaultMode" | "queueBehavior" | "maskSensitiveData" | "useProxy";
       value: string | boolean;
     }
   | { type: "openVsCodeSettings" }

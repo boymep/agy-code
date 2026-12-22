@@ -9,6 +9,7 @@
     PermissionRuleBucket,
     PermissionsConfig,
     PluginEntry,
+    QueueBehavior,
     QuotaGroup,
     RemoteControlStatus,
     SlashCommand,
@@ -62,7 +63,7 @@
     onRemoveMcp: (name: string) => void;
     onTogglePlugin: (name: string, enabled: boolean) => void;
     onUpdateSetting: (
-      key: "defaultMode" | "maskSensitiveData" | "useProxy",
+      key: "defaultMode" | "queueBehavior" | "maskSensitiveData" | "useProxy",
       value: string | boolean
     ) => void;
   }
@@ -84,6 +85,11 @@
     { id: "auto", label: "Auto" },
     { id: "plan", label: "Plan" },
     { id: BYPASS_MODE_ID, label: "Bypass permissions" },
+  ];
+
+  const QUEUE_BEHAVIORS: { id: QueueBehavior; label: string }[] = [
+    { id: "queue", label: "Queue" },
+    { id: "interrupt", label: "Send immediately" },
   ];
 
   const HELP_PANELS: { name: string; desc: string }[] = [
@@ -933,6 +939,24 @@
                   onclick={() => onUpdateSetting("defaultMode", mode.id)}
                 >
                   {mode.label}
+                </button>
+              {/each}
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <span class="section-label">Message while agent is running</span>
+            </div>
+            <div class="pill-group">
+              {#each QUEUE_BEHAVIORS as opt (opt.id)}
+                <button
+                  type="button"
+                  class="seg-pill"
+                  class:active={(ext.queueBehavior ?? "queue") === opt.id}
+                  onclick={() => onUpdateSetting("queueBehavior", opt.id)}
+                >
+                  {opt.label}
                 </button>
               {/each}
             </div>

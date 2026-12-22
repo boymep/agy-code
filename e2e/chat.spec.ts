@@ -1930,4 +1930,364 @@ test.describe("Chat webview", () => {
 
     errors.assertClean();
   });
+
+  test("sends queued message immediately via Send now without overflow at 480px", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await page.setViewportSize({ width: 480, height: 700 });
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        running: true,
+        queued: [
+          {
+            id: "q-1",
+            text: "Very long queued follow-up prompt that should truncate cleanly at narrow 480px viewport width without causing horizontal overflow",
+            attachments: [],
+          },
+          {
+            id: "q-2",
+            text: "Second queued prompt",
+            attachments: [],
+          },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    const rows = page.locator(".queued-row");
+    await expect(rows).toHaveCount(2);
+
+    const overflow = await rows.nth(0).evaluate((el) => ({
+      rowScroll: el.scrollWidth,
+      rowClient: el.clientWidth,
+      docScroll: document.documentElement.scrollWidth,
+      viewport: window.innerWidth,
+    }));
+    expect(overflow.rowScroll).toBeLessThanOrEqual(overflow.rowClient + 1);
+    expect(overflow.docScroll).toBeLessThanOrEqual(overflow.viewport + 1);
+
+    await rows.nth(0).getByRole("button", { name: "Send now" }).click();
+    await expect(rows).toHaveCount(1);
+    await expect(rows.nth(0)).toContainText("Second queued prompt");
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "sendQueuedNow", id: "q-1" },
+    ]);
+
+    errors.assertClean();
+  });
+
+  test("handles keyboard Cut/Copy across Latin and Russian layouts and composer context menu", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+    await clearPosted(page);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.fill("Hello world");
+    await input.evaluate((el: HTMLTextAreaElement) => {
+      el.focus();
+      el.setSelectionRange(6, 11);
+    });
+    await input.press("Control+KeyX");
+    await expect(input).toHaveValue("Hello ");
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "copyText", text: "world" },
+    ]);
+
+    await clearPosted(page);
+    await input.fill("Привет мир");
+    await input.evaluate((el: HTMLTextAreaElement) => {
+      el.focus();
+      el.setSelectionRange(7, 10);
+      el.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ч",
+          code: "KeyX",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    await expect(input).toHaveValue("Привет ");
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "copyText", text: "мир" },
+    ]);
+
+    await clearPosted(page);
+    await input.fill("Alpha Beta");
+    await input.evaluate((el: HTMLTextAreaElement) => {
+      el.focus();
+      el.setSelectionRange(0, 5);
+    });
+    await input.click({ button: "right", position: { x: 10, y: 10 } });
+    const menu = page.locator(".file-menu");
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Cut" }).click();
+    await expect(menu).toHaveCount(0);
+    await expect(input).toHaveValue(" Beta");
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "copyText", text: "Alpha" },
+    ]);
+
+    await clearPosted(page);
+    await input.evaluate((el: HTMLTextAreaElement) => {
+      el.focus();
+      el.setSelectionRange(0, 0);
+      const rect = el.getBoundingClientRect();
+      el.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          clientX: rect.left + 12,
+          clientY: rect.top + 10,
+        })
+      );
+    });
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole("menuitem", { name: "Cut" })).toBeDisabled();
+    await expect(menu.getByRole("menuitem", { name: "Copy" })).toBeDisabled();
+    await menu.getByRole("menuitem", { name: "Paste" }).click();
+    await expect(menu).toHaveCount(0);
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "readClipboard" },
+    ]);
+
+    await sendHostMessage(page, { type: "clipboardText", text: "Gamma" });
+    await expect(input).toHaveValue("Gamma Beta");
+
+    await input.click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Select all" }).click();
+    await expect(menu).toHaveCount(0);
+    const sel = await input.evaluate((el: HTMLTextAreaElement) => ({
+      start: el.selectionStart,
+      end: el.selectionEnd,
+    }));
+    expect(sel).toEqual({ start: 0, end: 10 });
+
+    errors.assertClean();
+  });
+
+  test("opens link, tool location, and selection context menus from messages", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        revealLabel: "Reveal in Finder",
+        messages: [
+          {
+            id: "u-sel",
+            role: "user",
+            text: "Check this snippet",
+            selection: {
+              filePath: "/Users/alice/project/src/main.ts",
+              fileName: "main.ts",
+              startLine: 1,
+              endLine: 4,
+              lineCount: 4,
+              text: "export {}",
+              languageId: "typescript",
+            },
+            timestamp: Date.now(),
+          },
+          {
+            id: "a-links",
+            role: "assistant",
+            text: "Visit [Docs](https://example.com/docs) for details.",
+            tools: [
+              {
+                id: "t-loc",
+                title: "Read index.ts",
+                status: "completed",
+                locations: [{ path: "/Users/alice/project/src/index.ts", line: 9 }],
+              },
+            ],
+            timestamp: Date.now() + 1,
+          },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    const extLink = page.locator('.md a[href="https://example.com/docs"]');
+    const menu = page.locator(".file-menu");
+    await extLink.click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Open link" }).click();
+    await expect(menu).toHaveCount(0);
+
+    await extLink.click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Copy link" }).click();
+    await expect(menu).toHaveCount(0);
+
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "openUrl", url: "https://example.com/docs" },
+      { type: "copyText", text: "https://example.com/docs" },
+    ]);
+
+    await clearPosted(page);
+    await page.locator(".loc-btn").click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Copy path" }).click();
+    await expect(menu).toHaveCount(0);
+
+    await page.locator(".msg-user .sel-chip").click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Copy path" }).click();
+    await expect(menu).toHaveCount(0);
+
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "copyFilePath", path: "/Users/alice/project/src/index.ts" },
+      { type: "copyFilePath", path: "/Users/alice/project/src/main.ts" },
+    ]);
+
+    await clearPosted(page);
+    await page.locator(".msg-user .user-text").evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    });
+    await page.locator(".msg-user .user-text").click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Copy" }).click();
+    await expect(menu).toHaveCount(0);
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "copyText", text: "Check this snippet" },
+    ]);
+
+    errors.assertClean();
+  });
+
+  test("copies images from right-click context menu and Lightbox with Copied feedback", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    const pngBase64 = Buffer.from(ONE_PIXEL_PNG).toString("base64");
+    const pngDataUrl = `data:image/png;base64,${pngBase64}`;
+
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        revealLabel: "Reveal in Finder",
+        messages: [
+          {
+            id: "a-img-copy",
+            role: "assistant",
+            text: "Preview:\n\n![shot](/tmp/shot.png)",
+            timestamp: Date.now(),
+          },
+        ],
+      }),
+    });
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/shot.png",
+      dataUrl: pngDataUrl,
+    });
+    await clearPosted(page);
+
+    const img = page.locator('.md img[data-local-src="/tmp/shot.png"]');
+    const menu = page.locator(".file-menu");
+    await img.click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole("menuitem", { name: "Open in editor" })).toBeVisible();
+    await expect(menu.getByRole("menuitem", { name: "Reveal in Finder" })).toBeVisible();
+    await expect(menu.getByRole("menuitem", { name: "Copy path" })).toBeVisible();
+    await menu.getByRole("menuitem", { name: "Copy image" }).click();
+    await expect(menu).toHaveCount(0);
+
+    await page.waitForFunction(() => {
+      const w = window as unknown as { __posted?: Array<{ type?: string }> };
+      return Boolean(w.__posted?.some((m) => m.type === "copyImage"));
+    });
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "copyImage", dataUrl: pngDataUrl, filePath: "/tmp/shot.png" },
+    ]);
+
+    await clearPosted(page);
+    await img.click();
+    const lightbox = page.locator(".lightbox");
+    await expect(lightbox).toBeVisible();
+    const copyBtn = lightbox.locator(".lightbox-btn");
+    await expect(copyBtn).toHaveText("Copy image");
+    await copyBtn.click();
+
+    await page.waitForFunction(() => {
+      const w = window as unknown as { __posted?: Array<{ type?: string }> };
+      return Boolean(w.__posted?.some((m) => m.type === "copyImage"));
+    });
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "copyImage", dataUrl: pngDataUrl, filePath: "/tmp/shot.png" },
+    ]);
+
+    await sendHostMessage(page, { type: "imageCopied", ok: true });
+    await expect(copyBtn).toHaveText("Copied");
+
+    await page.keyboard.press("Escape");
+    await expect(lightbox).toHaveCount(0);
+
+    errors.assertClean();
+  });
+
+  test("optimistically queues or sends immediately while running based on queueBehavior", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        running: true,
+        queueBehavior: "queue",
+        messages: [
+          { id: "u-1", role: "user", text: "Initial prompt", timestamp: Date.now() },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.fill("Wait your turn");
+    await input.press("Enter");
+
+    await expect(page.locator(".queued-row")).toHaveCount(1);
+    await expect(page.locator(".queued-row")).toContainText("Wait your turn");
+    await expect(page.locator(".msg-user")).toHaveCount(1);
+
+    await sendHostMessage(page, {
+      type: "state",
+      state: makeChatState({
+        running: true,
+        queueBehavior: "interrupt",
+        messages: [
+          { id: "u-1", role: "user", text: "Initial prompt", timestamp: Date.now() },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    await input.fill("Stop and do this now");
+    await input.press("Enter");
+
+    await expect(page.locator(".queued-row")).toHaveCount(0);
+    await expect(page.locator(".msg-user")).toHaveCount(2);
+    await expect(page.locator(".msg-user").nth(1)).toContainText(
+      "Stop and do this now"
+    );
+
+    errors.assertClean();
+  });
 });

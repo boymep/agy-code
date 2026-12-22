@@ -12,6 +12,11 @@ import {
   type ContentBlock,
   type PermissionOutcome,
 } from "./acp";
+import {
+  MAX_CLIPBOARD_PNG_BYTES,
+  copyPngToClipboard,
+  decodePngDataUrl,
+} from "./clipboard";
 import { buildElicitationAnswers, formatElicitationAnswer } from "./elicitation";
 import {
   DEFAULT_MCP_CONFIG_PATH,
@@ -23,6 +28,7 @@ import {
   listPlugins,
   readExtensionSettings,
   readPermissionsConfig,
+  readQueueBehavior,
   removeMcpServer,
   removePermissionRule,
   setPermissionFlag,
@@ -62,6 +68,7 @@ import type {
   PermissionAutoRule,
   PermissionOption,
   PersistedWebviewState,
+  QueueBehavior,
   QueuedPrompt,
   SelectionContext,
   SessionSummary,
@@ -247,7 +254,17 @@ function safeDecodeUri(raw: string): string {
   }
 }
 
-function resolveLocalFileTarget(
+function stripFileUri(clean: string, platform: NodeJS.Platform): string {
+  let stripped = clean.replace(/^file:\/\/(?:localhost)?/i, "");
+  if (stripped === clean) {
+    stripped = clean.replace(/^file:/i, "");
+  } else if (platform === "win32" && stripped && !stripped.startsWith("/")) {
+    stripped = `//${stripped}`;
+  }
+  return safeDecodeUri(stripped);
+}
+
+export function resolveLocalFileTarget(
   raw: string,
   cwd: string,
   homeDir: string = homedir(),
@@ -275,8 +292,7 @@ function resolveLocalFileTarget(
   const pathApi = platform === "win32" ? win32 : posix;
   let candidate: string;
   if (/^file:/i.test(clean)) {
-    const stripped = clean.replace(/^file:\/\/(?:localhost)?/i, "");
-    candidate = normalizeAcpCwd(safeDecodeUri(stripped), platform);
+    candidate = normalizeAcpCwd(stripFileUri(clean, platform), platform);
   } else if (WIN_DRIVE_RE.test(clean)) {
     candidate = normalizeAcpCwd(clean, platform);
   } else if (URI_SCHEME_RE.test(clean)) {
@@ -377,13 +393,7 @@ export function parseDroppedUri(
   let candidate: string;
   if (/^file:/i.test(trimmed)) {
     const clean = trimmed.split(/[?#]/, 1)[0];
-    let stripped = clean.replace(/^file:\/\/(?:localhost)?/i, "");
-    if (stripped === clean) {
-      stripped = clean.replace(/^file:/i, "");
-    } else if (platform === "win32" && stripped && !stripped.startsWith("/")) {
-      stripped = `//${stripped}`;
-    }
-    candidate = normalizeAcpCwd(safeDecodeUri(stripped), platform);
+    candidate = normalizeAcpCwd(stripFileUri(clean, platform), platform);
   } else if (WIN_DRIVE_RE.test(trimmed)) {
     candidate = normalizeAcpCwd(trimmed, platform);
   } else if (URI_SCHEME_RE.test(trimmed)) {
@@ -548,6 +558,7 @@ interface ChatTab {
   shouldFocusComposer: boolean;
   replayMode: boolean;
   persisted: boolean;
+  initFailed: boolean;
   turnToken: number;
   activeAssistantId?: string;
   lastSyncedUpdatedAt?: string;
@@ -1019,6 +1030,11 @@ export class ChatController implements vscode.Disposable {
           void this.syncRemoteTabs();
         }
       }),
+      vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration("agyCode.queueBehavior")) {
+          this.syncQueueBehavior();
+        }
+      }),
     );
 
     this.unsubscribes.push(
@@ -1246,6 +1262,7 @@ export class ChatController implements vscode.Disposable {
   }
 
   private async initNewTab(tab: ChatTab, pendingId: string): Promise<void> {
+    tab.initFailed = false;
     try {
       const created = await this.acp.newSession(tab.state.cwd);
       if (tab.disposed) {
@@ -1256,6 +1273,7 @@ export class ChatController implements vscode.Disposable {
       }
       this.tabs.delete(pendingId);
       tab.state.sessionId = created.sessionId;
+      tab.state.error = undefined;
       tab.state.configOptions = withBypassConfigOptions(created.configOptions);
       tab.state.modes = withBypassMode(created.modes);
       tab.state.currentModeId = created.currentModeId;
@@ -1280,6 +1298,7 @@ export class ChatController implements vscode.Disposable {
       if (tab.disposed) {
         return;
       }
+      tab.initFailed = true;
       const message = err instanceof Error ? err.message : String(err);
       tab.state.error = message;
       this.post(tab, { type: "init", state: tab.state });
@@ -1813,6 +1832,7 @@ export class ChatController implements vscode.Disposable {
         cwd,
         messages: [],
         queued: [],
+        queueBehavior: readQueueBehavior(),
         running: false,
         loading: replayMode,
         revealLabel: getRevealLabel(),
@@ -1827,6 +1847,7 @@ export class ChatController implements vscode.Disposable {
       shouldFocusComposer: false,
       replayMode,
       persisted,
+      initFailed: false,
       turnToken: 0,
       refreshing: false,
       pendingPermissions: new Map(),
@@ -1900,6 +1921,16 @@ export class ChatController implements vscode.Disposable {
     for (const tab of this.tabs.values()) {
       tab.state.selection = selection ?? undefined;
       this.post(tab, { type: "selectionChanged", selection });
+    }
+  }
+
+  private syncQueueBehavior(behavior: QueueBehavior = readQueueBehavior()): void {
+    for (const tab of this.tabs.values()) {
+      if (tab.state.queueBehavior === behavior) {
+        continue;
+      }
+      tab.state.queueBehavior = behavior;
+      this.post(tab, { type: "state", state: tab.state });
     }
   }
 
@@ -1980,12 +2011,28 @@ export class ChatController implements vscode.Disposable {
       case "copyText":
         await vscode.env.clipboard.writeText(msg.text);
         return;
+      case "readClipboard": {
+        let text = "";
+        try {
+          text = await vscode.env.clipboard.readText();
+        } catch {
+          text = "";
+        }
+        this.post(tab, { type: "clipboardText", text });
+        return;
+      }
+      case "copyImage":
+        await this.handleCopyImage(tab, msg.dataUrl, msg.filePath);
+        return;
       case "dismissSelection":
         tab.state.selection = undefined;
         this.post(tab, { type: "selectionChanged", selection: null });
         return;
       case "removeQueued":
         this.handleRemoveQueued(tab, msg.id);
+        return;
+      case "sendQueuedNow":
+        await this.handleSendQueuedNow(tab, msg.id);
         return;
       case "noticeAction":
         if (msg.actionId === "continue") {
@@ -2068,12 +2115,18 @@ export class ChatController implements vscode.Disposable {
         }));
         return;
       case "updateSetting":
-        await this.runModalTask(tab, "settings", async () => ({
-          kind: "settings",
-          settings: await updateExtensionSetting(msg.key, msg.value),
-          settingsPath: DEFAULT_SETTINGS_PATH,
-          mcpConfigPath: DEFAULT_MCP_CONFIG_PATH,
-        }));
+        await this.runModalTask(tab, "settings", async () => {
+          const settings = await updateExtensionSetting(msg.key, msg.value);
+          if (msg.key === "queueBehavior") {
+            this.syncQueueBehavior(settings.queueBehavior);
+          }
+          return {
+            kind: "settings",
+            settings,
+            settingsPath: DEFAULT_SETTINGS_PATH,
+            mcpConfigPath: DEFAULT_MCP_CONFIG_PATH,
+          };
+        });
         return;
       case "startRemote":
         await this.runModalTask(tab, "remote", async () => {
@@ -2184,6 +2237,42 @@ export class ChatController implements vscode.Disposable {
     this.post(tab, { type: "state", state: tab.state });
   }
 
+  private async handleSendQueuedNow(tab: ChatTab, id: string): Promise<void> {
+    const idx = tab.state.queued.findIndex((entry) => entry.id === id);
+    if (idx < 0) {
+      return;
+    }
+    const [entry] = tab.state.queued.splice(idx, 1);
+    if (tab.state.sessionId.startsWith("pending-")) {
+      tab.state.queued.unshift(entry);
+      const retryInit = tab.initFailed;
+      if (retryInit) {
+        tab.initFailed = false;
+        tab.state.error = undefined;
+      }
+      this.syncRecovery(tab);
+      this.post(tab, { type: "state", state: tab.state });
+      if (retryInit) {
+        void this.initNewTab(tab, tab.state.sessionId);
+      }
+      return;
+    }
+    if (tab.state.loading || tab.replayMode) {
+      tab.state.queued.unshift(entry);
+      this.syncRecovery(tab);
+      this.post(tab, { type: "state", state: tab.state });
+      return;
+    }
+    this.clearNoticeActions(tab);
+    if (tab.state.running) {
+      this.cancelActiveTurn(tab, false);
+    } else {
+      this.syncRecovery(tab);
+      this.post(tab, { type: "state", state: tab.state });
+    }
+    await this.runPrompt(tab, entry.text, entry.attachments, entry.selection);
+  }
+
   private async handleSend(
     tab: ChatTab,
     text: string,
@@ -2191,20 +2280,37 @@ export class ChatController implements vscode.Disposable {
     selection?: SelectionContext,
   ): Promise<void> {
     this.clearNoticeActions(tab);
-    if (
-      tab.state.running ||
+    const sessionNotReady =
       tab.replayMode ||
       tab.state.loading ||
-      tab.state.sessionId.startsWith("pending-")
+      tab.state.sessionId.startsWith("pending-");
+    if (
+      tab.state.running &&
+      !sessionNotReady &&
+      readQueueBehavior() === "interrupt"
     ) {
+      this.cancelActiveTurn(tab, false);
+      await this.runPrompt(tab, text, attachments, selection);
+      return;
+    }
+    if (sessionNotReady || tab.state.running) {
       tab.state.queued.push({
         id: randomUUID(),
         text,
         attachments,
         selection,
       });
+      const retryInit =
+        tab.state.sessionId.startsWith("pending-") && tab.initFailed;
+      if (retryInit) {
+        tab.initFailed = false;
+        tab.state.error = undefined;
+      }
       this.syncRecovery(tab);
       this.post(tab, { type: "state", state: tab.state });
+      if (retryInit) {
+        void this.initNewTab(tab, tab.state.sessionId);
+      }
       return;
     }
     await this.runPrompt(tab, text, attachments, selection);
@@ -2528,7 +2634,7 @@ export class ChatController implements vscode.Disposable {
     }
   }
 
-  private handleCancel(tab: ChatTab): void {
+  private cancelActiveTurn(tab: ChatTab, appendNotice: boolean): void {
     tab.turnToken += 1;
     for (const [requestId, entry] of tab.pendingPermissions) {
       entry.resolve({ outcome: "cancelled" });
@@ -2551,13 +2657,15 @@ export class ChatController implements vscode.Disposable {
         tab.state.messages.splice(idx, 1);
       }
     }
-    tab.state.messages.push({
-      id: randomUUID(),
-      role: "notice",
-      tone: "success",
-      text: "Generation stopped",
-      timestamp: Date.now(),
-    });
+    if (appendNotice) {
+      tab.state.messages.push({
+        id: randomUUID(),
+        role: "notice",
+        tone: "success",
+        text: "Generation stopped",
+        timestamp: Date.now(),
+      });
+    }
     this.syncRecovery(tab);
     this.post(tab, {
       type: "turnDone",
@@ -2565,6 +2673,10 @@ export class ChatController implements vscode.Disposable {
       stopReason: "cancelled",
     });
     this.post(tab, { type: "state", state: tab.state });
+  }
+
+  private handleCancel(tab: ChatTab): void {
+    this.cancelActiveTurn(tab, true);
   }
 
   private async handleSetConfig(
@@ -2856,6 +2968,49 @@ export class ChatController implements vscode.Disposable {
         type: "fileError",
         message: "Folders cannot be attached — drop individual files instead",
         path: firstDirPath,
+        canOpenExternal: false,
+        canReveal: false,
+      });
+    }
+  }
+
+  private async handleCopyImage(
+    tab: ChatTab,
+    dataUrl?: string,
+    filePath?: string,
+  ): Promise<void> {
+    try {
+      let buf: Buffer | null = null;
+      if (dataUrl) {
+        buf = decodePngDataUrl(dataUrl);
+        if (!buf) {
+          throw new Error("Invalid or oversized PNG image");
+        }
+      } else if (filePath) {
+        const resolved = resolveLocalImagePath(filePath, tab.state.cwd);
+        if (!resolved || extname(resolved).toLowerCase() !== ".png") {
+          throw new Error("Only local PNG images can be copied");
+        }
+        const info = await stat(resolved);
+        if (!info.isFile()) {
+          throw new Error("Image path is not a file");
+        }
+        if (info.size > MAX_CLIPBOARD_PNG_BYTES) {
+          throw new Error("Image exceeds 15 MB limit");
+        }
+        buf = await readFile(resolved);
+      } else {
+        throw new Error("No image provided");
+      }
+      await copyPngToClipboard(buf);
+      this.post(tab, { type: "imageCopied", ok: true });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      this.post(tab, { type: "imageCopied", ok: false, error });
+      this.post(tab, {
+        type: "fileError",
+        message: `Could not copy image: ${error}`,
+        path: filePath ?? "",
         canOpenExternal: false,
         canReveal: false,
       });

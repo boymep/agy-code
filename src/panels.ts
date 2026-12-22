@@ -18,6 +18,7 @@ import type {
   PermissionRuleBucket,
   PermissionsConfig,
   PluginEntry,
+  QueueBehavior,
   RemoteControlStatus,
 } from "./types";
 
@@ -369,10 +370,18 @@ export async function togglePlugin(
   return listPlugins(output);
 }
 
+export function readQueueBehavior(): QueueBehavior {
+  const value = vscode.workspace
+    .getConfiguration("agyCode")
+    .get<string>("queueBehavior", "queue");
+  return value === "interrupt" ? "interrupt" : "queue";
+}
+
 export function readExtensionSettings(): ExtensionSettings {
   const cfg = vscode.workspace.getConfiguration("agyCode");
   return {
     defaultMode: cfg.get<string>("defaultMode", "auto"),
+    queueBehavior: readQueueBehavior(),
     maskSensitiveData: cfg.get<boolean>("maskSensitiveData", false),
     useProxy: cfg.get<boolean>("useProxy", false),
     proxyEnvPath: cfg.get<string>("proxyEnvPath", ""),
@@ -381,7 +390,7 @@ export function readExtensionSettings(): ExtensionSettings {
 }
 
 export async function updateExtensionSetting(
-  key: "defaultMode" | "maskSensitiveData" | "useProxy",
+  key: "defaultMode" | "queueBehavior" | "maskSensitiveData" | "useProxy",
   value: string | boolean,
 ): Promise<ExtensionSettings> {
   const cfg = vscode.workspace.getConfiguration("agyCode");

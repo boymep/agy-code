@@ -4,6 +4,9 @@ import type * as vscode from "vscode";
 const mocks = vi.hoisted(() => {
   const windowState = { focused: true };
   let windowStateListeners: Array<(state: { focused: boolean }) => void> = [];
+  let configListeners: Array<
+    (event: { affectsConfiguration: (section: string) => boolean }) => void
+  > = [];
   let workspaceFolders: Array<{ uri: { fsPath: string } }> = [
     { uri: { fsPath: "/repo" } },
   ];
@@ -119,6 +122,30 @@ const mocks = vi.hoisted(() => {
     enableTerminalSandbox: false,
     settingsPath: "/tmp/settings.json",
   }));
+  const readQueueBehavior = () =>
+    configValues.queueBehavior === "interrupt" ? "interrupt" : "queue";
+  const updateExtensionSetting = vi.fn(
+    async (key: string, value: string | boolean) => {
+      configValues[key] = value;
+      return {
+        defaultMode:
+          typeof configValues.defaultMode === "string"
+            ? configValues.defaultMode
+            : "auto",
+        queueBehavior: readQueueBehavior(),
+        maskSensitiveData: Boolean(configValues.maskSensitiveData),
+        useProxy: Boolean(configValues.useProxy),
+        proxyEnvPath:
+          typeof configValues.proxyEnvPath === "string"
+            ? configValues.proxyEnvPath
+            : "",
+        binaryPath:
+          typeof configValues.binaryPath === "string"
+            ? configValues.binaryPath
+            : "agy",
+      };
+    },
+  );
 
   return {
     windowState,
@@ -151,10 +178,30 @@ const mocks = vi.hoisted(() => {
         },
       };
     },
+    emitConfigChange(section: string) {
+      const event = {
+        affectsConfiguration: (target: string) =>
+          target === section || section.startsWith(`${target}.`),
+      };
+      for (const listener of configListeners) {
+        listener(event);
+      }
+    },
+    addConfigListener(
+      cb: (event: { affectsConfiguration: (section: string) => boolean }) => void,
+    ) {
+      configListeners.push(cb);
+      return {
+        dispose: () => {
+          configListeners = configListeners.filter((fn) => fn !== cb);
+        },
+      };
+    },
     createPanel,
     reset() {
       windowState.focused = true;
       windowStateListeners = [];
+      configListeners = [];
       workspaceFolders = [{ uri: { fsPath: "/repo" } }];
       configValues = {};
       panels = [];
@@ -189,12 +236,15 @@ const mocks = vi.hoisted(() => {
         enableTerminalSandbox: false,
         settingsPath: "/tmp/settings.json",
       });
+      updateExtensionSetting.mockClear();
     },
     getRemoteControlStatus,
     startRemoteControl,
     stopRemoteControl,
     addPermissionRule,
     readPermissionsConfig,
+    readQueueBehavior,
+    updateExtensionSetting,
   };
 });
 
@@ -217,6 +267,9 @@ vi.mock("vscode", () => ({
     getConfiguration: () => ({
       get: (key: string, fallback?: unknown) => mocks.getConfigValue(key, fallback),
     }),
+    onDidChangeConfiguration: (
+      cb: (event: { affectsConfiguration: (section: string) => boolean }) => void,
+    ) => mocks.addConfigListener(cb),
   },
   window: {
     get state() {
@@ -241,6 +294,7 @@ vi.mock("../panels", () => ({
   listPlugins: vi.fn(),
   readExtensionSettings: vi.fn(),
   readPermissionsConfig: mocks.readPermissionsConfig,
+  readQueueBehavior: () => mocks.readQueueBehavior(),
   removeMcpServer: vi.fn(),
   removePermissionRule: vi.fn(),
   setPermissionFlag: vi.fn(),
@@ -248,7 +302,7 @@ vi.mock("../panels", () => ({
   stopRemoteControl: mocks.stopRemoteControl,
   toggleMcpServer: vi.fn(),
   togglePlugin: vi.fn(),
-  updateExtensionSetting: vi.fn(),
+  updateExtensionSetting: mocks.updateExtensionSetting,
 }));
 
 import type {
@@ -275,6 +329,7 @@ import {
   messagesDigest,
   parseDroppedUri,
   parseSlashCommand,
+  resolveLocalFileTarget,
   resolveLocalImagePath,
   shouldSyncSession,
   type ChatSidebarBridge,
@@ -666,6 +721,37 @@ describe("resolveLocalImagePath", () => {
     expect(resolveLocalImagePath("/tmp/notes.txt", "/repo")).toBeUndefined();
     expect(resolveLocalImagePath("file:///tmp/app.ts", "/repo")).toBeUndefined();
     expect(resolveLocalImagePath("", "/repo")).toBeUndefined();
+  });
+});
+
+describe("resolveLocalFileTarget", () => {
+  it("normalizes Windows UNC file URIs and file:drive paths", () => {
+    expect(
+      resolveLocalFileTarget(
+        "file://server/share/doc.txt",
+        "C:\\repo",
+        "C:\\Users\\alice",
+        "win32",
+      ),
+    ).toEqual({ path: "\\\\server\\share\\doc.txt", line: undefined });
+
+    expect(
+      resolveLocalFileTarget(
+        "file://server/share/doc.txt#L42",
+        "C:\\repo",
+        "C:\\Users\\alice",
+        "win32",
+      ),
+    ).toEqual({ path: "\\\\server\\share\\doc.txt", line: 42 });
+
+    expect(
+      resolveLocalFileTarget(
+        "file:C:\\proj\\a.ts",
+        "C:\\repo",
+        "C:\\Users\\alice",
+        "win32",
+      ),
+    ).toEqual({ path: "C:\\proj\\a.ts", line: undefined });
   });
 });
 
@@ -2221,6 +2307,489 @@ describe("ChatController elicitation answers", () => {
     expect(
       panel.posted.some((m) => (m as { type: string }).type === "state"),
     ).toBe(false);
+
+    chat.dispose();
+  });
+});
+
+describe("ChatController sendQueuedNow and pending-session recovery", () => {
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  it("cancels an active turn and immediately sends the chosen queued prompt", async () => {
+    let resolveFirst!: (res: { stopReason: string }) => void;
+    let resolveSecond!: (res: { stopReason: string }) => void;
+    const promptMock = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ stopReason: string }>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ stopReason: string }>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+    const cancelMock = vi.fn();
+
+    const acp = {
+      onUpdate: () => () => undefined,
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      newSession: vi.fn(async () => ({
+        sessionId: "sess-q",
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      })),
+      listSessions: vi.fn(async () => []),
+      loadSession: vi.fn(async () => ({
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      })),
+      prompt: promptMock,
+      setMode: vi.fn(async () => undefined),
+      cancel: cancelMock,
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    panel.emitMessage({ type: "send", text: "First turn", attachments: [] });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Queued A", attachments: [] });
+    panel.emitMessage({ type: "send", text: "Queued B", attachments: [] });
+    await flushMicrotasks();
+
+    const statesBefore = panel.posted.filter(
+      (m) => (m as { type: string }).type === "state",
+    ) as Array<{ state: ChatState }>;
+    const queued = statesBefore.at(-1)!.state.queued;
+    expect(queued.map((q) => q.text)).toEqual(["Queued A", "Queued B"]);
+
+    panel.emitMessage({ type: "sendQueuedNow", id: queued[1].id });
+    await flushMicrotasks();
+
+    expect(cancelMock).toHaveBeenCalledWith("sess-q");
+    expect(promptMock).toHaveBeenCalledTimes(2);
+    expect(promptMock.mock.calls[1]).toEqual([
+      "sess-q",
+      [{ type: "text", text: "Queued B" }],
+    ]);
+
+    resolveFirst({ stopReason: "cancelled" });
+    await flushMicrotasks();
+
+    const statesAfter = panel.posted.filter(
+      (m) => (m as { type: string }).type === "state",
+    ) as Array<{ state: ChatState }>;
+    const latest = statesAfter.at(-1)!.state;
+    expect(latest.queued.map((q) => q.text)).toEqual(["Queued A"]);
+    expect(latest.messages.some((m) => m.text === "Generation stopped")).toBe(
+      false,
+    );
+
+    resolveSecond({ stopReason: "end_turn" });
+    await flushMicrotasks();
+    chat.dispose();
+  });
+
+  it("sends a queued prompt immediately when the tab is idle", async () => {
+    const promptMock = vi.fn(async () => ({ stopReason: "end_turn" }));
+    const cancelMock = vi.fn();
+
+    const acp = {
+      onUpdate: () => () => undefined,
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      listSessions: vi.fn(async () => []),
+      loadSession: vi.fn(async () => ({
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      })),
+      prompt: promptMock,
+      setMode: vi.fn(async () => undefined),
+      cancel: cancelMock,
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    const workspaceState = makeMemento();
+    const recovery = new RecoveryStore(workspaceState);
+    recovery.save("sess-idle", {
+      running: true,
+      queued: [{ id: "q-idle", text: "Run now", attachments: [] }],
+      updatedAt: 1,
+    });
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+      undefined,
+      undefined,
+      workspaceState,
+    );
+
+    await chat.openExistingSession("sess-idle", "Chat", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    expect(promptMock).not.toHaveBeenCalled();
+
+    panel.emitMessage({ type: "sendQueuedNow", id: "q-idle" });
+    await flushMicrotasks();
+
+    expect(cancelMock).not.toHaveBeenCalled();
+    expect(promptMock).toHaveBeenCalledTimes(1);
+    expect(promptMock.mock.calls[0]).toEqual([
+      "sess-idle",
+      [{ type: "text", text: "Run now" }],
+    ]);
+
+    const states = panel.posted.filter(
+      (m) => (m as { type: string }).type === "state",
+    ) as Array<{ state: ChatState }>;
+    expect(states.at(-1)!.state.queued).toEqual([]);
+
+    chat.dispose();
+  });
+
+  it("retries initNewTab on send after a previous newSession failure", async () => {
+    const newSessionMock = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("ACP startup failed"))
+      .mockResolvedValueOnce({
+        sessionId: "sess-recovered",
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      });
+    const promptMock = vi.fn(async () => ({ stopReason: "end_turn" }));
+
+    const acp = {
+      onUpdate: () => () => undefined,
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      newSession: newSessionMock,
+      listSessions: vi.fn(async () => []),
+      loadSession: vi.fn(async () => ({
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      })),
+      prompt: promptMock,
+      setMode: vi.fn(async () => undefined),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    expect(newSessionMock).toHaveBeenCalledTimes(1);
+    const initSnapshot = panel.posted.find(
+      (m) => (m as { type: string }).type === "init",
+    ) as { state: ChatState };
+    expect(initSnapshot.state.sessionId.startsWith("pending-")).toBe(true);
+    expect(initSnapshot.state.error).toBe("ACP startup failed");
+
+    panel.emitMessage({ type: "send", text: "Retry please", attachments: [] });
+    await flushMicrotasks();
+
+    expect(newSessionMock).toHaveBeenCalledTimes(2);
+    expect(promptMock).toHaveBeenCalledTimes(1);
+    expect(promptMock.mock.calls[0]).toEqual([
+      "sess-recovered",
+      [{ type: "text", text: "Retry please" }],
+    ]);
+
+    const stateSnapshots = panel.posted.filter((m) => {
+      const type = (m as { type: string }).type;
+      return type === "init" || type === "state";
+    }) as Array<{ state: ChatState }>;
+    const lastState = stateSnapshots.at(-1)!.state;
+    expect(lastState.sessionId).toBe("sess-recovered");
+    expect(lastState.error).toBeUndefined();
+    expect(lastState.queued).toEqual([]);
+
+    chat.dispose();
+  });
+});
+
+describe("ChatController queueBehavior setting", () => {
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  const makeHarness = () => {
+    let resolveFirst!: (res: { stopReason: string }) => void;
+    let resolveSecond!: (res: { stopReason: string }) => void;
+    const promptMock = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ stopReason: string }>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ stopReason: string }>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+    const cancelMock = vi.fn();
+
+    let sessionCounter = 0;
+    const acp = {
+      onUpdate: () => () => undefined,
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      newSession: vi.fn(async () => ({
+        sessionId: `sess-qb-${++sessionCounter}`,
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      })),
+      listSessions: vi.fn(async () => []),
+      loadSession: vi.fn(async () => ({
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      })),
+      prompt: promptMock,
+      setMode: vi.fn(async () => undefined),
+      cancel: cancelMock,
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+
+    return {
+      chat,
+      promptMock,
+      cancelMock,
+      resolveFirst: (res = { stopReason: "end_turn" }) => resolveFirst(res),
+      resolveSecond: (res = { stopReason: "end_turn" }) => resolveSecond(res),
+    };
+  };
+
+  it("queues follow-up messages when running and queueBehavior is queue", async () => {
+    mocks.setConfigValue("queueBehavior", "queue");
+    const { chat, promptMock, cancelMock, resolveFirst, resolveSecond } =
+      makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    const initMsg = panel.posted.find(
+      (m) => (m as { type: string }).type === "init",
+    ) as { state: ChatState };
+    expect(initMsg.state.queueBehavior).toBe("queue");
+
+    panel.emitMessage({ type: "send", text: "First turn", attachments: [] });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Follow up", attachments: [] });
+    await flushMicrotasks();
+
+    expect(cancelMock).not.toHaveBeenCalled();
+    expect(promptMock).toHaveBeenCalledTimes(1);
+
+    const states = panel.posted.filter(
+      (m) => (m as { type: string }).type === "state",
+    ) as Array<{ state: ChatState }>;
+    expect(states.at(-1)!.state.queued.map((q) => q.text)).toEqual([
+      "Follow up",
+    ]);
+
+    resolveFirst();
+    await flushMicrotasks();
+    resolveSecond();
+    await flushMicrotasks();
+    chat.dispose();
+  });
+
+  it("cancels active turn and sends immediately when running and queueBehavior is interrupt", async () => {
+    mocks.setConfigValue("queueBehavior", "interrupt");
+    const { chat, promptMock, cancelMock, resolveFirst, resolveSecond } =
+      makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    const initMsg = panel.posted.find(
+      (m) => (m as { type: string }).type === "init",
+    ) as { state: ChatState };
+    expect(initMsg.state.queueBehavior).toBe("interrupt");
+
+    panel.emitMessage({ type: "send", text: "First turn", attachments: [] });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Interrupt now", attachments: [] });
+    await flushMicrotasks();
+
+    expect(cancelMock).toHaveBeenCalledWith("sess-qb-1");
+    expect(promptMock).toHaveBeenCalledTimes(2);
+    expect(promptMock.mock.calls[1]).toEqual([
+      "sess-qb-1",
+      [{ type: "text", text: "Interrupt now" }],
+    ]);
+
+    resolveFirst({ stopReason: "cancelled" });
+    await flushMicrotasks();
+
+    const states = panel.posted.filter(
+      (m) => (m as { type: string }).type === "state",
+    ) as Array<{ state: ChatState }>;
+    const latest = states.at(-1)!.state;
+    expect(latest.queued).toEqual([]);
+    expect(latest.messages.some((m) => m.text === "Generation stopped")).toBe(
+      false,
+    );
+
+    resolveSecond();
+    await flushMicrotasks();
+    chat.dispose();
+  });
+
+  it("updates queueBehavior across open tabs on configuration change and updateSetting", async () => {
+    mocks.setConfigValue("queueBehavior", "queue");
+    const { chat } = makeHarness();
+
+    await chat.openNewSession();
+    await chat.openNewSession();
+    const [panelA, panelB] = mocks.panels;
+    panelA.emitMessage({ type: "ready" });
+    panelB.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+    panelA.posted.length = 0;
+    panelB.posted.length = 0;
+
+    panelA.emitMessage({
+      type: "updateSetting",
+      key: "queueBehavior",
+      value: "interrupt",
+    });
+    await flushMicrotasks();
+
+    const stateA = panelA.posted.find(
+      (m) => (m as { type: string }).type === "state",
+    ) as { state: ChatState } | undefined;
+    const stateB = panelB.posted.find(
+      (m) => (m as { type: string }).type === "state",
+    ) as { state: ChatState } | undefined;
+    expect(stateA?.state.queueBehavior).toBe("interrupt");
+    expect(stateB?.state.queueBehavior).toBe("interrupt");
+
+    panelA.posted.length = 0;
+    panelB.posted.length = 0;
+    mocks.setConfigValue("queueBehavior", "queue");
+    mocks.emitConfigChange("agyCode.queueBehavior");
+
+    const nextA = panelA.posted.find(
+      (m) => (m as { type: string }).type === "state",
+    ) as { state: ChatState } | undefined;
+    const nextB = panelB.posted.find(
+      (m) => (m as { type: string }).type === "state",
+    ) as { state: ChatState } | undefined;
+    expect(nextA?.state.queueBehavior).toBe("queue");
+    expect(nextB?.state.queueBehavior).toBe("queue");
 
     chat.dispose();
   });

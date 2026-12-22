@@ -3,7 +3,7 @@
   "displayName": "Agy Code",
   "description": "Unofficial VS Code extension for Antigravity CLI (agy) — multi-tab chat, session manager, quota limits, attachments, and built-in slash command panels.",
   "publisher": "boymep",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "license": "MIT",
   "icon": "media/icon.png",
   "repository": {
@@ -119,6 +119,19 @@
           ],
           "default": "auto",
           "description": "Default permission mode for new sessions."
+        },
+        "agyCode.queueBehavior": {
+          "type": "string",
+          "enum": [
+            "queue",
+            "interrupt"
+          ],
+          "enumDescriptions": [
+            "Queue follow-up messages until the current turn finishes.",
+            "Cancel the current turn and send follow-up messages immediately."
+          ],
+          "default": "queue",
+          "description": "How to handle messages sent while the agent is still responding."
         },
         "agyCode.maskSensitiveData": {
           "type": "boolean",

@@ -515,6 +515,7 @@ test.describe("Built-in slash command modals", () => {
         kind: "settings",
         settings: {
           defaultMode: "auto",
+          queueBehavior: "queue",
           maskSensitiveData: true,
           useProxy: true,
           proxyEnvPath: "~/.config/agy-code/proxy.env",
@@ -524,6 +525,15 @@ test.describe("Built-in slash command modals", () => {
         mcpConfigPath: "/Users/alice/.gemini/antigravity/mcp_config.json",
       },
     });
+
+    await expect(dialog.getByText("Message while agent is running")).toBeVisible();
+    const queueBtn = dialog.getByRole("button", { name: "Queue", exact: true });
+    const immediateBtn = dialog.getByRole("button", {
+      name: "Send immediately",
+      exact: true,
+    });
+    await expect(queueBtn).toHaveClass(/active/);
+    await expect(immediateBtn).not.toHaveClass(/active/);
 
     await clearPosted(page);
     await dialog
@@ -537,6 +547,9 @@ test.describe("Built-in slash command modals", () => {
     await expect(bypassBtn).toBeVisible();
     await expect(bypassBtn).toHaveClass(/is-bypass/);
     await bypassBtn.click();
+    await immediateBtn.click();
+    await expect(immediateBtn).toHaveClass(/active/);
+    await expect(queueBtn).not.toHaveClass(/active/);
     await dialog
       .getByRole("button", { name: "Open VS Code Settings" })
       .click();
@@ -545,6 +558,7 @@ test.describe("Built-in slash command modals", () => {
       { type: "updateSetting", key: "maskSensitiveData", value: false },
       { type: "updateSetting", key: "defaultMode", value: "plan" },
       { type: "updateSetting", key: "defaultMode", value: "bypass" },
+      { type: "updateSetting", key: "queueBehavior", value: "interrupt" },
       { type: "openVsCodeSettings" },
     ]);
 

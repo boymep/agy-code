@@ -26,6 +26,14 @@
     onPreviewImage: (image: PreviewImage) => void;
     onOpenFile: (path: string, line?: number) => void;
     onFileContextMenu?: (path: string, x: number, y: number) => void;
+    onLinkContextMenu?: (url: string, x: number, y: number) => void;
+    onImageContextMenu?: (
+      src: string,
+      filePath: string | undefined,
+      x: number,
+      y: number
+    ) => void;
+    onSelectionContextMenu?: (text: string, x: number, y: number) => void;
     onOpenDiff: (diff: ToolDiff) => void;
     onCopy: (text: string) => void;
     onNoticeAction: (messageId: string, actionId: NoticeAction["id"]) => void;
@@ -38,6 +46,9 @@
     onPreviewImage,
     onOpenFile,
     onFileContextMenu,
+    onLinkContextMenu,
+    onImageContextMenu,
+    onSelectionContextMenu,
     onOpenDiff,
     onCopy,
     onNoticeAction,
@@ -203,17 +214,62 @@
   }
 
   function handleContextMenu(event: MouseEvent): void {
-    if (!onFileContextMenu) {
-      return;
-    }
     const target = event.target as HTMLElement | null;
     const fileLink = target?.closest<HTMLAnchorElement>("a[data-file-href]");
-    const href = fileLink?.dataset.fileHref;
-    if (!href) {
+    const fileHref = fileLink?.dataset.fileHref;
+    if (fileHref && onFileContextMenu) {
+      event.preventDefault();
+      onFileContextMenu(fileHref, event.clientX, event.clientY);
       return;
     }
-    event.preventDefault();
-    onFileContextMenu(href, event.clientX, event.clientY);
+
+    const fileBtn = target?.closest<HTMLButtonElement>("button[data-file-path]");
+    const filePath = fileBtn?.dataset.filePath;
+    if (filePath && onFileContextMenu) {
+      event.preventDefault();
+      onFileContextMenu(filePath, event.clientX, event.clientY);
+      return;
+    }
+
+    const anchor = target?.closest<HTMLAnchorElement>("a[href]");
+    const rawHref = anchor?.getAttribute("href");
+    if (rawHref && /^(?:https?:|mailto:)/i.test(rawHref) && onLinkContextMenu) {
+      event.preventDefault();
+      onLinkContextMenu(rawHref, event.clientX, event.clientY);
+      return;
+    }
+
+    const imageCard = target?.closest<HTMLElement>("[data-image-src]");
+    if (imageCard && onImageContextMenu) {
+      const src = imageCard.dataset.imageSrc;
+      if (src) {
+        event.preventDefault();
+        onImageContextMenu(
+          src,
+          imageCard.dataset.imagePath || undefined,
+          event.clientX,
+          event.clientY
+        );
+        return;
+      }
+    }
+
+    const img = target?.closest<HTMLImageElement>("img");
+    if (img && onImageContextMenu) {
+      const src = img.getAttribute("src") || "";
+      const localSrc = img.getAttribute("data-local-src") || undefined;
+      if (src || localSrc) {
+        event.preventDefault();
+        onImageContextMenu(src, localSrc, event.clientX, event.clientY);
+        return;
+      }
+    }
+
+    const selected = window.getSelection()?.toString() ?? "";
+    if (selected && onSelectionContextMenu) {
+      event.preventDefault();
+      onSelectionContextMenu(selected, event.clientX, event.clientY);
+    }
   }
 
   function hasToolBody(tool: ToolCall): boolean {
@@ -326,7 +382,7 @@
 </script>
 
 {#if message.answers?.length}
-  <article class="msg msg-answer">
+  <article class="msg msg-answer" oncontextmenu={handleContextMenu}>
     <div class="answer-card">
       <div class="answer-head-wrap" class:open={answerOpen}>
         <button
@@ -407,6 +463,8 @@
               <button
                 type="button"
                 class="att-chip att-image"
+                data-image-src={src}
+                data-image-path={att.path}
                 onclick={() => onPreviewImage({ src, alt: att.name, filePath: att.path })}
               >
                 <img class="att-thumb" {src} alt={att.name} />
@@ -440,6 +498,7 @@
             <button
               type="button"
               class="att-chip att-image"
+              data-image-src={src}
               onclick={() => onPreviewImage({ src, alt })}
             >
               <img class="att-thumb" {src} {alt} />
@@ -455,6 +514,7 @@
           <button
             type="button"
             class="sel-chip"
+            data-file-path={sel.filePath}
             onclick={() => onOpenFile(sel.filePath, sel.startLine)}
           >
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
@@ -634,6 +694,7 @@
                               type="button"
                               class="loc-btn"
                               title={loc.path}
+                              data-file-path={loc.path}
                               onclick={() => onOpenFile(loc.path, loc.line)}
                             >
                               {baseName(loc.path)}{loc.line ? `:${loc.line}` : ""}
@@ -679,6 +740,7 @@
                         <button
                           type="button"
                           class="msg-image-card"
+                          data-image-src={src}
                           onclick={() => onPreviewImage({ src, alt })}
                         >
                           <img {src} {alt} loading="lazy" />
@@ -704,6 +766,8 @@
           <button
             type="button"
             class="msg-image-card"
+            data-image-src={img.src}
+            data-image-path={img.filePath}
             onclick={() =>
               onPreviewImage({
                 src: img.src,

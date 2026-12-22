@@ -23,6 +23,7 @@
     ToolDiff,
   } from "../../../src/types";
   import { getVsCodeApi } from "../vscode";
+  import { imageToPngDataUrl } from "./clipboard";
   import Composer from "./Composer.svelte";
   import {
     extractDroppedUris,
@@ -69,6 +70,22 @@
     };
   }
 
+  type ContextMenuState =
+    | { kind: "file"; path: string; x: number; y: number }
+    | { kind: "link"; url: string; x: number; y: number }
+    | { kind: "image"; src: string; filePath?: string; x: number; y: number }
+    | { kind: "selection"; text: string; x: number; y: number }
+    | {
+        kind: "composer";
+        hasSelection: boolean;
+        cut: () => void;
+        copy: () => void;
+        paste: () => void;
+        selectAll: () => void;
+        x: number;
+        y: number;
+      };
+
   let chat = $state<ChatState>(emptyState());
   let initialized = $state(false);
   let draft = $state(savedState?.draft ?? "");
@@ -80,8 +97,9 @@
     canOpenExternal?: boolean;
     canReveal?: boolean;
   } | null>(null);
-  let fileMenu = $state<{ path: string; x: number; y: number } | null>(null);
+  let contextMenu = $state<ContextMenuState | null>(null);
   let fileMenuEl = $state<HTMLDivElement | null>(null);
+  let pendingPaste: ((text: string) => void) | null = null;
   let draggingFiles = $state(false);
   let dragDepth = 0;
   let focusTick = $state(0);
@@ -103,6 +121,8 @@
   let resolvedImages = $state<Record<string, { dataUrl?: string; error?: string }>>({});
   const requestedImages = new Set<string>();
   let previewImage = $state<{ src: string; alt: string; filePath?: string } | null>(null);
+  let imageCopied = $state(false);
+  let imageCopiedTimer: number | null = null;
   const revealLabel = $derived(chat.revealLabel ?? "Reveal in folder");
 
   function ensureAssistantMessage(messageId: string): ChatMessage {
@@ -178,7 +198,8 @@
       case "state":
         if (msg.type === "init" && msg.state.sessionId !== chat.sessionId) {
           fileBanner = null;
-          fileMenu = null;
+          contextMenu = null;
+          pendingPaste = null;
         }
         chat = msg.state;
         initialized = true;
@@ -329,6 +350,23 @@
           [msg.src]: { dataUrl: msg.dataUrl, error: msg.error },
         };
         break;
+      case "clipboardText":
+        if (pendingPaste) {
+          const insert = pendingPaste;
+          pendingPaste = null;
+          insert(msg.text);
+        }
+        break;
+      case "imageCopied":
+        if (msg.ok && previewImage) {
+          resetImageCopied();
+          imageCopied = true;
+          imageCopiedTimer = window.setTimeout(() => {
+            imageCopied = false;
+            imageCopiedTimer = null;
+          }, 1500);
+        }
+        break;
     }
   }
 
@@ -369,10 +407,38 @@
       }
       event.preventDefault();
       event.stopImmediatePropagation();
-      previewImage = null;
+      closePreview();
     }
     window.addEventListener("keydown", handlePreviewEsc, true);
-    return () => window.removeEventListener("keydown", handlePreviewEsc, true);
+    return () => {
+      window.removeEventListener("keydown", handlePreviewEsc, true);
+      resetImageCopied();
+    };
+  });
+
+  $effect(() => {
+    function handleGlobalCopy(event: KeyboardEvent): void {
+      if (
+        !(event.ctrlKey || event.metaKey) ||
+        event.altKey ||
+        event.shiftKey ||
+        event.code !== "KeyC"
+      ) {
+        return;
+      }
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") {
+        return;
+      }
+      const selected = window.getSelection()?.toString() ?? "";
+      if (!selected) {
+        return;
+      }
+      event.preventDefault();
+      handleCopy(selected);
+    }
+    window.addEventListener("keydown", handleGlobalCopy);
+    return () => window.removeEventListener("keydown", handleGlobalCopy);
   });
 
   $effect(() => {
@@ -382,7 +448,7 @@
       return;
     }
     function handleEsc(event: KeyboardEvent): void {
-      if (event.key !== "Escape" || activeModal || previewImage || fileMenu) {
+      if (event.key !== "Escape" || activeModal || previewImage || contextMenu) {
         return;
       }
       event.preventDefault();
@@ -411,8 +477,16 @@
     };
   });
 
+  function withMenuCoords<T extends ContextMenuState>(
+    menu: T,
+    x: number,
+    y: number
+  ): T {
+    return { ...menu, x, y };
+  }
+
   $effect(() => {
-    const menu = fileMenu;
+    const menu = contextMenu;
     if (!menu) {
       return;
     }
@@ -428,7 +502,7 @@
         Math.min(menu.y, window.innerHeight - rect.height - margin)
       );
       if (clampedX !== menu.x || clampedY !== menu.y) {
-        fileMenu = { path: menu.path, x: clampedX, y: clampedY };
+        contextMenu = withMenuCoords(menu, clampedX, clampedY);
       }
     }
     function handleKey(event: KeyboardEvent): void {
@@ -437,17 +511,17 @@
       }
       event.preventDefault();
       event.stopImmediatePropagation();
-      fileMenu = null;
+      contextMenu = null;
     }
     function handleOutside(event: Event): void {
       const target = event.target as Node | null;
       if (fileMenuEl && target && fileMenuEl.contains(target)) {
         return;
       }
-      fileMenu = null;
+      contextMenu = null;
     }
     function closeMenu(): void {
-      fileMenu = null;
+      contextMenu = null;
     }
     window.addEventListener("keydown", handleKey, true);
     window.addEventListener("pointerdown", handleOutside, true);
@@ -526,7 +600,12 @@
       );
     }
 
-    if (!chat.sessionId || chat.sessionId.startsWith("pending-") || chat.loading) {
+    if (
+      !chat.sessionId ||
+      chat.sessionId.startsWith("pending-") ||
+      chat.loading ||
+      (chat.running && (chat.queueBehavior ?? "queue") === "queue")
+    ) {
       chat.queued = [
         ...chat.queued,
         {
@@ -556,6 +635,11 @@
   function handleRemoveQueued(id: string): void {
     chat.queued = chat.queued.filter((entry) => entry.id !== id);
     vscode.postMessage({ type: "removeQueued", id });
+  }
+
+  function handleSendQueuedNow(id: string): void {
+    chat.queued = chat.queued.filter((entry) => entry.id !== id);
+    vscode.postMessage({ type: "sendQueuedNow", id });
   }
 
   function queuedLabel(entry: QueuedPrompt): string {
@@ -613,15 +697,70 @@
     vscode.postMessage({ type: "copyFilePath", path });
   }
 
-  function openFileMenu(path: string, x: number, y: number): void {
+  function clampMenuPoint(x: number, y: number): { x: number; y: number } {
     const margin = 8;
     const maxX = Math.max(margin, window.innerWidth - 200 - margin);
-    const maxY = Math.max(margin, window.innerHeight - 140 - margin);
-    fileMenu = {
-      path,
+    const maxY = Math.max(margin, window.innerHeight - 160 - margin);
+    return {
       x: Math.max(margin, Math.min(x, maxX)),
       y: Math.max(margin, Math.min(y, maxY)),
     };
+  }
+
+  function openFileMenu(path: string, x: number, y: number): void {
+    contextMenu = { kind: "file", path, ...clampMenuPoint(x, y) };
+  }
+
+  function openLinkMenu(url: string, x: number, y: number): void {
+    contextMenu = { kind: "link", url, ...clampMenuPoint(x, y) };
+  }
+
+  function openImageMenu(
+    src: string,
+    filePath: string | undefined,
+    x: number,
+    y: number
+  ): void {
+    contextMenu = { kind: "image", src, filePath, ...clampMenuPoint(x, y) };
+  }
+
+  function openSelectionMenu(text: string, x: number, y: number): void {
+    contextMenu = { kind: "selection", text, ...clampMenuPoint(x, y) };
+  }
+
+  function openComposerMenu(menu: {
+    x: number;
+    y: number;
+    hasSelection: boolean;
+    cut: () => void;
+    copy: () => void;
+    paste: () => void;
+    selectAll: () => void;
+  }): void {
+    contextMenu = {
+      kind: "composer",
+      hasSelection: menu.hasSelection,
+      cut: menu.cut,
+      copy: menu.copy,
+      paste: menu.paste,
+      selectAll: menu.selectAll,
+      ...clampMenuPoint(menu.x, menu.y),
+    };
+  }
+
+  function menuAriaLabel(kind: ContextMenuState["kind"]): string {
+    switch (kind) {
+      case "file":
+        return "File actions";
+      case "link":
+        return "Link actions";
+      case "image":
+        return "Image actions";
+      case "selection":
+        return "Selection actions";
+      case "composer":
+        return "Edit actions";
+    }
   }
 
   function handleDragEnter(event: DragEvent): void {
@@ -687,16 +826,46 @@
     vscode.postMessage({ type: "resolveImage", src });
   }
 
+  function resetImageCopied(): void {
+    imageCopied = false;
+    if (imageCopiedTimer !== null) {
+      window.clearTimeout(imageCopiedTimer);
+      imageCopiedTimer = null;
+    }
+  }
+
   function handlePreviewImage(image: {
     src: string;
     alt: string;
     filePath?: string;
   }): void {
+    resetImageCopied();
     previewImage = image;
   }
 
   function closePreview(): void {
     previewImage = null;
+    resetImageCopied();
+  }
+
+  async function handleCopyImage(src: string, filePath?: string): Promise<void> {
+    const dataUrl = await imageToPngDataUrl(src);
+    if (dataUrl) {
+      vscode.postMessage({
+        type: "copyImage",
+        dataUrl,
+        ...(filePath ? { filePath } : {}),
+      });
+      return;
+    }
+    if (filePath) {
+      vscode.postMessage({ type: "copyImage", filePath });
+    }
+  }
+
+  function handleRequestPaste(insert: (text: string) => void): void {
+    pendingPaste = insert;
+    vscode.postMessage({ type: "readClipboard" });
   }
 
   function handleOpenDiff(diff: ToolDiff): void {
@@ -833,7 +1002,7 @@
   }
 
   function handleUpdateSetting(
-    key: "defaultMode" | "maskSensitiveData" | "useProxy",
+    key: "defaultMode" | "queueBehavior" | "maskSensitiveData" | "useProxy",
     value: string | boolean
   ): void {
     if (settingsData) {
@@ -1004,6 +1173,9 @@
               onPreviewImage={handlePreviewImage}
               onOpenFile={handleOpenFile}
               onFileContextMenu={openFileMenu}
+              onLinkContextMenu={openLinkMenu}
+              onImageContextMenu={openImageMenu}
+              onSelectionContextMenu={openSelectionMenu}
               onOpenDiff={handleOpenDiff}
               onCopy={handleCopy}
               onNoticeAction={handleNoticeAction}
@@ -1239,22 +1411,32 @@
             {#if entry.attachments.length > 0 && entry.text.trim()}
               <span class="queued-att">+{entry.attachments.length}</span>
             {/if}
-            <button
-              type="button"
-              class="queued-remove"
-              title="Remove queued message"
-              aria-label="Remove queued message"
-              onclick={() => handleRemoveQueued(entry.id)}
-            >
-              <svg width="11" height="11" viewBox="0 0 16 16" fill="none">
-                <path
-                  d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </button>
+            <div class="queued-actions">
+              <button
+                type="button"
+                class="queued-send-btn"
+                title="Send now"
+                onclick={() => handleSendQueuedNow(entry.id)}
+              >
+                Send now
+              </button>
+              <button
+                type="button"
+                class="queued-remove"
+                title="Remove queued message"
+                aria-label="Remove queued message"
+                onclick={() => handleRemoveQueued(entry.id)}
+              >
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none">
+                  <path
+                    d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </button>
+            </div>
           </div>
         {/each}
       </div>
@@ -1283,6 +1465,9 @@
     onSetConfig={handleSetConfig}
     onSetMode={handleSetMode}
     onBuiltinCommand={openBuiltinCommand}
+    onCopy={handleCopy}
+    onRequestPaste={handleRequestPaste}
+    onContextMenu={openComposerMenu}
   />
 
   {#if activeModal}
@@ -1346,6 +1531,13 @@
             {img.alt || img.filePath || "Image"}
           </span>
           <div class="lightbox-actions">
+            <button
+              type="button"
+              class="btn lightbox-btn"
+              onclick={() => void handleCopyImage(img.src, img.filePath)}
+            >
+              {imageCopied ? "Copied" : "Copy image"}
+            </button>
             {#if img.filePath}
               <button
                 type="button"
@@ -1380,60 +1572,235 @@
     </div>
   {/if}
 
-  {#if fileMenu}
-    {@const menu = fileMenu}
+  {#if contextMenu}
+    {@const menu = contextMenu}
     <div
       class="file-menu"
       role="menu"
-      aria-label="File actions"
+      aria-label={menuAriaLabel(menu.kind)}
       style={`left: ${menu.x}px; top: ${menu.y}px;`}
       bind:this={fileMenuEl}
     >
-      <button
-        type="button"
-        class="popover-item"
-        role="menuitem"
-        onclick={() => {
-          handleOpenFile(menu.path);
-          fileMenu = null;
-        }}
-      >
-        Open in VS Code
-      </button>
-      <button
-        type="button"
-        class="popover-item"
-        role="menuitem"
-        onclick={() => {
-          handleOpenFileExternal(menu.path);
-          fileMenu = null;
-        }}
-      >
-        Open externally
-      </button>
-      <button
-        type="button"
-        class="popover-item"
-        role="menuitem"
-        onclick={() => {
-          handleRevealFile(menu.path);
-          fileMenu = null;
-        }}
-      >
-        {revealLabel}
-      </button>
-      <div class="popover-sep"></div>
-      <button
-        type="button"
-        class="popover-item"
-        role="menuitem"
-        onclick={() => {
-          handleCopyFilePath(menu.path);
-          fileMenu = null;
-        }}
-      >
-        Copy path
-      </button>
+      {#if menu.kind === "file"}
+        <button
+          type="button"
+          class="popover-item file-menu-item"
+          role="menuitem"
+          onclick={() => {
+            const path = menu.path;
+            contextMenu = null;
+            handleOpenFile(path);
+          }}
+        >
+          Open in VS Code
+        </button>
+        <button
+          type="button"
+          class="popover-item file-menu-item"
+          role="menuitem"
+          onclick={() => {
+            const path = menu.path;
+            contextMenu = null;
+            handleOpenFileExternal(path);
+          }}
+        >
+          Open externally
+        </button>
+        <button
+          type="button"
+          class="popover-item file-menu-item"
+          role="menuitem"
+          onclick={() => {
+            const path = menu.path;
+            contextMenu = null;
+            handleRevealFile(path);
+          }}
+        >
+          {revealLabel}
+        </button>
+        <div class="popover-sep file-menu-sep"></div>
+        <button
+          type="button"
+          class="popover-item file-menu-item"
+          role="menuitem"
+          onclick={() => {
+            const path = menu.path;
+            contextMenu = null;
+            handleCopyFilePath(path);
+          }}
+        >
+          Copy path
+        </button>
+      {:else if menu.kind === "link"}
+        <button
+          type="button"
+          class="popover-item file-menu-item"
+          role="menuitem"
+          onclick={() => {
+            const url = menu.url;
+            contextMenu = null;
+            handleOpenUrl(url);
+          }}
+        >
+          Open link
+        </button>
+        <button
+          type="button"
+          class="popover-item file-menu-item"
+          role="menuitem"
+          onclick={() => {
+            const url = menu.url;
+            contextMenu = null;
+            handleCopy(url);
+          }}
+        >
+          Copy link
+        </button>
+      {:else if menu.kind === "image"}
+        <button
+          type="button"
+          class="popover-item file-menu-item"
+          role="menuitem"
+          onclick={() => {
+            const { src, filePath } = menu;
+            contextMenu = null;
+            void handleCopyImage(src, filePath);
+          }}
+        >
+          Copy image
+        </button>
+        {#if menu.filePath}
+          {@const imgPath = menu.filePath}
+          <div class="popover-sep file-menu-sep"></div>
+          <button
+            type="button"
+            class="popover-item file-menu-item"
+            role="menuitem"
+            onclick={() => {
+              const path = imgPath;
+              contextMenu = null;
+              handleOpenFile(path);
+            }}
+          >
+            Open in editor
+          </button>
+          <button
+            type="button"
+            class="popover-item file-menu-item"
+            role="menuitem"
+            onclick={() => {
+              const path = imgPath;
+              contextMenu = null;
+              handleRevealFile(path);
+            }}
+          >
+            {revealLabel}
+          </button>
+          <button
+            type="button"
+            class="popover-item file-menu-item"
+            role="menuitem"
+            onclick={() => {
+              const path = imgPath;
+              contextMenu = null;
+              handleCopyFilePath(path);
+            }}
+          >
+            Copy path
+          </button>
+        {:else if /^https?:/i.test(menu.src)}
+          <div class="popover-sep file-menu-sep"></div>
+          <button
+            type="button"
+            class="popover-item file-menu-item"
+            role="menuitem"
+            onclick={() => {
+              const url = menu.src;
+              contextMenu = null;
+              handleOpenUrl(url);
+            }}
+          >
+            Open link
+          </button>
+          <button
+            type="button"
+            class="popover-item file-menu-item"
+            role="menuitem"
+            onclick={() => {
+              const url = menu.src;
+              contextMenu = null;
+              handleCopy(url);
+            }}
+          >
+            Copy link
+          </button>
+        {/if}
+      {:else if menu.kind === "selection"}
+        <button
+          type="button"
+          class="popover-item file-menu-item"
+          role="menuitem"
+          onclick={() => {
+            const text = menu.text;
+            contextMenu = null;
+            handleCopy(text);
+          }}
+        >
+          Copy
+        </button>
+      {:else if menu.kind === "composer"}
+        <button
+          type="button"
+          class="popover-item file-menu-item"
+          role="menuitem"
+          disabled={!menu.hasSelection}
+          onclick={() => {
+            const action = menu.cut;
+            contextMenu = null;
+            action();
+          }}
+        >
+          Cut
+        </button>
+        <button
+          type="button"
+          class="popover-item file-menu-item"
+          role="menuitem"
+          disabled={!menu.hasSelection}
+          onclick={() => {
+            const action = menu.copy;
+            contextMenu = null;
+            action();
+          }}
+        >
+          Copy
+        </button>
+        <button
+          type="button"
+          class="popover-item file-menu-item"
+          role="menuitem"
+          onclick={() => {
+            const action = menu.paste;
+            contextMenu = null;
+            action();
+          }}
+        >
+          Paste
+        </button>
+        <div class="popover-sep file-menu-sep"></div>
+        <button
+          type="button"
+          class="popover-item file-menu-item"
+          role="menuitem"
+          onclick={() => {
+            const action = menu.selectAll;
+            contextMenu = null;
+            action();
+          }}
+        >
+          Select all
+        </button>
+      {/if}
     </div>
   {/if}
 
@@ -1720,6 +2087,15 @@
     box-shadow: var(--agy-shadow, 0 8px 24px rgba(0, 0, 0, 0.24), 0 1px 4px rgba(0, 0, 0, 0.12));
   }
 
+  .file-menu-item:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .file-menu-item:disabled:hover {
+    background: transparent;
+  }
+
   .drop-overlay {
     position: absolute;
     inset: 8px;
@@ -1826,6 +2202,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    min-width: 0;
     height: 28px;
     padding: 0 4px 0 8px;
     border-radius: var(--agy-r-md);
@@ -1861,6 +2238,35 @@
     font-family: var(--agy-mono);
     color: var(--agy-fg-subtle);
     flex-shrink: 0;
+  }
+
+  .queued-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .queued-send-btn {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--agy-r-sm);
+    border: 1px solid var(--agy-border);
+    background: var(--agy-surface-2);
+    color: var(--agy-fg-muted);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+  }
+
+  .queued-send-btn:hover {
+    background: var(--agy-surface-active);
+    border-color: var(--agy-border-strong);
+    color: var(--agy-fg);
   }
 
   .queued-remove {

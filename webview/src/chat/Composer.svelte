@@ -17,6 +17,16 @@
   } from "./lists";
   import { filterSlashCommands } from "./slash";
 
+  interface ComposerMenuRequest {
+    x: number;
+    y: number;
+    hasSelection: boolean;
+    cut: () => void;
+    copy: () => void;
+    paste: () => void;
+    selectAll: () => void;
+  }
+
   interface Props {
     running: boolean;
     configOptions: ConfigOption[];
@@ -39,6 +49,9 @@
     onSetConfig: (configId: string, value: string) => void;
     onSetMode: (modeId: string) => void;
     onBuiltinCommand: (name: string) => void;
+    onCopy: (text: string) => void;
+    onRequestPaste: (insert: (text: string) => void) => void;
+    onContextMenu: (menu: ComposerMenuRequest) => void;
   }
 
   interface MenuCommand extends SlashCommand {
@@ -126,6 +139,9 @@
     onSetConfig,
     onSetMode,
     onBuiltinCommand,
+    onCopy,
+    onRequestPaste,
+    onContextMenu,
   }: Props = $props();
 
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
@@ -350,9 +366,109 @@
     });
   }
 
+  function cutRange(start: number, end: number): void {
+    if (!textareaEl || start === end) {
+      return;
+    }
+    const value = textareaEl.value;
+    onCopy(value.slice(start, end));
+    draft = value.slice(0, start) + value.slice(end);
+    void tick().then(() => {
+      if (!textareaEl) {
+        return;
+      }
+      textareaEl.focus();
+      textareaEl.setSelectionRange(start, start);
+      resizeTextarea();
+    });
+  }
+
+  function insertRange(start: number, end: number, text: string): void {
+    if (!textareaEl) {
+      return;
+    }
+    if (!text) {
+      textareaEl.focus();
+      return;
+    }
+    const value = textareaEl.value;
+    const safeStart = Math.min(start, value.length);
+    const safeEnd = Math.min(end, value.length);
+    const caret = safeStart + text.length;
+    draft = value.slice(0, safeStart) + text + value.slice(safeEnd);
+    void tick().then(() => {
+      if (!textareaEl) {
+        return;
+      }
+      textareaEl.focus();
+      textareaEl.setSelectionRange(caret, caret);
+      resizeTextarea();
+    });
+  }
+
+  function handleTextareaContextMenu(event: MouseEvent): void {
+    if (!textareaEl) {
+      return;
+    }
+    event.preventDefault();
+    const start = textareaEl.selectionStart;
+    const end = textareaEl.selectionEnd;
+    const selected = textareaEl.value.slice(start, end);
+    onContextMenu({
+      x: event.clientX,
+      y: event.clientY,
+      hasSelection: end > start,
+      cut: () => cutRange(start, end),
+      copy: () => {
+        if (selected) {
+          onCopy(selected);
+        }
+        textareaEl?.focus();
+      },
+      paste: () => {
+        onRequestPaste((text) => insertRange(start, end, text));
+      },
+      selectAll: () => {
+        if (!textareaEl) {
+          return;
+        }
+        textareaEl.focus();
+        textareaEl.select();
+      },
+    });
+  }
+
   function handleKeyDown(event: KeyboardEvent): void {
     if (event.isComposing) {
       return;
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      textareaEl
+    ) {
+      if (
+        event.code === "KeyX" &&
+        textareaEl.selectionStart !== textareaEl.selectionEnd
+      ) {
+        event.preventDefault();
+        cutRange(textareaEl.selectionStart, textareaEl.selectionEnd);
+        return;
+      }
+      if (
+        event.code === "KeyC" &&
+        textareaEl.selectionStart !== textareaEl.selectionEnd
+      ) {
+        event.preventDefault();
+        onCopy(
+          textareaEl.value.slice(
+            textareaEl.selectionStart,
+            textareaEl.selectionEnd
+          )
+        );
+        return;
+      }
     }
     if (slashOpen && filteredCommands.length > 0) {
       if (event.key === "ArrowDown") {
@@ -576,6 +692,7 @@
       placeholder="Ask Agy Code..."
       onkeydown={handleKeyDown}
       onpaste={handlePaste}
+      oncontextmenu={handleTextareaContextMenu}
     ></textarea>
 
     <div class="toolbar">

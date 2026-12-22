@@ -124,7 +124,7 @@ const mocks = vi.hoisted(() => {
   }));
   const executeCommand = vi.fn(async () => undefined);
   const readQueueBehavior = () =>
-    configValues.queueBehavior === "interrupt" ? "interrupt" : "queue";
+    configValues.queueBehavior === "queue" ? "queue" : "interrupt";
   const readExtensionSettings = vi.fn(() => ({
     defaultMode:
       typeof configValues.defaultMode === "string"
@@ -2364,6 +2364,7 @@ describe("ChatController sendQueuedNow and pending-session recovery", () => {
   });
 
   it("steers an active turn without cancelling and immediately sends the chosen queued prompt", async () => {
+    mocks.setConfigValue("queueBehavior", "queue");
     let resolveFirst!: (res: { stopReason: string }) => void;
     let resolveSecond!: (res: { stopReason: string }) => void;
     const promptMock = vi
@@ -2704,6 +2705,40 @@ describe("ChatController queueBehavior setting", () => {
       resolveSecond: (res = { stopReason: "end_turn" }) => resolveSecond(res),
     };
   };
+
+  it("defaults to interrupt and steers immediately when queueBehavior is unset", async () => {
+    const { chat, promptMock, cancelMock, resolveFirst, resolveSecond } =
+      makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    const initMsg = panel.posted.find(
+      (m) => (m as { type: string }).type === "init",
+    ) as { state: ChatState };
+    expect(initMsg.state.queueBehavior).toBe("interrupt");
+
+    panel.emitMessage({ type: "send", text: "First turn", attachments: [] });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Steer default", attachments: [] });
+    await flushMicrotasks();
+
+    expect(cancelMock).not.toHaveBeenCalled();
+    expect(promptMock).toHaveBeenCalledTimes(2);
+    expect(promptMock.mock.calls[1]).toEqual([
+      "sess-qb-1",
+      [{ type: "text", text: "Steer default" }],
+    ]);
+
+    resolveFirst({ stopReason: "end_turn" });
+    await flushMicrotasks();
+    resolveSecond();
+    await flushMicrotasks();
+    chat.dispose();
+  });
 
   it("queues follow-up messages when running and queueBehavior is queue", async () => {
     mocks.setConfigValue("queueBehavior", "queue");
@@ -3492,6 +3527,7 @@ describe("ChatController ACP protocol, steering, cancel-and-await, permissions, 
   });
 
   it("preserves queued prompts, clears pendingPermissions, and fails in-progress tools on prompt error, while completing them on success", async () => {
+    mocks.setConfigValue("queueBehavior", "queue");
     const sim = createStatefulAcpMock();
     const chat = new ChatController(
       { fsPath: "/ext" } as vscode.Uri,
@@ -3690,6 +3726,7 @@ describe("ChatController ACP protocol, steering, cancel-and-await, permissions, 
   });
 
   it("uses clientId for queued items and reconciles state on missing queue IDs and config/mode errors", async () => {
+    mocks.setConfigValue("queueBehavior", "queue");
     const sim = createStatefulAcpMock();
     const chat = new ChatController(
       { fsPath: "/ext" } as vscode.Uri,

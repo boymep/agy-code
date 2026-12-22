@@ -527,11 +527,23 @@ test.describe("Built-in slash command modals", () => {
     });
 
     await expect(dialog.getByText("Message while agent is running")).toBeVisible();
+    const queueSection = dialog.locator("section", {
+      hasText: "Message while agent is running",
+    });
+    await expect(queueSection.locator(".pill-group button")).toHaveText([
+      "Send immediately",
+      "Queue",
+    ]);
     const queueBtn = dialog.getByRole("button", { name: "Queue", exact: true });
     const immediateBtn = dialog.getByRole("button", {
       name: "Send immediately",
       exact: true,
     });
+    const immediateBox = await immediateBtn.boundingBox();
+    const queueBox = await queueBtn.boundingBox();
+    expect(immediateBox).not.toBeNull();
+    expect(queueBox).not.toBeNull();
+    expect(immediateBox!.x).toBeLessThan(queueBox!.x);
     await expect(queueBtn).toHaveClass(/active/);
     await expect(immediateBtn).not.toHaveClass(/active/);
 

@@ -3,7 +3,7 @@
   "displayName": "Agy Code",
   "description": "Unofficial VS Code extension for Antigravity CLI (agy) — multi-tab chat, session manager, quota limits, attachments, and built-in slash command panels.",
   "publisher": "boymep",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "license": "MIT",
   "icon": "media/icon.png",
   "repository": {
@@ -123,14 +123,14 @@
         "agyCode.queueBehavior": {
           "type": "string",
           "enum": [
-            "queue",
-            "interrupt"
+            "interrupt",
+            "queue"
           ],
           "enumDescriptions": [
-            "Queue follow-up messages until the current turn finishes.",
-            "Send follow-up messages immediately to steer the active turn (cancels first if waiting for a permission or question)."
+            "Send follow-up messages immediately to steer the active turn (cancels first if waiting for a permission or question).",
+            "Queue follow-up messages until the current turn finishes."
           ],
-          "default": "queue",
+          "default": "interrupt",
           "description": "How to handle messages sent while the agent is still responding."
         },
         "agyCode.maskSensitiveData": {

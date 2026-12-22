@@ -624,7 +624,7 @@
       !chat.sessionId ||
       chat.sessionId.startsWith("pending-") ||
       chat.loading ||
-      (chat.running && (chat.queueBehavior ?? "queue") === "queue");
+      (chat.running && (chat.queueBehavior ?? "interrupt") === "queue");
 
     if (shouldQueue) {
       chat.queued = [

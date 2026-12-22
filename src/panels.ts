@@ -374,8 +374,8 @@ export async function togglePlugin(
 export function readQueueBehavior(): QueueBehavior {
   const value = vscode.workspace
     .getConfiguration("agyCode")
-    .get<string>("queueBehavior", "queue");
-  return value === "interrupt" ? "interrupt" : "queue";
+    .get<string>("queueBehavior", "interrupt");
+  return value === "queue" ? "queue" : "interrupt";
 }
 
 export function readExtensionSettings(): ExtensionSettings {

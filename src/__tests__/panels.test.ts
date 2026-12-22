@@ -3,7 +3,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("vscode", () => ({}));
+const configStore = vi.hoisted(() => ({
+  values: {} as Record<string, unknown>,
+}));
+
+vi.mock("vscode", () => ({
+  workspace: {
+    getConfiguration: () => ({
+      get: <T>(key: string, defaultValue: T): T =>
+        key in configStore.values
+          ? (configStore.values[key] as T)
+          : defaultValue,
+    }),
+  },
+}));
 
 import {
   REMOTE_DASHBOARD_URL,
@@ -13,6 +26,7 @@ import {
   parsePluginListOutput,
   parseRemoteControlOutput,
   readPermissionsConfig,
+  readQueueBehavior,
   removePermissionRule,
   setPermissionFlag,
 } from "../panels";
@@ -513,5 +527,24 @@ describe("formatSettingUpdateError", () => {
     expect(formatSettingUpdateError("Disk full")).toEqual({
       message: "Disk full",
     });
+  });
+});
+
+describe("readQueueBehavior", () => {
+  afterEach(() => {
+    configStore.values = {};
+  });
+
+  it("defaults to interrupt when unset or unknown and respects queue", () => {
+    expect(readQueueBehavior()).toBe("interrupt");
+
+    configStore.values.queueBehavior = "invalid";
+    expect(readQueueBehavior()).toBe("interrupt");
+
+    configStore.values.queueBehavior = "queue";
+    expect(readQueueBehavior()).toBe("queue");
+
+    configStore.values.queueBehavior = "interrupt";
+    expect(readQueueBehavior()).toBe("interrupt");
   });
 });

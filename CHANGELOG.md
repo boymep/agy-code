@@ -2,6 +2,9 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.22
+- Default `agyCode.queueBehavior` to `interrupt` (**Send immediately**) and place **Send immediately** on the left in `/settings`.
+
 ## 0.1.21
 - Use native `agy acp` steering for `Send immediately` and **Send now**, await cancellation before follow-up prompts (`-32603` fix), preserve queues on errors, and harden ACP restart, permission/poll, refresh, and webview sync races.
 

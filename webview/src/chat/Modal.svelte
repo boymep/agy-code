@@ -91,8 +91,8 @@
   ];
 
   const QUEUE_BEHAVIORS: { id: QueueBehavior; label: string }[] = [
-    { id: "queue", label: "Queue" },
     { id: "interrupt", label: "Send immediately" },
+    { id: "queue", label: "Queue" },
   ];
 
   const HELP_PANELS: { name: string; desc: string }[] = [
@@ -969,7 +969,7 @@
                 <button
                   type="button"
                   class="seg-pill"
-                  class:active={(ext.queueBehavior ?? "queue") === opt.id}
+                  class:active={(ext.queueBehavior ?? "interrupt") === opt.id}
                   onclick={() => onUpdateSetting("queueBehavior", opt.id)}
                 >
                   {opt.label}

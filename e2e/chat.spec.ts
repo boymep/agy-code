@@ -2300,6 +2300,26 @@ test.describe("Chat webview", () => {
       "Stop and do this now"
     );
 
+    await sendHostMessage(page, {
+      type: "state",
+      state: makeChatState({
+        running: true,
+        messages: [
+          { id: "u-1", role: "user", text: "Initial prompt", timestamp: Date.now() },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    await input.fill("Default immediate send");
+    await input.press("Enter");
+
+    await expect(page.locator(".queued-row")).toHaveCount(0);
+    await expect(page.locator(".msg-user")).toHaveCount(2);
+    await expect(page.locator(".msg-user").nth(1)).toContainText(
+      "Default immediate send"
+    );
+
     errors.assertClean();
   });
 

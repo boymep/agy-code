@@ -13,7 +13,7 @@ Native multi-tab chat, session manager, and quota monitor for the Antigravity CL
 
 ## Features
 
-- **Multi-tab chat** — Run independent `agy` ACP sessions in editor tabs with streaming, chronological thoughts & tool calls, native diff viewer, `Queue` / `Send immediately` + **Send now**, and reload/restart recovery with **Continue**.
+- **Multi-tab chat** — Run independent `agy` ACP sessions in editor tabs with streaming, chronological thoughts & tool calls, native diff viewer, `Send immediately` / `Queue` + **Send now**, and reload/restart recovery with **Continue**.
 - **Workspace-scoped Session Manager** — Browse, open, rename (persisted across windows), archive/unarchive, and delete sessions from the Activity Bar sidebar.
 - **Permissions & Bypass mode** — Switch between `Default`, `Accept edits`, `Auto`, `Plan`, and `Bypass permissions`, save rules via **Always allow**, and manage rules in `/permissions`.
 - **Remote control** — Manage `agy remote-control` from the `/remote` panel with silent background sync into open chat tabs.
@@ -76,7 +76,7 @@ code --install-extension boymep.agy-code
 | --- | --- | --- | --- |
 | `agyCode.binaryPath` | `string` | `""` | Path to `agy` CLI binary. Leave empty to auto-detect on `PATH` and standard macOS, Linux, and Windows (including WinGet) locations. |
 | `agyCode.defaultMode` | `string` | `"auto"` | Default permission mode for new sessions (`default`, `accept-edits`, `auto`, `plan`, `bypass`). |
-| `agyCode.queueBehavior` | `string` | `"queue"` | Handle messages sent during an active turn: queue (`queue`) or steer the active turn immediately (`interrupt`). |
+| `agyCode.queueBehavior` | `string` | `"interrupt"` | Handle messages sent during an active turn: steer the active turn immediately (`interrupt`) or queue follow-up messages (`queue`). |
 | `agyCode.maskSensitiveData` | `boolean` | `false` | Mask secrets and personal data before sending prompts or attached files. |
 | `agyCode.useProxy` | `boolean` | `false` | Load proxy environment variables from `agyCode.proxyEnvPath` when starting the ACP server. |
 | `agyCode.proxyEnvPath` | `string` | `""` | Path to an optional proxy `.env` file loaded when starting ACP. |

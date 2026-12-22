@@ -1593,4 +1593,184 @@ test.describe("Chat webview", () => {
 
     errors.assertClean();
   });
+
+  test("queues sends during initial session load without flashing a premature user bubble", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({ loading: true, messages: [] }),
+    });
+    await clearPosted(page);
+
+    await expect(page.locator(".loading-state")).toBeVisible();
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.fill("Early follow-up");
+    await input.press("Enter");
+
+    await expect(page.locator(".loading-state")).toBeVisible();
+    await expect(page.locator(".stream")).toHaveCount(0);
+    await expect(page.locator(".msg-user")).toHaveCount(0);
+    await expect(page.getByLabel("Queued messages")).toContainText(
+      "Early follow-up"
+    );
+
+    const posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toContainEqual({
+      type: "send",
+      text: "Early follow-up",
+      attachments: [],
+    });
+
+    errors.assertClean();
+  });
+
+  test("continues and exits numbered and bullet lists with Shift+Enter, indents with Tab, and keeps Shift+Tab mode cycling", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({ currentModeId: "default" }),
+    });
+    await clearPosted(page);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.click();
+    await input.type("1. First");
+    await input.press("Shift+Enter");
+    await expect(input).toHaveValue("1. First\n2. ");
+
+    await input.type("Second");
+    await input.press("Shift+Enter");
+    await expect(input).toHaveValue("1. First\n2. Second\n3. ");
+
+    await input.press("Shift+Enter");
+    await expect(input).toHaveValue("1. First\n2. Second\n");
+
+    await input.fill("");
+    await input.type("- Alpha");
+    await input.press("Shift+Enter");
+    await expect(input).toHaveValue("- Alpha\n- ");
+
+    await input.press("Tab");
+    await expect(input).toHaveValue("- Alpha\n  - ");
+
+    await input.press("Shift+Tab");
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "setMode", modeId: "accept-edits" },
+    ]);
+
+    errors.assertClean();
+  });
+
+  test("renders elicitation answer as a user bubble between prior and subsequent assistant messages", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    const now = Date.now();
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        running: true,
+        messages: [
+          {
+            id: "a-before",
+            role: "assistant",
+            text: "Before I start, let me ask one question.",
+            timestamp: now,
+          },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    await sendHostMessage(page, {
+      type: "elicitationRequest",
+      prompt: {
+        requestId: "elicit-answer-1",
+        sessionId: "session-1",
+        mode: "form",
+        message: "The agent has a question.",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            q0: {
+              type: "string",
+              title: "Which database?",
+              oneOf: [
+                { const: "pg", title: "PostgreSQL" },
+                { const: "sqlite", title: "SQLite" },
+              ],
+            },
+          },
+          required: ["q0"],
+        },
+      },
+    });
+
+    const card = page.locator(".elicit-card");
+    await expect(card).toBeVisible();
+    await card.getByRole("radio", { name: "PostgreSQL" }).click();
+    await card.getByRole("button", { name: "Submit" }).click();
+    await expect(card).toHaveCount(0);
+
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      {
+        type: "resolveElicitation",
+        requestId: "elicit-answer-1",
+        action: "accept",
+        content: { q0: "pg" },
+      },
+    ]);
+
+    await sendHostMessage(page, {
+      type: "state",
+      state: makeChatState({
+        running: false,
+        messages: [
+          {
+            id: "a-before",
+            role: "assistant",
+            text: "Before I start, let me ask one question.",
+            timestamp: now,
+          },
+          {
+            id: "u-elicit",
+            role: "user",
+            text: "Which database?\nPostgreSQL",
+            timestamp: now + 1,
+          },
+          {
+            id: "a-after",
+            role: "assistant",
+            text: "Great, I will configure PostgreSQL.",
+            timestamp: now + 2,
+          },
+        ],
+      }),
+    });
+
+    const messages = page.locator(".stream .msg");
+    await expect(messages).toHaveCount(3);
+    await expect(messages.nth(0)).toHaveClass(/msg-assistant/);
+    await expect(messages.nth(0)).toContainText(
+      "Before I start, let me ask one question."
+    );
+    await expect(messages.nth(1)).toHaveClass(/msg-user/);
+    await expect(messages.nth(1).locator(".user-text")).toHaveText(
+      "Which database?\nPostgreSQL"
+    );
+    await expect(messages.nth(2)).toHaveClass(/msg-assistant/);
+    await expect(messages.nth(2)).toContainText(
+      "Great, I will configure PostgreSQL."
+    );
+
+    errors.assertClean();
+  });
 });

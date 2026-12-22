@@ -526,7 +526,7 @@
       );
     }
 
-    if (!chat.sessionId || chat.sessionId.startsWith("pending-")) {
+    if (!chat.sessionId || chat.sessionId.startsWith("pending-") || chat.loading) {
       chat.queued = [
         ...chat.queued,
         {

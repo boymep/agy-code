@@ -253,6 +253,7 @@ vi.mock("../panels", () => ({
 
 import type {
   AcpClient,
+  AcpElicitationRequest,
   AcpPermissionRequest,
   AcpSessionUpdateEvent,
   PermissionOutcome,
@@ -280,7 +281,12 @@ import {
   type OpenTabRecord,
 } from "../chat";
 import { SessionStore, SidebarProvider } from "../sessions";
-import type { ChatMessage, ChatState, SessionSummary } from "../types";
+import type {
+  ChatMessage,
+  ChatState,
+  ElicitationResult,
+  SessionSummary,
+} from "../types";
 
 describe("parseSlashCommand", () => {
   it("parses leading slash commands and normalizes to lowercase", () => {
@@ -1843,6 +1849,359 @@ describe("ChatController bypass mode and always-allow rules", () => {
       (m) => (m as { type: string }).type === "permissionRequest",
     ) as { prompt: ChatState["pendingPermission"] };
     expect(nativeMsg.prompt?.alwaysAllowRule).toBeUndefined();
+
+    chat.dispose();
+  });
+});
+
+describe("ChatController queued messages during loadExistingTab", () => {
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  it("sends a prompt queued while loadSession is in flight exactly once without duplicating via RecoveryStore", async () => {
+    let resolveLoad!: (value: {
+      configOptions: ChatState["configOptions"];
+      modes: ChatState["modes"];
+      currentModeId: string;
+    }) => void;
+    const loadSessionMock = vi.fn(
+      () =>
+        new Promise<{
+          configOptions: ChatState["configOptions"];
+          modes: ChatState["modes"];
+          currentModeId: string;
+        }>((resolve) => {
+          resolveLoad = resolve;
+        }),
+    );
+    const promptMock = vi.fn(async () => ({ stopReason: "end_turn" }));
+
+    const acp = {
+      onUpdate: () => () => undefined,
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      listSessions: vi.fn(async () => []),
+      loadSession: loadSessionMock,
+      prompt: promptMock,
+      setMode: vi.fn(async () => undefined),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    const workspaceState = makeMemento();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+      undefined,
+      undefined,
+      workspaceState,
+    );
+
+    const openPromise = chat.openExistingSession("sess-reload", "Chat", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Hello while loading", attachments: [] });
+    await flushMicrotasks();
+
+    resolveLoad({ configOptions: [], modes: [], currentModeId: "" });
+    await openPromise;
+    await flushMicrotasks();
+
+    expect(promptMock).toHaveBeenCalledTimes(1);
+
+    const stateSnapshots = panel.posted.filter(
+      (m) => {
+        const type = (m as { type: string }).type;
+        return type === "init" || type === "state";
+      },
+    ) as Array<{ state: ChatState }>;
+    const lastState = stateSnapshots.at(-1)?.state;
+    expect(lastState?.queued).toEqual([]);
+    const userMessages = lastState?.messages.filter((m) => m.role === "user") ?? [];
+    expect(userMessages.map((m) => m.text)).toEqual(["Hello while loading"]);
+
+    chat.dispose();
+  });
+});
+
+describe("ChatController elicitation answers", () => {
+  let updateListener: ((event: AcpSessionUpdateEvent) => void) | undefined;
+  let elicitationListener: ((req: AcpElicitationRequest) => void) | undefined;
+  let resolvePrompt: (() => void) | undefined;
+
+  const makeController = (): ChatController => {
+    updateListener = undefined;
+    elicitationListener = undefined;
+    resolvePrompt = undefined;
+
+    const acp = {
+      onUpdate: (cb: (event: AcpSessionUpdateEvent) => void) => {
+        updateListener = cb;
+        return () => {
+          updateListener = undefined;
+        };
+      },
+      onPermission: () => () => undefined,
+      onElicitation: (cb: (req: AcpElicitationRequest) => void) => {
+        elicitationListener = cb;
+        return () => {
+          elicitationListener = undefined;
+        };
+      },
+      newSession: vi.fn(async () => ({
+        sessionId: "sess-elicit",
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      })),
+      listSessions: vi.fn(async () => []),
+      loadSession: vi.fn(async () => ({
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      })),
+      prompt: vi.fn(
+        () =>
+          new Promise<{ stopReason: string }>((resolve) => {
+            resolvePrompt = () => resolve({ stopReason: "end_turn" });
+          }),
+      ),
+      setMode: vi.fn(async () => undefined),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    return new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+  };
+
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  it("splits prior assistant message, appends user answer, and starts a new assistant message for subsequent chunks", async () => {
+    const chat = makeController();
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    panel.emitMessage({ type: "send", text: "Set up DB", attachments: [] });
+    await flushMicrotasks();
+
+    updateListener?.({
+      sessionId: "sess-elicit",
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: "Before question",
+      },
+    });
+
+    const results: ElicitationResult[] = [];
+    elicitationListener?.({
+      requestId: "elicit-1",
+      sessionId: "sess-elicit",
+      mode: "form",
+      message: "Pick a database",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q0: {
+            type: "string",
+            title: "Database",
+            oneOf: [
+              { const: "pg", title: "PostgreSQL" },
+              { const: "sqlite", title: "SQLite" },
+            ],
+          },
+        },
+        required: ["q0"],
+      },
+      resolve: (res) => results.push(res),
+    });
+
+    panel.posted.length = 0;
+    panel.emitMessage({
+      type: "resolveElicitation",
+      requestId: "elicit-1",
+      action: "accept",
+      content: { q0: "pg" },
+    });
+    await flushMicrotasks();
+
+    expect(results).toEqual([{ action: "accept", content: { q0: "pg" } }]);
+
+    const stateAfterAccept = panel.posted.find(
+      (m) => (m as { type: string }).type === "state",
+    ) as { state: ChatState } | undefined;
+    expect(stateAfterAccept).toBeDefined();
+    expect(
+      stateAfterAccept?.state.messages.map((m) => ({
+        role: m.role,
+        text: m.text,
+        streaming: m.streaming,
+      })),
+    ).toEqual([
+      { role: "user", text: "Set up DB", streaming: undefined },
+      { role: "assistant", text: "Before question", streaming: false },
+      { role: "user", text: "Database\nPostgreSQL", streaming: undefined },
+    ]);
+
+    const firstAssistantId = stateAfterAccept?.state.messages[1].id;
+
+    updateListener?.({
+      sessionId: "sess-elicit",
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: "Using PostgreSQL now.",
+      },
+    });
+
+    const streamDelta = panel.posted.find(
+      (m) => (m as { type: string }).type === "streamDelta",
+    ) as { messageId: string; delta: string } | undefined;
+    expect(streamDelta?.delta).toBe("Using PostgreSQL now.");
+    expect(streamDelta?.messageId).not.toBe(firstAssistantId);
+
+    resolvePrompt?.();
+    await flushMicrotasks();
+
+    const turnDone = panel.posted.find(
+      (m) => (m as { type: string }).type === "turnDone",
+    ) as { messageId?: string } | undefined;
+    expect(turnDone?.messageId).toBe(streamDelta?.messageId);
+
+    expect(
+      stateAfterAccept?.state.messages.map((m) => ({
+        role: m.role,
+        text: m.text,
+        streaming: m.streaming,
+      })),
+    ).toEqual([
+      { role: "user", text: "Set up DB", streaming: undefined },
+      { role: "assistant", text: "Before question", streaming: false },
+      { role: "user", text: "Database\nPostgreSQL", streaming: undefined },
+      { role: "assistant", text: "Using PostgreSQL now.", streaming: false },
+    ]);
+
+    chat.dispose();
+  });
+
+  it("removes empty prior assistant placeholder on accept and skips user message on decline", async () => {
+    const chat = makeController();
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    panel.emitMessage({ type: "send", text: "Start", attachments: [] });
+    await flushMicrotasks();
+
+    const results: ElicitationResult[] = [];
+    elicitationListener?.({
+      requestId: "elicit-empty",
+      sessionId: "sess-elicit",
+      mode: "form",
+      message: "Confirm",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q0: { type: "boolean", title: "Proceed" },
+        },
+      },
+      resolve: (res) => results.push(res),
+    });
+
+    panel.posted.length = 0;
+    panel.emitMessage({
+      type: "resolveElicitation",
+      requestId: "elicit-empty",
+      action: "accept",
+      content: { q0: true },
+    });
+    await flushMicrotasks();
+
+    const stateAfterAccept = panel.posted.find(
+      (m) => (m as { type: string }).type === "state",
+    ) as { state: ChatState } | undefined;
+    expect(
+      stateAfterAccept?.state.messages.map((m) => ({
+        role: m.role,
+        text: m.text,
+      })),
+    ).toEqual([
+      { role: "user", text: "Start" },
+      { role: "user", text: "Proceed\nYes" },
+    ]);
+
+    elicitationListener?.({
+      requestId: "elicit-decline",
+      sessionId: "sess-elicit",
+      mode: "form",
+      message: "Optional",
+      requestedSchema: {
+        type: "object",
+        properties: { q0: { type: "string", title: "Note" } },
+      },
+      resolve: (res) => results.push(res),
+    });
+
+    panel.posted.length = 0;
+    panel.emitMessage({
+      type: "resolveElicitation",
+      requestId: "elicit-decline",
+      action: "decline",
+    });
+    await flushMicrotasks();
+
+    expect(results).toEqual([
+      { action: "accept", content: { q0: true } },
+      { action: "decline" },
+    ]);
+    expect(
+      panel.posted.some((m) => (m as { type: string }).type === "state"),
+    ).toBe(false);
 
     chat.dispose();
   });

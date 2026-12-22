@@ -3,9 +3,11 @@ import {
   buildElicitationContent,
   buildElicitationFields,
   createInitialDraft,
+  formatElicitationAnswer,
   isElicitationComplete,
   normalizeElicitationSchema,
 } from "../elicitation";
+import type { ElicitationPrompt } from "../types";
 
 describe("normalizeElicitationSchema", () => {
   it("normalizes valid agy ask_question schema with oneOf, items.anyOf, and required", () => {
@@ -226,5 +228,177 @@ describe("isElicitationComplete and buildElicitationContent", () => {
 
     expect(isElicitationComplete(fields, draft)).toBe(true);
     expect(buildElicitationContent(fields, draft)).toEqual({ q0: "a" });
+  });
+});
+
+describe("formatElicitationAnswer", () => {
+  const makePrompt = (rawSchema: unknown): ElicitationPrompt => ({
+    requestId: "req-1",
+    sessionId: "sess-1",
+    mode: "form",
+    message: "Please answer",
+    requestedSchema: normalizeElicitationSchema(rawSchema),
+  });
+
+  it("returns empty string for missing or empty content", () => {
+    const prompt = makePrompt({
+      type: "object",
+      properties: { q0: { type: "string", title: "Pick" } },
+    });
+    expect(formatElicitationAnswer(prompt, undefined)).toBe("");
+    expect(formatElicitationAnswer(prompt, {})).toBe("");
+    expect(formatElicitationAnswer(prompt, { q0: "   " })).toBe("");
+  });
+
+  it("formats single-select option titles, raw fallbacks, and empty labels", () => {
+    const prompt = makePrompt({
+      type: "object",
+      properties: {
+        q0: {
+          type: "string",
+          title: "Choose database",
+          oneOf: [
+            { const: "pg", title: "PostgreSQL" },
+            { const: "sqlite", title: "SQLite" },
+          ],
+        },
+      },
+    });
+    expect(formatElicitationAnswer(prompt, { q0: "pg" })).toBe(
+      "Choose database\nPostgreSQL",
+    );
+    expect(formatElicitationAnswer(prompt, { q0: "mysql" })).toBe(
+      "Choose database\nmysql",
+    );
+
+    const unlabeled = makePrompt({
+      type: "object",
+      properties: {
+        q0: {
+          type: "string",
+          title: "",
+          oneOf: [{ const: "pg", title: "PostgreSQL" }],
+        },
+      },
+    });
+    expect(formatElicitationAnswer(unlabeled, { q0: "pg" })).toBe("PostgreSQL");
+  });
+
+  it("formats single-select with Other custom text", () => {
+    const prompt = makePrompt({
+      type: "object",
+      properties: {
+        q0: {
+          type: "string",
+          title: "Language",
+          oneOf: [
+            { const: "ts", title: "TypeScript" },
+            { const: "other", title: "Other" },
+          ],
+        },
+        q0_other: {
+          type: "string",
+          title: "Other",
+        },
+      },
+    });
+
+    expect(formatElicitationAnswer(prompt, { q0_other: "Rust" })).toBe(
+      "Language\nRust",
+    );
+    expect(
+      formatElicitationAnswer(prompt, { q0: "other", q0_other: "Rust" }),
+    ).toBe("Language\nRust");
+  });
+
+  it("formats multi-select option titles together with Other custom text", () => {
+    const prompt = makePrompt({
+      type: "object",
+      properties: {
+        q0: {
+          type: "array",
+          title: "Targets",
+          items: {
+            anyOf: [
+              { const: "web", title: "Web" },
+              { const: "cli", title: "CLI" },
+              { const: "other", title: "Other" },
+            ],
+          },
+        },
+        q0_other: { type: "string", title: "Other" },
+      },
+    });
+
+    expect(
+      formatElicitationAnswer(prompt, {
+        q0: ["web", "cli"],
+        q0_other: "Mobile",
+      }),
+    ).toBe("Targets\nWeb, CLI, Mobile");
+
+    expect(
+      formatElicitationAnswer(prompt, {
+        q0: ["web", "other"],
+        q0_other: "Mobile",
+      }),
+    ).toBe("Targets\nWeb, Mobile");
+  });
+
+  it("formats boolean, number, text, and multi-question numbered answers", () => {
+    const prompt = makePrompt({
+      type: "object",
+      properties: {
+        q0: {
+          type: "string",
+          title: "Database",
+          oneOf: [{ const: "pg", title: "PostgreSQL" }],
+        },
+        q1: { type: "boolean", title: "Enable cache" },
+        q2: { type: "integer", title: "Retries" },
+        q3: { type: "string", title: "Notes" },
+      },
+    });
+
+    expect(
+      formatElicitationAnswer(prompt, {
+        q0: "pg",
+        q1: true,
+        q2: 3,
+        q3: "  use pooling  ",
+      }),
+    ).toBe(
+      [
+        "1. Database — PostgreSQL",
+        "2. Enable cache — Yes",
+        "3. Retries — 3",
+        "4. Notes — use pooling",
+      ].join("\n"),
+    );
+
+    expect(formatElicitationAnswer(prompt, { q1: false })).toBe(
+      "Enable cache\nNo",
+    );
+  });
+
+  it("includes unknown non-empty content keys as fallback", () => {
+    const prompt = makePrompt({
+      type: "object",
+      properties: {
+        q0: {
+          type: "string",
+          title: "Mode",
+          oneOf: [{ const: "fast", title: "Fast" }],
+        },
+        q0_other: { type: "string", title: "Other" },
+      },
+    });
+
+    expect(
+      formatElicitationAnswer(prompt, {
+        q0: "fast",
+        extraNote: "Ship today",
+      }),
+    ).toBe("1. Mode — Fast\n2. extraNote — Ship today");
   });
 });

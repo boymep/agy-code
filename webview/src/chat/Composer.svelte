@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { BYPASS_MODE_ID } from "../../../src/permissions";
   import type {
     Attachment,
@@ -9,6 +10,7 @@
     Usage,
   } from "../../../src/types";
   import { readFilesAsAttachments } from "./drop";
+  import { handleListEnter, handleListTab } from "./lists";
   import { filterSlashCommands } from "./slash";
 
   interface Props {
@@ -365,6 +367,39 @@
       event.preventDefault();
       cycleMode();
       return;
+    }
+
+    if (event.key === "Enter" && event.shiftKey && textareaEl) {
+      const next = handleListEnter(
+        draft,
+        textareaEl.selectionStart,
+        textareaEl.selectionEnd
+      );
+      if (next) {
+        event.preventDefault();
+        draft = next.value;
+        void tick().then(() => {
+          textareaEl?.setSelectionRange(next.caret, next.caret);
+          resizeTextarea();
+        });
+        return;
+      }
+    }
+
+    if (event.key === "Tab" && !event.shiftKey && textareaEl) {
+      const next = handleListTab(
+        draft,
+        textareaEl.selectionStart,
+        textareaEl.selectionEnd
+      );
+      if (next) {
+        event.preventDefault();
+        draft = next.value;
+        void tick().then(() => {
+          textareaEl?.setSelectionRange(next.caret, next.caret);
+        });
+        return;
+      }
     }
 
     if (event.key === "Enter" && !event.shiftKey) {

@@ -1,6 +1,7 @@
 import type {
   ElicitationEnumOption,
   ElicitationMultiSelectItems,
+  ElicitationPrompt,
   ElicitationProperty,
   ElicitationSchema,
 } from "./types";
@@ -384,4 +385,139 @@ export function buildElicitationContent(
     }
   }
   return content;
+}
+
+function isOtherValue(raw: string, option?: ElicitationEnumOption): boolean {
+  if (/^_*other_*$/i.test(raw)) {
+    return true;
+  }
+  return Boolean(option && /^other$/i.test(option.title.trim()));
+}
+
+function formatFallbackValue(value: unknown): string {
+  if (value === undefined || value === null) {
+    return "";
+  }
+  if (typeof value === "boolean") {
+    return value ? "Yes" : "No";
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map((entry) =>
+        entry === undefined || entry === null ? "" : String(entry).trim(),
+      )
+      .filter(Boolean)
+      .join(", ");
+  }
+  return String(value).trim();
+}
+
+export function formatElicitationAnswer(
+  prompt: ElicitationPrompt,
+  content: Record<string, unknown> | undefined,
+): string {
+  if (!content) {
+    return "";
+  }
+
+  const fields = buildElicitationFields(prompt.requestedSchema);
+  const consumed = new Set<string>();
+  const entries: Array<{ label: string; answer: string }> = [];
+
+  for (const field of fields) {
+    consumed.add(field.key);
+    if (field.otherKey) {
+      consumed.add(field.otherKey);
+    }
+
+    let answer = "";
+    if (field.kind === "single-select") {
+      const raw = asString(content[field.key])?.trim();
+      const other = field.otherKey
+        ? asString(content[field.otherKey])?.trim()
+        : undefined;
+      const option = raw
+        ? field.options.find((opt) => opt.const === raw)
+        : undefined;
+      if (other) {
+        if (!raw || isOtherValue(raw, option) || raw === other || !option) {
+          answer = other;
+        } else {
+          answer = `${option.title} (${other})`;
+        }
+      } else if (raw) {
+        answer = option?.title ?? raw;
+      }
+    } else if (field.kind === "multi-select") {
+      const selected = asStringArray(content[field.key]) ?? [];
+      const other = field.otherKey
+        ? asString(content[field.otherKey])?.trim()
+        : undefined;
+      const optionMap = new Map(field.options.map((opt) => [opt.const, opt]));
+      const labels: string[] = [];
+      for (const val of selected) {
+        const trimmed = val.trim();
+        if (!trimmed) {
+          continue;
+        }
+        const opt = optionMap.get(trimmed);
+        if (other && isOtherValue(trimmed, opt)) {
+          continue;
+        }
+        const text = opt?.title ?? trimmed;
+        if (!labels.includes(text)) {
+          labels.push(text);
+        }
+      }
+      if (other && !labels.includes(other)) {
+        labels.push(other);
+      }
+      answer = labels.join(", ");
+    } else if (field.kind === "boolean") {
+      const val = content[field.key];
+      if (typeof val === "boolean") {
+        answer = val ? "Yes" : "No";
+      }
+    } else if (field.kind === "number") {
+      const val = content[field.key];
+      if (typeof val === "number" && Number.isFinite(val)) {
+        answer = String(val);
+      } else if (typeof val === "string") {
+        answer = val.trim();
+      }
+    } else {
+      const val = content[field.key];
+      if (val !== undefined && val !== null) {
+        answer = String(val).trim();
+      }
+    }
+
+    if (answer) {
+      entries.push({ label: field.title.trim(), answer });
+    }
+  }
+
+  for (const [key, val] of Object.entries(content)) {
+    if (consumed.has(key)) {
+      continue;
+    }
+    const answer = formatFallbackValue(val);
+    if (answer) {
+      entries.push({ label: key.trim(), answer });
+    }
+  }
+
+  if (entries.length === 0) {
+    return "";
+  }
+  if (entries.length === 1) {
+    const { label, answer } = entries[0];
+    return label ? `${label}\n${answer}` : answer;
+  }
+  return entries
+    .map(
+      ({ label, answer }, idx) =>
+        `${idx + 1}. ${label ? `${label} — ` : ""}${answer}`,
+    )
+    .join("\n");
 }

@@ -1628,7 +1628,7 @@ test.describe("Chat webview", () => {
     errors.assertClean();
   });
 
-  test("continues and exits numbered and bullet lists with Shift+Enter, indents with Tab, and keeps Shift+Tab mode cycling", async ({
+  test("handles empty first item, renumbering, bullets, parens, Tab indent, Shift+Tab mode cycling, and long list scrolling", async ({
     page,
   }) => {
     const errors = attachErrorGuards(page);
@@ -1641,29 +1641,63 @@ test.describe("Chat webview", () => {
 
     const input = page.getByPlaceholder("Ask Agy Code...");
     await input.click();
-    await input.type("1. First");
+    await input.type("1. ");
     await input.press("Shift+Enter");
-    await expect(input).toHaveValue("1. First\n2. ");
+    await expect(input).toHaveValue("1. \n2. ");
 
     await input.type("Second");
     await input.press("Shift+Enter");
-    await expect(input).toHaveValue("1. First\n2. Second\n3. ");
+    await expect(input).toHaveValue("1. \n2. Second\n3. ");
 
     await input.press("Shift+Enter");
-    await expect(input).toHaveValue("1. First\n2. Second\n");
+    await expect(input).toHaveValue("1. \n2. Second\n");
+
+    await input.fill("1. First\n2. Second\n3. Third");
+    await input.evaluate((el: HTMLTextAreaElement) => {
+      el.focus();
+      el.setSelectionRange(8, 8);
+    });
+    await input.press("Shift+Enter");
+    await expect(input).toHaveValue("1. First\n2. \n3. Second\n4. Third");
 
     await input.fill("");
-    await input.type("- Alpha");
+    await input.type("1) Alpha");
     await input.press("Shift+Enter");
-    await expect(input).toHaveValue("- Alpha\n- ");
+    await expect(input).toHaveValue("1) Alpha\n2) ");
+
+    await input.fill("");
+    await input.type("- ");
+    await input.press("Shift+Enter");
+    await expect(input).toHaveValue("- \n- ");
 
     await input.press("Tab");
-    await expect(input).toHaveValue("- Alpha\n  - ");
+    await expect(input).toHaveValue("- \n  - ");
 
     await input.press("Shift+Tab");
     expect(await getPosted<ChatToHostMessage>(page)).toEqual([
       { type: "setMode", modeId: "accept-edits" },
     ]);
+
+    await input.fill("");
+    await input.type("1. Item 1");
+    for (let i = 2; i <= 15; i += 1) {
+      await input.press("Shift+Enter");
+      await input.type(`Item ${i}`);
+    }
+    await input.press("Shift+Enter");
+    await expect(input).toHaveValue(
+      `${Array.from({ length: 15 }, (_, idx) => `${idx + 1}. Item ${idx + 1}`).join("\n")}\n16. `
+    );
+
+    const scrollMetrics = await input.evaluate((el: HTMLTextAreaElement) => ({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+    expect(scrollMetrics.scrollHeight).toBeGreaterThan(scrollMetrics.clientHeight);
+    expect(
+      scrollMetrics.scrollTop + scrollMetrics.clientHeight
+    ).toBeGreaterThanOrEqual(scrollMetrics.scrollHeight - 2);
 
     errors.assertClean();
   });

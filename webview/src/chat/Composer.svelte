@@ -10,7 +10,11 @@
     Usage,
   } from "../../../src/types";
   import { readFilesAsAttachments } from "./drop";
-  import { handleListEnter, handleListTab } from "./lists";
+  import {
+    handleListEnter,
+    handleListTab,
+    type ListEditResult,
+  } from "./lists";
   import { filterSlashCommands } from "./slash";
 
   interface Props {
@@ -332,6 +336,20 @@
     onSend(payload);
   }
 
+  function applyListEdit(next: ListEditResult): void {
+    draft = next.value;
+    void tick().then(() => {
+      if (!textareaEl) {
+        return;
+      }
+      textareaEl.setSelectionRange(next.caret, next.caret);
+      resizeTextarea();
+      if (next.caret === next.value.length) {
+        textareaEl.scrollTop = textareaEl.scrollHeight;
+      }
+    });
+  }
+
   function handleKeyDown(event: KeyboardEvent): void {
     if (event.isComposing) {
       return;
@@ -371,33 +389,26 @@
 
     if (event.key === "Enter" && event.shiftKey && textareaEl) {
       const next = handleListEnter(
-        draft,
+        textareaEl.value,
         textareaEl.selectionStart,
         textareaEl.selectionEnd
       );
       if (next) {
         event.preventDefault();
-        draft = next.value;
-        void tick().then(() => {
-          textareaEl?.setSelectionRange(next.caret, next.caret);
-          resizeTextarea();
-        });
+        applyListEdit(next);
         return;
       }
     }
 
     if (event.key === "Tab" && !event.shiftKey && textareaEl) {
       const next = handleListTab(
-        draft,
+        textareaEl.value,
         textareaEl.selectionStart,
         textareaEl.selectionEnd
       );
       if (next) {
         event.preventDefault();
-        draft = next.value;
-        void tick().then(() => {
-          textareaEl?.setSelectionRange(next.caret, next.caret);
-        });
+        applyListEdit(next);
         return;
       }
     }

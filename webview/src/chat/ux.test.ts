@@ -138,7 +138,7 @@ describe("extractDroppedUris", () => {
 });
 
 describe("handleListEnter", () => {
-  it("continues dash and asterisk bullet lists", () => {
+  it("continues dash, asterisk, and unicode bullet lists", () => {
     expect(handleListEnter("- Alpha", 7, 7)).toEqual({
       value: "- Alpha\n- ",
       caret: 10,
@@ -147,15 +147,47 @@ describe("handleListEnter", () => {
       value: "* Beta\n* ",
       caret: 9,
     });
+    expect(handleListEnter("• Alpha", 7, 7)).toEqual({
+      value: "• Alpha\n• ",
+      caret: 10,
+    });
   });
 
-  it("increments numbered list items sequentially", () => {
+  it("increments dot and parenthesis numbered list items sequentially", () => {
     const step1 = handleListEnter("1. First", 8, 8);
     expect(step1).toEqual({ value: "1. First\n2. ", caret: 12 });
 
     const withSecond = `${step1!.value}Second`;
-    const step2 = handleListEnter(withSecond, withSecond.length, withSecond.length);
+    const step2 = handleListEnter(
+      withSecond,
+      withSecond.length,
+      withSecond.length,
+    );
     expect(step2).toEqual({ value: "1. First\n2. Second\n3. ", caret: 22 });
+
+    expect(handleListEnter("1) Alpha", 8, 8)).toEqual({
+      value: "1) Alpha\n2) ",
+      caret: 12,
+    });
+  });
+
+  it("does not delete standalone or first empty list items", () => {
+    expect(handleListEnter("1. ", 3, 3)).toEqual({
+      value: "1. \n2. ",
+      caret: 7,
+    });
+    expect(handleListEnter("- ", 2, 2)).toEqual({
+      value: "- \n- ",
+      caret: 5,
+    });
+    expect(handleListEnter("Plan:\n1. ", 9, 9)).toEqual({
+      value: "Plan:\n1. \n2. ",
+      caret: 13,
+    });
+    expect(handleListEnter("1. First\n\n1. ", 13, 13)).toEqual({
+      value: "1. First\n\n1. \n2. ",
+      caret: 17,
+    });
   });
 
   it("preserves indentation for nested bullet and numbered sublists", () => {
@@ -169,10 +201,14 @@ describe("handleListEnter", () => {
     });
   });
 
-  it("splits text when caret is mid-line", () => {
-    expect(handleListEnter("1. Hello world", 8, 8)).toEqual({
-      value: "1. Hello\n2.  world",
-      caret: 12,
+  it("splits text mid-line and when caret is right before text", () => {
+    expect(handleListEnter("1. Hello world", 9, 9)).toEqual({
+      value: "1. Hello \n2. world",
+      caret: 13,
+    });
+    expect(handleListEnter("1. First", 3, 3)).toEqual({
+      value: "1. \n2. First",
+      caret: 7,
     });
     expect(handleListEnter("- foo bar", 5, 6)).toEqual({
       value: "- foo\n- bar",
@@ -180,25 +216,122 @@ describe("handleListEnter", () => {
     });
   });
 
-  it("exits list cleanly on empty bullet or numbered item", () => {
-    expect(handleListEnter("- Alpha\n- ", 10, 10)).toEqual({
-      value: "- Alpha\n",
+  it("exits list cleanly on unindented empty item after a list line", () => {
+    expect(handleListEnter("- First\n- ", 10, 10)).toEqual({
+      value: "- First\n",
       caret: 8,
     });
     expect(handleListEnter("1. First\n2. ", 12, 12)).toEqual({
       value: "1. First\n",
       caret: 9,
     });
-    expect(handleListEnter("- ", 2, 2)).toEqual({
-      value: "",
-      caret: 0,
+  });
+
+  it("outdents empty nested list items step by step before exiting", () => {
+    const outdented = handleListEnter("- Parent\n  - Child\n  - ", 23, 23);
+    expect(outdented).toEqual({
+      value: "- Parent\n  - Child\n- ",
+      caret: 21,
+    });
+
+    expect(
+      handleListEnter(outdented!.value, outdented!.caret, outdented!.caret),
+    ).toEqual({
+      value: "- Parent\n  - Child\n",
+      caret: 19,
+    });
+
+    const numOutdent = handleListEnter("1. Parent\n  1. Child\n  2. ", 26, 26);
+    expect(numOutdent).toEqual({
+      value: "1. Parent\n  1. Child\n2. ",
+      caret: 24,
+    });
+
+    expect(handleListEnter("1. Parent\n\t1. Child\n\t2. ", 24, 24)).toEqual({
+      value: "1. Parent\n\t1. Child\n2. ",
+      caret: 23,
+    });
+
+    expect(handleListEnter("- Parent\n  1. Child\n  2. ", 25, 25)).toEqual({
+      value: "- Parent\n  1. Child\n1. ",
+      caret: 23,
     });
   });
 
-  it("returns null for non-list lines", () => {
+  it("renumbers subsequent same-indent numbered items and skips deeper nested lines", () => {
+    expect(handleListEnter("1. First\n2. Second\n3. Third", 8, 8)).toEqual({
+      value: "1. First\n2. \n3. Second\n4. Third",
+      caret: 12,
+    });
+
+    expect(
+      handleListEnter("1. First\n  - Sub\n2. Second\n3. Third", 8, 8),
+    ).toEqual({
+      value: "1. First\n2. \n  - Sub\n3. Second\n4. Third",
+      caret: 12,
+    });
+
+    expect(
+      handleListEnter("1. Top\n  1. Sub A\n  2. Sub B\n2. Next", 17, 17),
+    ).toEqual({
+      value: "1. Top\n  1. Sub A\n  2. \n  3. Sub B\n2. Next",
+      caret: 23,
+    });
+
+    expect(handleListEnter("1. A\n2. B\n\n1. X\n2. Y", 4, 4)).toEqual({
+      value: "1. A\n2. \n3. B\n\n1. X\n2. Y",
+      caret: 8,
+    });
+
+    expect(handleListEnter("1) Alpha\n2) Beta", 8, 8)).toEqual({
+      value: "1) Alpha\n2) \n3) Beta",
+      caret: 12,
+    });
+  });
+
+  it("handles Windows CRLF pasted lists cleanly", () => {
+    expect(handleListEnter("1. One\r\n2. Two", 14, 14)).toEqual({
+      value: "1. One\r\n2. Two\n3. ",
+      caret: 18,
+    });
+    expect(handleListEnter("1. One\r\n2. ", 11, 11)).toEqual({
+      value: "1. One\r\n",
+      caret: 8,
+    });
+    expect(handleListEnter("1. One\r\n2. Two", 6, 6)).toEqual({
+      value: "1. One\n2. \r\n3. Two",
+      caret: 10,
+    });
+  });
+
+  it("replaces multi-line selections across list items cleanly", () => {
+    expect(handleListEnter("1. First\n2. Second\n3. Third", 5, 15)).toEqual({
+      value: "1. Fi\n2. ond\n3. Third",
+      caret: 9,
+    });
+    expect(
+      handleListEnter("1. First\n2. Second\n3. Third\n4. Fourth", 8, 27),
+    ).toEqual({
+      value: "1. First\n2. \n3. Fourth",
+      caret: 12,
+    });
+    expect(handleListEnter("1. First\n2. Second\n3. Third", 3, 18)).toEqual({
+      value: "1. \n2. \n3. Third",
+      caret: 7,
+    });
+  });
+
+  it("returns null for non-list lines and edge cases", () => {
     expect(handleListEnter("Plain text", 10, 10)).toBeNull();
+    expect(handleListEnter("---", 3, 3)).toBeNull();
+    expect(handleListEnter("--flag", 6, 6)).toBeNull();
+    expect(handleListEnter("-1", 2, 2)).toBeNull();
+    expect(handleListEnter("1.5", 3, 3)).toBeNull();
+    expect(handleListEnter("2026. Year", 10, 10)).toBeNull();
+    expect(handleListEnter("1.", 2, 2)).toBeNull();
     expect(handleListEnter("1.NoSpace", 9, 9)).toBeNull();
     expect(handleListEnter("-NoSpace", 8, 8)).toBeNull();
+    expect(handleListEnter("1. First", 0, 0)).toBeNull();
     expect(handleListEnter("", 0, 0)).toBeNull();
   });
 });
@@ -209,8 +342,16 @@ describe("handleListTab", () => {
       value: "- Alpha\n  - ",
       caret: 12,
     });
+    expect(handleListTab("• Bullet", 4, 4)).toEqual({
+      value: "  • Bullet",
+      caret: 6,
+    });
     expect(handleListTab("1. First", 8, 8)).toEqual({
       value: "  1. First",
+      caret: 10,
+    });
+    expect(handleListTab("1) Paren", 8, 8)).toEqual({
+      value: "  1) Paren",
       caret: 10,
     });
     expect(handleListTab("* Star", 4, 4)).toEqual({
@@ -221,6 +362,7 @@ describe("handleListTab", () => {
 
   it("returns null for plain text or non-collapsed selection", () => {
     expect(handleListTab("Plain text", 5, 5)).toBeNull();
+    expect(handleListTab("2026. Year", 10, 10)).toBeNull();
     expect(handleListTab("- Item", 2, 5)).toBeNull();
     expect(handleListTab("1. Item", 0, 3)).toBeNull();
   });

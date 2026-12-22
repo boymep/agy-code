@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildElicitationAnswers,
   buildElicitationContent,
   buildElicitationFields,
   createInitialDraft,
@@ -400,5 +401,98 @@ describe("formatElicitationAnswer", () => {
         extraNote: "Ship today",
       }),
     ).toBe("1. Mode — Fast\n2. extraNote — Ship today");
+  });
+});
+
+describe("buildElicitationAnswers", () => {
+  const makePrompt = (rawSchema: unknown): ElicitationPrompt => ({
+    requestId: "req-1",
+    sessionId: "sess-1",
+    mode: "form",
+    message: "Please answer",
+    requestedSchema: normalizeElicitationSchema(rawSchema),
+  });
+
+  it("returns empty array for missing or blank content", () => {
+    const prompt = makePrompt({
+      type: "object",
+      properties: { q0: { type: "string", title: "Pick" } },
+    });
+    expect(buildElicitationAnswers(prompt, undefined)).toEqual([]);
+    expect(buildElicitationAnswers(prompt, {})).toEqual([]);
+    expect(buildElicitationAnswers(prompt, { q0: "   " })).toEqual([]);
+  });
+
+  it("returns structured question/answer pairs in field order across field kinds and fallbacks", () => {
+    const prompt = makePrompt({
+      type: "object",
+      properties: {
+        q10: { type: "string", title: "Notes" },
+        q0: {
+          type: "string",
+          title: "Database",
+          oneOf: [
+            { const: "pg", title: "PostgreSQL" },
+            { const: "other", title: "Other" },
+          ],
+        },
+        q0_other: { type: "string", title: "Other" },
+        q1: {
+          type: "array",
+          title: "Targets",
+          items: {
+            anyOf: [
+              { const: "web", title: "Web" },
+              { const: "cli", title: "CLI" },
+              { const: "other", title: "Other" },
+            ],
+          },
+        },
+        q1_other: { type: "string", title: "Other" },
+        q2: { type: "boolean", title: "Enable cache" },
+        q3: { type: "integer", title: "Retries" },
+      },
+    });
+
+    expect(
+      buildElicitationAnswers(prompt, {
+        q10: "  use pooling  ",
+        q0: "pg",
+        q0_other: "read replica",
+        q1: ["web", "other"],
+        q1_other: "Mobile",
+        q2: false,
+        q3: 3,
+        extraFlag: true,
+      }),
+    ).toEqual([
+      { question: "Database", answer: "PostgreSQL (read replica)" },
+      { question: "Targets", answer: "Web, Mobile" },
+      { question: "Enable cache", answer: "No" },
+      { question: "Retries", answer: "3" },
+      { question: "Notes", answer: "use pooling" },
+      { question: "extraFlag", answer: "Yes" },
+    ]);
+  });
+
+  it("handles Other-only single-select and empty titles", () => {
+    const prompt = makePrompt({
+      type: "object",
+      properties: {
+        q0: {
+          type: "string",
+          title: "",
+          oneOf: [
+            { const: "ts", title: "TypeScript" },
+            { const: "other", title: "Other" },
+          ],
+        },
+        q0_other: { type: "string", title: "Other" },
+      },
+    });
+
+    expect(
+      buildElicitationAnswers(prompt, { q0: "other", q0_other: "Rust" }),
+    ).toEqual([{ question: "", answer: "Rust" }]);
   });
 });

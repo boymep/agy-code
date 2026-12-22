@@ -1,4 +1,5 @@
 import type {
+  ElicitationAnswer,
   ElicitationEnumOption,
   ElicitationMultiSelectItems,
   ElicitationPrompt,
@@ -412,17 +413,17 @@ function formatFallbackValue(value: unknown): string {
   return String(value).trim();
 }
 
-export function formatElicitationAnswer(
+export function buildElicitationAnswers(
   prompt: ElicitationPrompt,
   content: Record<string, unknown> | undefined,
-): string {
+): ElicitationAnswer[] {
   if (!content) {
-    return "";
+    return [];
   }
 
   const fields = buildElicitationFields(prompt.requestedSchema);
   const consumed = new Set<string>();
-  const entries: Array<{ label: string; answer: string }> = [];
+  const entries: ElicitationAnswer[] = [];
 
   for (const field of fields) {
     consumed.add(field.key);
@@ -493,7 +494,7 @@ export function formatElicitationAnswer(
     }
 
     if (answer) {
-      entries.push({ label: field.title.trim(), answer });
+      entries.push({ question: field.title.trim(), answer });
     }
   }
 
@@ -503,21 +504,29 @@ export function formatElicitationAnswer(
     }
     const answer = formatFallbackValue(val);
     if (answer) {
-      entries.push({ label: key.trim(), answer });
+      entries.push({ question: key.trim(), answer });
     }
   }
 
+  return entries;
+}
+
+export function formatElicitationAnswer(
+  prompt: ElicitationPrompt,
+  content: Record<string, unknown> | undefined,
+): string {
+  const entries = buildElicitationAnswers(prompt, content);
   if (entries.length === 0) {
     return "";
   }
   if (entries.length === 1) {
-    const { label, answer } = entries[0];
-    return label ? `${label}\n${answer}` : answer;
+    const { question, answer } = entries[0];
+    return question ? `${question}\n${answer}` : answer;
   }
   return entries
     .map(
-      ({ label, answer }, idx) =>
-        `${idx + 1}. ${label ? `${label} — ` : ""}${answer}`,
+      ({ question, answer }, idx) =>
+        `${idx + 1}. ${question ? `${question} — ` : ""}${answer}`,
     )
     .join("\n");
 }

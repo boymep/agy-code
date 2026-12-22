@@ -1053,6 +1053,14 @@ describe("messagesDigest", () => {
         }),
       ]),
     ).not.toBe(baseDigest);
+    expect(
+      messagesDigest([
+        makeMsg({
+          text: "Hello",
+          answers: [{ question: "Database", answer: "PostgreSQL" }],
+        }),
+      ]),
+    ).not.toBe(baseDigest);
   });
 });
 
@@ -2082,12 +2090,18 @@ describe("ChatController elicitation answers", () => {
       stateAfterAccept?.state.messages.map((m) => ({
         role: m.role,
         text: m.text,
+        answers: m.answers,
         streaming: m.streaming,
       })),
     ).toEqual([
-      { role: "user", text: "Set up DB", streaming: undefined },
-      { role: "assistant", text: "Before question", streaming: false },
-      { role: "user", text: "Database\nPostgreSQL", streaming: undefined },
+      { role: "user", text: "Set up DB", answers: undefined, streaming: undefined },
+      { role: "assistant", text: "Before question", answers: undefined, streaming: false },
+      {
+        role: "user",
+        text: "Database\nPostgreSQL",
+        answers: [{ question: "Database", answer: "PostgreSQL" }],
+        streaming: undefined,
+      },
     ]);
 
     const firstAssistantId = stateAfterAccept?.state.messages[1].id;
@@ -2169,10 +2183,15 @@ describe("ChatController elicitation answers", () => {
       stateAfterAccept?.state.messages.map((m) => ({
         role: m.role,
         text: m.text,
+        answers: m.answers,
       })),
     ).toEqual([
-      { role: "user", text: "Start" },
-      { role: "user", text: "Proceed\nYes" },
+      { role: "user", text: "Start", answers: undefined },
+      {
+        role: "user",
+        text: "Proceed\nYes",
+        answers: [{ question: "Proceed", answer: "Yes" }],
+      },
     ]);
 
     elicitationListener?.({

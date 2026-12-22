@@ -154,6 +154,11 @@ export interface ElicitationResult {
   content?: Record<string, unknown>;
 }
 
+export interface ElicitationAnswer {
+  question: string;
+  answer: string;
+}
+
 export type NoticeTone = "success" | "error";
 
 export interface NoticeAction {
@@ -179,6 +184,7 @@ export interface ChatMessage {
   masked?: string[];
   tools?: ToolCall[];
   images?: InlineImage[];
+  answers?: ElicitationAnswer[];
   timestamp: number;
   streaming?: boolean;
 }

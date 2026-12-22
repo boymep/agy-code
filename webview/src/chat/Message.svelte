@@ -52,9 +52,17 @@
   const USER_COLLAPSE_LINES = 10;
 
   let userExpanded = $state(false);
+  let answerOpen = $state(false);
   let expandedThoughts = $state<Record<string, boolean>>({});
   let expandedTools = $state<Record<string, boolean>>({});
   let bodyEl = $state<HTMLDivElement | null>(null);
+
+  const answerSummary = $derived(
+    (message.answers ?? [])
+      .map((entry) => entry.answer.replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .join(" · ")
+  );
 
   const isLongUserText = $derived(
     message.role === "user" &&
@@ -317,7 +325,78 @@
   });
 </script>
 
-{#if message.role === "user"}
+{#if message.answers?.length}
+  <article class="msg msg-answer">
+    <div class="answer-card">
+      <div class="answer-head-wrap" class:open={answerOpen}>
+        <button
+          type="button"
+          class="answer-head"
+          aria-expanded={answerOpen}
+          onclick={() => (answerOpen = !answerOpen)}
+        >
+          <span class="answer-title">
+            <svg
+              class="answer-icon"
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <circle cx="8" cy="8" r="6.25" stroke="currentColor" stroke-width="1.4" />
+              <path
+                d="M5.25 8.1 7.1 9.95 10.75 6.25"
+                stroke="currentColor"
+                stroke-width="1.4"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="answer-label">Answered</span>
+            {#if !answerOpen && answerSummary}
+              <span class="answer-summary" title={answerSummary}>{answerSummary}</span>
+            {/if}
+          </span>
+          <span class="answer-meta">
+            {#if message.answers.length > 1}
+              <span class="answer-count">{message.answers.length} questions</span>
+            {/if}
+            <svg
+              class="chevron"
+              class:open={answerOpen}
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M6 4.5 10 8l-4 3.5"
+                stroke="currentColor"
+                stroke-width="1.4"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </span>
+        </button>
+      </div>
+      {#if answerOpen}
+        <div class="answer-list">
+          {#each message.answers as entry, idx (idx)}
+            <div class="answer-row">
+              {#if entry.question}
+                <span class="answer-q">{entry.question}</span>
+              {/if}
+              <span class="answer-a">{entry.answer}</span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  </article>
+{:else if message.role === "user"}
   <article class="msg msg-user" oncontextmenu={handleContextMenu}>
     <div class="user-card">
       {#if message.attachments?.length}
@@ -653,6 +732,110 @@
 <style>
   .msg {
     width: 100%;
+  }
+
+  .answer-card {
+    width: 100%;
+    min-width: 0;
+    border: 1px solid var(--agy-border);
+    border-radius: var(--agy-r-md);
+    background: var(--agy-surface-1);
+    overflow: hidden;
+  }
+
+  .answer-head-wrap {
+    display: flex;
+    align-items: center;
+    min-height: 28px;
+    padding: 2px 4px;
+  }
+
+  .answer-head-wrap.open {
+    border-bottom: 1px solid var(--agy-border);
+  }
+
+  .answer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+    min-height: 24px;
+    padding: 0 6px;
+    border-radius: var(--agy-r-sm);
+    text-align: left;
+    transition: background 120ms ease;
+  }
+
+  .answer-head:hover {
+    background: var(--agy-surface-hover);
+  }
+
+  .answer-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .answer-icon {
+    color: var(--agy-success);
+    flex-shrink: 0;
+  }
+
+  .answer-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--agy-fg);
+    flex-shrink: 0;
+  }
+
+  .answer-summary {
+    font-size: 12px;
+    color: var(--agy-fg-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  .answer-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--agy-fg-subtle);
+    flex-shrink: 0;
+  }
+
+  .answer-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 10px;
+    min-width: 0;
+  }
+
+  .answer-row + .answer-row {
+    border-top: 1px solid var(--agy-border);
+  }
+
+  .answer-q {
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--agy-fg-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .answer-a {
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.45;
+    color: var(--agy-fg);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   .msg-user {

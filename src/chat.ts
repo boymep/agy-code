@@ -12,7 +12,7 @@ import {
   type ContentBlock,
   type PermissionOutcome,
 } from "./acp";
-import { formatElicitationAnswer } from "./elicitation";
+import { buildElicitationAnswers, formatElicitationAnswer } from "./elicitation";
 import {
   DEFAULT_MCP_CONFIG_PATH,
   DEFAULT_SETTINGS_PATH,
@@ -483,7 +483,7 @@ export function messagesDigest(messages: ChatMessage[]): string {
   const summary = messages
     .map((m) => {
       const toolStatuses = m.tools?.map((t) => t.status).join("") ?? "";
-      return `${m.role}:${m.text.length}:${m.thoughts?.length ?? 0}:${m.tools?.length ?? 0}:${toolStatuses}:${m.parts?.length ?? 0}:${m.images?.length ?? 0}`;
+      return `${m.role}:${m.text.length}:${m.thoughts?.length ?? 0}:${m.tools?.length ?? 0}:${toolStatuses}:${m.parts?.length ?? 0}:${m.images?.length ?? 0}:${m.answers?.length ?? 0}`;
     })
     .join(";");
   const tail = messages.at(-1)?.text.slice(-128) ?? "";
@@ -2710,8 +2710,9 @@ export class ChatController implements vscode.Disposable {
       tab.state.pendingElicitation = undefined;
     }
     if (action === "accept") {
+      const answers = buildElicitationAnswers(entry.prompt, content);
       const answerText = formatElicitationAnswer(entry.prompt, content);
-      if (answerText) {
+      if (answers.length > 0) {
         if (tab.activeAssistantId) {
           const activeIdx = tab.state.messages.findIndex(
             (m) => m.id === tab.activeAssistantId,
@@ -2729,6 +2730,7 @@ export class ChatController implements vscode.Disposable {
           id: randomUUID(),
           role: "user",
           text: answerText,
+          answers,
           timestamp: Date.now(),
         });
         this.post(tab, { type: "state", state: tab.state });

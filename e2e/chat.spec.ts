@@ -1702,7 +1702,7 @@ test.describe("Chat webview", () => {
     errors.assertClean();
   });
 
-  test("renders elicitation answer as a user bubble between prior and subsequent assistant messages", async ({
+  test("renders collapsible answered card between prior and subsequent assistant messages", async ({
     page,
   }) => {
     const errors = attachErrorGuards(page);
@@ -1778,6 +1778,7 @@ test.describe("Chat webview", () => {
             id: "u-elicit",
             role: "user",
             text: "Which database?\nPostgreSQL",
+            answers: [{ question: "Which database?", answer: "PostgreSQL" }],
             timestamp: now + 1,
           },
           {
@@ -1796,14 +1797,136 @@ test.describe("Chat webview", () => {
     await expect(messages.nth(0)).toContainText(
       "Before I start, let me ask one question."
     );
-    await expect(messages.nth(1)).toHaveClass(/msg-user/);
-    await expect(messages.nth(1).locator(".user-text")).toHaveText(
-      "Which database?\nPostgreSQL"
-    );
+
+    const answerMsg = messages.nth(1);
+    await expect(answerMsg).toHaveClass(/msg-answer/);
+    await expect(answerMsg.locator(".answer-card")).toBeVisible();
+    await expect(answerMsg.locator(".user-card")).toHaveCount(0);
+
+    const head = answerMsg.locator(".answer-head");
+    await expect(head).toHaveAttribute("aria-expanded", "false");
+    await expect(answerMsg.locator(".answer-label")).toHaveText("Answered");
+    await expect(answerMsg.locator(".answer-summary")).toHaveText("PostgreSQL");
+    await expect(answerMsg.locator(".answer-count")).toHaveCount(0);
+    await expect(answerMsg.locator(".answer-list")).toHaveCount(0);
+
+    await head.click();
+    await expect(head).toHaveAttribute("aria-expanded", "true");
+    await expect(answerMsg.locator(".answer-summary")).toHaveCount(0);
+    const rows = answerMsg.locator(".answer-row");
+    await expect(rows).toHaveCount(1);
+    await expect(rows.nth(0).locator(".answer-q")).toHaveText("Which database?");
+    await expect(rows.nth(0).locator(".answer-a")).toHaveText("PostgreSQL");
+
+    await head.click();
+    await expect(head).toHaveAttribute("aria-expanded", "false");
+    await expect(answerMsg.locator(".answer-list")).toHaveCount(0);
+    await expect(answerMsg.locator(".answer-summary")).toHaveText("PostgreSQL");
+
     await expect(messages.nth(2)).toHaveClass(/msg-assistant/);
     await expect(messages.nth(2)).toContainText(
       "Great, I will configure PostgreSQL."
     );
+
+    errors.assertClean();
+  });
+
+  test("expands multi-question answered card with stacked rows and zero overflow at 480px and 820px", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await page.setViewportSize({ width: 480, height: 700 });
+    await mountWebview(page, "chat", "dark");
+    const longAnswer =
+      "Use pooling with https://db.internal.example.com/very-long-unbroken-segment-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and retry on transient network failures.";
+    const now = Date.now();
+
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        messages: [
+          {
+            id: "a-1",
+            role: "assistant",
+            text: "Please answer these setup questions.",
+            timestamp: now,
+          },
+          {
+            id: "u-answers",
+            role: "user",
+            text: "",
+            answers: [
+              { question: "Which database?", answer: "PostgreSQL" },
+              { question: "Enable migrations?", answer: "Yes" },
+              { question: "Connection notes?", answer: longAnswer },
+            ],
+            timestamp: now + 1,
+          },
+          {
+            id: "a-2",
+            role: "assistant",
+            text: "Applying those settings now.",
+            timestamp: now + 2,
+          },
+        ],
+      }),
+    });
+
+    await expect(page.locator(".user-card")).toHaveCount(0);
+
+    const card = page.locator(".answer-card");
+    const head = card.locator(".answer-head");
+    await expect(card).toBeVisible();
+    await expect(head).toHaveAttribute("aria-expanded", "false");
+    await expect(card.locator(".answer-list")).toHaveCount(0);
+    await expect(card.locator(".answer-count")).toHaveText("3 questions");
+    await expect(card.locator(".answer-summary")).toHaveText(
+      `PostgreSQL · Yes · ${longAnswer}`
+    );
+
+    const collapsedOverflow = await card.evaluate((el) => ({
+      cardScroll: el.scrollWidth,
+      cardClient: el.clientWidth,
+      docScroll: document.documentElement.scrollWidth,
+      viewport: window.innerWidth,
+    }));
+    expect(collapsedOverflow.cardScroll).toBeLessThanOrEqual(
+      collapsedOverflow.cardClient + 1
+    );
+    expect(collapsedOverflow.docScroll).toBeLessThanOrEqual(
+      collapsedOverflow.viewport + 1
+    );
+
+    await head.click();
+    await expect(head).toHaveAttribute("aria-expanded", "true");
+    await expect(card.locator(".answer-summary")).toHaveCount(0);
+
+    const rows = card.locator(".answer-row");
+    await expect(rows).toHaveCount(3);
+
+    for (let i = 0; i < 3; i += 1) {
+      const qBox = await rows.nth(i).locator(".answer-q").boundingBox();
+      const aBox = await rows.nth(i).locator(".answer-a").boundingBox();
+      expect(qBox).not.toBeNull();
+      expect(aBox).not.toBeNull();
+      expect(aBox!.y).toBeGreaterThan(qBox!.y);
+    }
+
+    for (const width of [480, 820]) {
+      await page.setViewportSize({ width, height: 700 });
+      const overflow = await card.evaluate((el) => ({
+        cardScroll: el.scrollWidth,
+        cardClient: el.clientWidth,
+        docScroll: document.documentElement.scrollWidth,
+        viewport: window.innerWidth,
+      }));
+      expect(overflow.cardScroll).toBeLessThanOrEqual(overflow.cardClient + 1);
+      expect(overflow.docScroll).toBeLessThanOrEqual(overflow.viewport + 1);
+    }
+
+    await head.click();
+    await expect(head).toHaveAttribute("aria-expanded", "false");
+    await expect(card.locator(".answer-list")).toHaveCount(0);
 
     errors.assertClean();
   });

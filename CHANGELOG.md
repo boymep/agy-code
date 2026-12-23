@@ -2,6 +2,9 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.23
+- Detect Windows Remote Control daemons running via Registry Run fallback (`agy server status` in `remote-control` mode), preserve `start` output, extend startup polling, and fall back to `agy server stop`.
+
 ## 0.1.22
 - Default `agyCode.queueBehavior` to `interrupt` (**Send immediately**) and place **Send immediately** on the left in `/settings`.
 

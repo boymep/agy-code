@@ -428,18 +428,27 @@ function extractHttpsUrl(raw: string): string | undefined {
 const STATUS_LINE_RE =
   /^(?:daemon\s+)?(?:status|state|active|состояние)\s*[:=]\s*(.+)$/i;
 const NEGATIVE_STATUS_RE =
-  /\b(not running|stopped|inactive|disabled|dead|failed|ready|not installed|unregistered)\b|не запущен|остановлен|готово|отключено/i;
+  /\b(not running|stopped|inactive|disabled|dead|failed|ready|not installed|not registered|unregistered)\b|не запущен|остановлен|готово|отключено/i;
 const POSITIVE_STATUS_RE =
   /\b(running|active|started|online|connected|live)\b|выполняется|работает|wird ausgeführt|en cours|en ejecución|正在运行|実行中/i;
-const LIVE_PID_RE = /^\s*(?:daemon\s+)?pid\s*[:=]\s*[1-9]\d*\b/im;
+const PID_VALUE_RE = /^\s*(?:daemon\s+)?pid\s*[:=]\s*([1-9]\d*)\b/im;
+const REMOTE_MODE_RE = /^\s*mode\s*[:=]\s*remote-control\b/im;
+const DAEMON_STARTED_RE = /\bremote-control daemon started\b/i;
 const ACTIVE_COUNT_RE = /^\s*active count\s*=\s*[1-9]\d*\b/im;
 const ZERO_ACTIVE_COUNT_RE = /^\s*active count\s*=\s*0\b/im;
 const INSTANCE_NAME_RE = /^\s*instance name\s*[:=]\s*(.+)$/im;
 const TRAILING_URL_HINT_RE = /\s*\((?:find it at\s+)?https?:\/\/[^)]+\)\s*$/i;
-const START_RETRY_DELAYS_MS = [600, 1000] as const;
+const START_RETRY_DELAYS_MS = [700, 1200, 1800, 2500] as const;
 
 function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function splitLines(trimmed: string): string[] {
+  return trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
 }
 
 function isPositiveStatus(text: string): boolean {
@@ -468,7 +477,7 @@ function resolveRemoteStatus(
     return { running: false, statusText: negative };
   }
 
-  if (LIVE_PID_RE.test(trimmed) || ACTIVE_COUNT_RE.test(trimmed)) {
+  if (PID_VALUE_RE.test(trimmed) || ACTIVE_COUNT_RE.test(trimmed)) {
     return { running: true, statusText: "running" };
   }
 
@@ -487,10 +496,7 @@ export function parseRemoteControlOutput(
   fallbackUrl?: string,
 ): RemoteControlStatus {
   const trimmed = stdout.trim();
-  const lines = trimmed
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const lines = splitLines(trimmed);
   const { running, statusText } = resolveRemoteStatus(trimmed, lines);
 
   const rawName = trimmed.match(INSTANCE_NAME_RE)?.[1]?.trim();
@@ -514,6 +520,49 @@ export function parseRemoteControlOutput(
     status.rawOutput = trimmed;
   }
   return status;
+}
+
+export function parseServerRemoteStatus(stdout: string): {
+  running: boolean;
+  statusText?: string;
+  rawOutput?: string;
+} {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return { running: false };
+  }
+  const lines = splitLines(trimmed);
+  if (
+    resolveRemoteStatus(trimmed, lines).running &&
+    REMOTE_MODE_RE.test(trimmed)
+  ) {
+    const pid = trimmed.match(PID_VALUE_RE)?.[1];
+    return {
+      running: true,
+      statusText: pid ? `running (PID ${pid})` : "running",
+      rawOutput: trimmed,
+    };
+  }
+  return { running: false, rawOutput: trimmed };
+}
+
+export function mergeServerRemoteStatus(
+  remote: RemoteControlStatus,
+  serverStdout: string,
+): RemoteControlStatus {
+  if (remote.running) {
+    return remote;
+  }
+  const server = parseServerRemoteStatus(serverStdout);
+  if (!server.running) {
+    return remote;
+  }
+  return {
+    ...remote,
+    running: true,
+    statusText: server.statusText ?? "running",
+    rawOutput: [remote.rawOutput, server.rawOutput].filter(Boolean).join("\n\n"),
+  };
 }
 
 function formatRemoteError(err: unknown): Error {
@@ -542,7 +591,16 @@ export async function getRemoteControlStatus(
   fallbackUrl?: string,
 ): Promise<RemoteControlStatus> {
   const stdout = await runRemoteAgy(["status"], output);
-  return parseRemoteControlOutput(stdout, fallbackUrl);
+  const parsed = parseRemoteControlOutput(stdout, fallbackUrl);
+  if (parsed.running) {
+    return parsed;
+  }
+  try {
+    const serverStdout = await runAgy(["server", "status"], output);
+    return mergeServerRemoteStatus(parsed, serverStdout);
+  } catch {
+    return parsed;
+  }
 }
 
 export async function startRemoteControl(
@@ -559,6 +617,7 @@ export async function startRemoteControl(
     args.push("--session");
   }
   const stdout = await runRemoteAgy(args, output);
+  const startStdout = stdout.trim();
   const startUrl = extractHttpsUrl(stdout);
   let status = await getRemoteControlStatus(output, startUrl);
   for (const delayMs of START_RETRY_DELAYS_MS) {
@@ -568,6 +627,15 @@ export async function startRemoteControl(
     await wait(delayMs);
     status = await getRemoteControlStatus(output, startUrl);
   }
+  if (!status.running && startStdout) {
+    if (!DAEMON_STARTED_RE.test(startStdout)) {
+      throw new Error(startStdout);
+    }
+    return {
+      ...status,
+      rawOutput: [startStdout, status.rawOutput].filter(Boolean).join("\n\n"),
+    };
+  }
   return status;
 }
 
@@ -575,5 +643,12 @@ export async function stopRemoteControl(
   output?: vscode.OutputChannel,
 ): Promise<RemoteControlStatus> {
   await runRemoteAgy(["stop"], output);
-  return getRemoteControlStatus(output);
+  let status = await getRemoteControlStatus(output);
+  if (status.running) {
+    try {
+      await runAgy(["server", "stop"], output);
+    } catch {}
+    status = await getRemoteControlStatus(output);
+  }
+  return status;
 }

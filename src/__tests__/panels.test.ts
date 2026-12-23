@@ -3,8 +3,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const configStore = vi.hoisted(() => ({
-  values: {} as Record<string, unknown>,
+const { configStore, execFileMock } = vi.hoisted(() => ({
+  configStore: {
+    values: {} as Record<string, unknown>,
+  },
+  execFileMock: vi.fn<
+    (
+      file: string,
+      args: string[],
+      options: unknown,
+    ) => Promise<{ stdout: string; stderr: string }>
+  >(),
+}));
+
+vi.mock("node:child_process", () => ({
+  execFile: Object.assign(vi.fn(), {
+    [Symbol.for("nodejs.util.promisify.custom")]: execFileMock,
+  }),
 }));
 
 vi.mock("vscode", () => ({
@@ -22,13 +37,18 @@ import {
   REMOTE_DASHBOARD_URL,
   addPermissionRule,
   formatSettingUpdateError,
+  getRemoteControlStatus,
+  mergeServerRemoteStatus,
   parseMcpListOutput,
   parsePluginListOutput,
   parseRemoteControlOutput,
+  parseServerRemoteStatus,
   readPermissionsConfig,
   readQueueBehavior,
   removePermissionRule,
   setPermissionFlag,
+  startRemoteControl,
+  stopRemoteControl,
 } from "../panels";
 
 describe("parseMcpListOutput", () => {
@@ -502,6 +522,330 @@ describe("parseRemoteControlOutput", () => {
       dashboardUrl: "https://antigravity.google.com",
       rawOutput: raw,
     });
+  });
+
+  it("parses Windows not registered output with instance name and account", () => {
+    const raw = [
+      "Daemon status: not registered",
+      "Instance name: WorkPC (find it at https://antigravity.google.com)",
+      "Signed in as: user@example.com",
+    ].join("\n");
+
+    expect(parseRemoteControlOutput(raw)).toEqual({
+      running: false,
+      statusText: "not registered",
+      instanceName: "WorkPC",
+      dashboardUrl: "https://antigravity.google.com",
+      rawOutput: raw,
+    });
+  });
+});
+
+describe("parseServerRemoteStatus and mergeServerRemoteStatus", () => {
+  const remoteNotRegistered = parseRemoteControlOutput(
+    [
+      "Daemon status: not registered",
+      "Instance name: WorkPC (find it at https://antigravity.google.com)",
+      "Signed in as: user@example.com",
+    ].join("\n"),
+  );
+
+  it("detects running remote-control server with PID and merges into remote status", () => {
+    const serverOut = [
+      "Status: running",
+      "PID: 4188",
+      "Address: http://127.0.0.1:55358",
+      "Mode: remote-control",
+      "Version: 1.6.2",
+      "Active turns: 0",
+    ].join("\n");
+
+    expect(parseServerRemoteStatus(serverOut)).toEqual({
+      running: true,
+      statusText: "running (PID 4188)",
+      rawOutput: serverOut,
+    });
+
+    expect(mergeServerRemoteStatus(remoteNotRegistered, serverOut)).toEqual({
+      running: true,
+      statusText: "running (PID 4188)",
+      instanceName: "WorkPC",
+      dashboardUrl: "https://antigravity.google.com",
+      rawOutput: `${remoteNotRegistered.rawOutput}\n\n${serverOut}`,
+    });
+  });
+
+  it("returns running without PID suffix when PID is absent", () => {
+    const serverOut = "Status: running\nMode: remote-control\n";
+
+    expect(parseServerRemoteStatus(serverOut)).toEqual({
+      running: true,
+      statusText: "running",
+      rawOutput: serverOut.trim(),
+    });
+  });
+
+  it("treats running local server without remote-control mode as not running", () => {
+    const localServerOut = [
+      "Status: running",
+      "PID: 4188",
+      "Mode: local",
+    ].join("\n");
+
+    expect(parseServerRemoteStatus(localServerOut)).toEqual({
+      running: false,
+      rawOutput: localServerOut,
+    });
+    expect(mergeServerRemoteStatus(remoteNotRegistered, localServerOut)).toBe(
+      remoteNotRegistered,
+    );
+
+    const noModeOut = "Status: running\nPID: 4188";
+    expect(parseServerRemoteStatus(noModeOut).running).toBe(false);
+    expect(mergeServerRemoteStatus(remoteNotRegistered, noModeOut)).toBe(
+      remoteNotRegistered,
+    );
+  });
+
+  it("treats inactive and empty server status as not running", () => {
+    expect(parseServerRemoteStatus("Status: inactive\n")).toEqual({
+      running: false,
+      rawOutput: "Status: inactive",
+    });
+    expect(
+      mergeServerRemoteStatus(remoteNotRegistered, "Status: inactive"),
+    ).toBe(remoteNotRegistered);
+
+    expect(parseServerRemoteStatus("   \n")).toEqual({ running: false });
+  });
+
+  it("returns remote status unchanged when already running", () => {
+    const runningRemote = parseRemoteControlOutput(
+      "Daemon status: running\nInstance name: WorkPC",
+    );
+    const serverOut = "Status: running\nPID: 4188\nMode: remote-control";
+
+    expect(mergeServerRemoteStatus(runningRemote, serverOut)).toBe(
+      runningRemote,
+    );
+  });
+});
+
+describe("remote control CLI helpers", () => {
+  const notRegisteredOut = [
+    "Daemon status: not registered",
+    "Instance name: WorkPC (find it at https://antigravity.google.com)",
+    "Signed in as: user@example.com",
+  ].join("\n");
+
+  const runningServerOut = [
+    "Status: running",
+    "PID: 4188",
+    "Address: http://127.0.0.1:55358",
+    "Mode: remote-control",
+    "Version: 1.6.2",
+    "Active turns: 0",
+  ].join("\n");
+
+  afterEach(() => {
+    vi.useRealTimers();
+    execFileMock.mockReset();
+    configStore.values = {};
+  });
+
+  it("getRemoteControlStatus falls back to agy server status when not registered", async () => {
+    configStore.values.binaryPath = "agy";
+    execFileMock.mockImplementation(async (_file, args) => {
+      if (args.join(" ") === "remote-control status") {
+        return { stdout: notRegisteredOut, stderr: "" };
+      }
+      if (args.join(" ") === "server status") {
+        return { stdout: runningServerOut, stderr: "" };
+      }
+      throw new Error(`Unexpected args: ${args.join(" ")}`);
+    });
+
+    const status = await getRemoteControlStatus();
+
+    expect(status).toEqual({
+      running: true,
+      statusText: "running (PID 4188)",
+      instanceName: "WorkPC",
+      dashboardUrl: "https://antigravity.google.com",
+      rawOutput: `${notRegisteredOut}\n\n${runningServerOut}`,
+    });
+    expect(execFileMock.mock.calls.map(([, args]) => args)).toEqual([
+      ["remote-control", "status"],
+      ["server", "status"],
+    ]);
+  });
+
+  it("getRemoteControlStatus ignores agy server status errors cleanly", async () => {
+    configStore.values.binaryPath = "agy";
+    execFileMock.mockImplementation(async (_file, args) => {
+      if (args.join(" ") === "remote-control status") {
+        return { stdout: notRegisteredOut, stderr: "" };
+      }
+      if (args.join(" ") === "server status") {
+        throw Object.assign(new Error("exit 1"), { stderr: "unknown command" });
+      }
+      throw new Error(`Unexpected args: ${args.join(" ")}`);
+    });
+
+    const status = await getRemoteControlStatus();
+
+    expect(status).toEqual({
+      running: false,
+      statusText: "not registered",
+      instanceName: "WorkPC",
+      dashboardUrl: "https://antigravity.google.com",
+      rawOutput: notRegisteredOut,
+    });
+  });
+
+  it("startRemoteControl detects running once agy server status flips to remote-control", async () => {
+    vi.useFakeTimers();
+    configStore.values.binaryPath = "agy";
+    let serverChecks = 0;
+
+    execFileMock.mockImplementation(async (_file, args) => {
+      const cmd = args.join(" ");
+      if (cmd === "remote-control start --name WorkPC") {
+        return {
+          stdout: "Access is denied.\nRemote-control daemon started.\n",
+          stderr: "",
+        };
+      }
+      if (cmd === "remote-control status") {
+        return { stdout: notRegisteredOut, stderr: "" };
+      }
+      if (cmd === "server status") {
+        serverChecks += 1;
+        return {
+          stdout: serverChecks < 3 ? "Status: inactive\n" : runningServerOut,
+          stderr: "",
+        };
+      }
+      throw new Error(`Unexpected args: ${cmd}`);
+    });
+
+    const promise = startRemoteControl("WorkPC");
+    await vi.runAllTimersAsync();
+    const status = await promise;
+
+    expect(serverChecks).toBe(3);
+    expect(status).toEqual({
+      running: true,
+      statusText: "running (PID 4188)",
+      instanceName: "WorkPC",
+      dashboardUrl: "https://antigravity.google.com",
+      rawOutput: `${notRegisteredOut}\n\n${runningServerOut}`,
+    });
+  });
+
+  it("startRemoteControl preserves start warnings in rawOutput when daemon started but still inactive", async () => {
+    vi.useFakeTimers();
+    configStore.values.binaryPath = "agy";
+    const startOut = [
+      "schtasks failed: Access is denied.",
+      "Falling back to HKCU Run key.",
+      "Remote-control daemon started.",
+    ].join("\n");
+
+    execFileMock.mockImplementation(async (_file, args) => {
+      const cmd = args.join(" ");
+      if (cmd === "remote-control start") {
+        return { stdout: startOut, stderr: "" };
+      }
+      if (cmd === "remote-control status") {
+        return { stdout: notRegisteredOut, stderr: "" };
+      }
+      if (cmd === "server status") {
+        return { stdout: "Status: inactive\n", stderr: "" };
+      }
+      throw new Error(`Unexpected args: ${cmd}`);
+    });
+
+    const promise = startRemoteControl();
+    await vi.runAllTimersAsync();
+    const status = await promise;
+
+    expect(status).toEqual({
+      running: false,
+      statusText: "not registered",
+      instanceName: "WorkPC",
+      dashboardUrl: "https://antigravity.google.com",
+      rawOutput: `${startOut}\n\n${notRegisteredOut}`,
+    });
+  });
+
+  it("startRemoteControl throws when start outputs unexpected text while still not running", async () => {
+    vi.useFakeTimers();
+    configStore.values.binaryPath = "agy";
+    const unexpectedOut = "Sign in required before starting remote control.";
+
+    execFileMock.mockImplementation(async (_file, args) => {
+      const cmd = args.join(" ");
+      if (cmd === "remote-control start") {
+        return { stdout: unexpectedOut, stderr: "" };
+      }
+      if (cmd === "remote-control status") {
+        return { stdout: notRegisteredOut, stderr: "" };
+      }
+      if (cmd === "server status") {
+        return { stdout: "Status: inactive\n", stderr: "" };
+      }
+      throw new Error(`Unexpected args: ${cmd}`);
+    });
+
+    const promise = startRemoteControl();
+    const assertion = expect(promise).rejects.toThrow(unexpectedOut);
+    await vi.runAllTimersAsync();
+    await assertion;
+  });
+
+  it("stopRemoteControl falls back to agy server stop when shared server stays running", async () => {
+    configStore.values.binaryPath = "agy";
+    let serverRunning = true;
+
+    execFileMock.mockImplementation(async (_file, args) => {
+      const cmd = args.join(" ");
+      if (cmd === "remote-control stop") {
+        return { stdout: "", stderr: "" };
+      }
+      if (cmd === "remote-control status") {
+        return { stdout: notRegisteredOut, stderr: "" };
+      }
+      if (cmd === "server status") {
+        return {
+          stdout: serverRunning ? runningServerOut : "Status: inactive\n",
+          stderr: "",
+        };
+      }
+      if (cmd === "server stop") {
+        serverRunning = false;
+        return { stdout: "Server stopped.\n", stderr: "" };
+      }
+      throw new Error(`Unexpected args: ${cmd}`);
+    });
+
+    const status = await stopRemoteControl();
+
+    expect(status).toEqual({
+      running: false,
+      statusText: "not registered",
+      instanceName: "WorkPC",
+      dashboardUrl: "https://antigravity.google.com",
+      rawOutput: notRegisteredOut,
+    });
+    expect(execFileMock.mock.calls.map(([, args]) => args)).toEqual([
+      ["remote-control", "stop"],
+      ["remote-control", "status"],
+      ["server", "status"],
+      ["server", "stop"],
+      ["remote-control", "status"],
+      ["server", "status"],
+    ]);
   });
 });
 

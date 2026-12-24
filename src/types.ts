@@ -189,12 +189,15 @@ export interface ChatMessage {
   streaming?: boolean;
 }
 
+export type SessionTabStatus = "idle" | "running" | "unread";
+
 export interface SidebarSession {
   sessionId: string;
   title: string;
   updatedAt: string;
   active: boolean;
   running: boolean;
+  tabStatus?: SessionTabStatus;
   archived: boolean;
 }
 

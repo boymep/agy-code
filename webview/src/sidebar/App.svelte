@@ -257,6 +257,7 @@
 {#snippet sessionRow(session: SidebarSession, isArchived: boolean)}
   {@const isActive = !isArchived && session.active}
   {@const isRenaming = renamingSessionId === session.sessionId}
+  {@const tabStatus = session.tabStatus ?? (session.running ? "running" : undefined)}
   <div
     class="session-row"
     class:is-active={isActive}
@@ -289,8 +290,16 @@
             sessionId: session.sessionId,
           })}
       >
-        {#if session.running}
-          <span class="pulse-dot" aria-label="Running"></span>
+        {#if tabStatus === "running"}
+          <span class="pulse-dot" aria-label="Running" title="Running"></span>
+        {:else if tabStatus === "unread"}
+          <span
+            class="status-dot is-unread"
+            aria-label="Needs attention"
+            title="Ready / needs attention"
+          ></span>
+        {:else if tabStatus === "idle"}
+          <span class="status-dot is-idle" aria-label="Open" title="Open tab"></span>
         {/if}
         <span class="session-title">{session.title || "Untitled session"}</span>
       </button>

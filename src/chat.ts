@@ -85,6 +85,7 @@ import type {
   QueuedPrompt,
   SelectionContext,
   SessionSummary,
+  SessionTabStatus,
   SlashCommand,
   ToolCall,
   ToolDiff,
@@ -554,6 +555,7 @@ export interface ChatSidebarBridge {
   touchSession: (sessionId: string) => void;
   setActiveSession: (sessionId?: string) => void;
   setRunning: (sessionId: string, running: boolean) => void;
+  setTabStatus?: (sessionId: string, status: SessionTabStatus | null) => void;
   getCustomTitle: (sessionId: string) => string | undefined;
   getSessionUpdatedAt: (sessionId: string) => string | undefined;
   applyServerSessions: (sessions: SessionSummary[]) => void;
@@ -589,6 +591,13 @@ interface ChatTab {
   refreshAssistantId?: string;
   pendingPermissions: Map<string, PendingPermissionEntry>;
   pendingElicitations: Map<string, PendingElicitationEntry>;
+  /** Whether the tab has an unread finished/errored turn from the background. */
+  unread?: boolean;
+  /** Last status-dot icon state applied to the webview panel. */
+  iconState?: SessionTabStatus;
+  /** Last sessionId/status reported to the sidebar for this tab. */
+  reportedSidebarSessionId?: string;
+  reportedSidebarStatus?: SessionTabStatus;
 }
 
 function isModeConfigOption(opt: ConfigOption): boolean {
@@ -1222,6 +1231,8 @@ export class ChatController implements vscode.Disposable {
             vscode.ViewColumn.Active,
           false,
         );
+        existing.unread = false;
+        this.syncTabIcon(existing);
         this.lastFocusedSessionId = sessionId;
         this.sidebar.setActiveSession(sessionId);
         this.post(existing, { type: "focusComposer" });
@@ -1310,6 +1321,7 @@ export class ChatController implements vscode.Disposable {
         this.lastFocusedSessionId = created.sessionId;
       }
       this.sidebar.markDraft(created.sessionId);
+      this.syncTabIcon(tab);
       if (tab.panel.active) {
         this.sidebar.setActiveSession(undefined);
       }
@@ -1663,6 +1675,8 @@ export class ChatController implements vscode.Disposable {
 
     if (target) {
       target.panel.reveal(target.panel.viewColumn ?? vscode.ViewColumn.Active);
+      target.unread = false;
+      this.syncTabIcon(target);
       this.post(target, { type: "focusComposer" });
       return;
     }
@@ -1714,11 +1728,13 @@ export class ChatController implements vscode.Disposable {
   }
 
   private resolvePendingWithAllow(tab: ChatTab): void {
+    let resolvedAny = false;
     for (const [requestId, entry] of Array.from(tab.pendingPermissions.entries())) {
       const option = pickAllowOption(entry.prompt.options);
       if (!option) {
         continue;
       }
+      resolvedAny = true;
       tab.pendingPermissions.delete(requestId);
       if (tab.state.pendingPermission?.requestId === requestId) {
         tab.state.pendingPermission =
@@ -1726,6 +1742,9 @@ export class ChatController implements vscode.Disposable {
       }
       entry.resolve({ outcome: "selected", optionId: option.optionId });
       this.post(tab, { type: "permissionResolved", requestId });
+    }
+    if (resolvedAny) {
+      this.syncTabIcon(tab);
     }
   }
 
@@ -1851,10 +1870,6 @@ export class ChatController implements vscode.Disposable {
         vscode.Uri.joinPath(this.extensionUri, "media"),
       ],
     };
-    panel.iconPath = {
-      light: vscode.Uri.joinPath(this.extensionUri, "media", "agy-tab-light.svg"),
-      dark: vscode.Uri.joinPath(this.extensionUri, "media", "agy-tab-dark.svg"),
-    };
     panel.webview.html = buildWebviewHtml(
       panel.webview,
       this.extensionUri,
@@ -1893,6 +1908,8 @@ export class ChatController implements vscode.Disposable {
       pendingElicitations: new Map(),
     };
 
+    this.syncTabIcon(tab);
+
     if (panel.active || !this.lastFocusedSessionId) {
       this.lastFocusedSessionId = sessionId;
     }
@@ -1903,6 +1920,8 @@ export class ChatController implements vscode.Disposable {
 
     panel.onDidChangeViewState((event) => {
       if (event.webviewPanel.active) {
+        tab.unread = false;
+        this.syncTabIcon(tab);
         this.lastFocusedSessionId = tab.state.sessionId;
         if (tab.persisted && !tab.state.sessionId.startsWith("pending-")) {
           this.sidebar.setActiveSession(tab.state.sessionId);
@@ -1924,11 +1943,20 @@ export class ChatController implements vscode.Disposable {
       }
       tab.pendingElicitations.clear();
       tab.state.pendingElicitation = undefined;
-      this.tabs.delete(tab.state.sessionId);
+      if (this.tabs.get(tab.state.sessionId) === tab) {
+        this.tabs.delete(tab.state.sessionId);
+      }
       if (this.lastFocusedSessionId === tab.state.sessionId) {
         this.lastFocusedSessionId = undefined;
       }
       this.sidebar.setRunning(tab.state.sessionId, false);
+      if (
+        tab.state.sessionId &&
+        !tab.state.sessionId.startsWith("pending-") &&
+        !this.tabs.has(tab.state.sessionId)
+      ) {
+        this.sidebar.setTabStatus?.(tab.state.sessionId, null);
+      }
       if (!this.shuttingDown) {
         if (tab.state.running && !tab.state.sessionId.startsWith("pending-")) {
           this.acp.cancel(tab.state.sessionId);
@@ -2504,6 +2532,7 @@ export class ChatController implements vscode.Disposable {
           retriedWaitingInput = true;
           this.clearPendingPermissions(tab);
           this.clearPendingElicitations(tab);
+          this.syncTabIcon(tab);
           if (
             !tab.cancellingPrompt &&
             !tab.state.sessionId.startsWith("pending-")
@@ -2712,7 +2741,9 @@ export class ChatController implements vscode.Disposable {
     tab.state.messages.push(userMessage, assistantMessage);
     tab.activeAssistantId = assistantMessage.id;
     tab.state.running = true;
+    tab.unread = false;
     tab.state.error = undefined;
+    this.syncTabIcon(tab);
     this.syncRecovery(tab);
 
     let titleUpdated = false;
@@ -2830,12 +2861,16 @@ export class ChatController implements vscode.Disposable {
         stopReason: res.stopReason,
       });
       if (res.stopReason !== "cancelled" && tab.state.queued.length === 0) {
+        if (!tab.panel.active) {
+          tab.unread = true;
+        }
         this.maybeNotify(
           "Agy Code — Done",
           tab.state.title?.trim() || "Agent finished working",
         );
       }
       void this.drainQueue(tab);
+      this.syncTabIcon(tab);
     } catch (err) {
       if (tab.disposed || tab.turnToken !== token) {
         return;
@@ -2876,10 +2911,62 @@ export class ChatController implements vscode.Disposable {
         this.post(tab, { type: "error", message });
       }
       this.post(tab, { type: "turnDone", messageId: finalAssistant.id });
+      if (!tab.panel.active) {
+        tab.unread = true;
+      }
+      this.syncTabIcon(tab);
       this.maybeNotify(
         "Agy Code — Error",
         message.trim() || tab.state.title?.trim() || "Agent encountered an error",
       );
+    }
+  }
+
+  private computeTabIconState(tab: ChatTab): SessionTabStatus {
+    if (
+      tab.unread ||
+      tab.pendingPermissions.size > 0 ||
+      tab.pendingElicitations.size > 0
+    ) {
+      return "unread";
+    }
+    if (tab.state.running) {
+      return "running";
+    }
+    return "idle";
+  }
+
+  private syncTabIcon(tab: ChatTab): void {
+    if (tab.disposed) {
+      return;
+    }
+    const next = this.computeTabIconState(tab);
+    if (tab.iconState !== next) {
+      tab.iconState = next;
+      const suffix = next === "idle" ? "" : `-${next}`;
+      tab.panel.iconPath = {
+        light: vscode.Uri.joinPath(
+          this.extensionUri,
+          "media",
+          `agy-tab-light${suffix}.svg`,
+        ),
+        dark: vscode.Uri.joinPath(
+          this.extensionUri,
+          "media",
+          `agy-tab-dark${suffix}.svg`,
+        ),
+      };
+    }
+    const sessionId = tab.state.sessionId;
+    if (
+      sessionId &&
+      !sessionId.startsWith("pending-") &&
+      (tab.reportedSidebarSessionId !== sessionId ||
+        tab.reportedSidebarStatus !== next)
+    ) {
+      tab.reportedSidebarSessionId = sessionId;
+      tab.reportedSidebarStatus = next;
+      this.sidebar.setTabStatus?.(sessionId, next);
     }
   }
 
@@ -2926,6 +3013,8 @@ export class ChatController implements vscode.Disposable {
     this.finishStreaming(tab, "failed");
     tab.activeAssistantId = undefined;
     tab.state.running = false;
+    tab.unread = false;
+    this.syncTabIcon(tab);
     this.sidebar.setRunning(tab.state.sessionId, false);
     if (activeId) {
       const idx = tab.state.messages.findIndex((m) => m.id === activeId);
@@ -3063,6 +3152,7 @@ export class ChatController implements vscode.Disposable {
       tab.state.pendingPermission =
         tab.pendingPermissions.values().next().value?.prompt;
     }
+    this.syncTabIcon(tab);
     if (alwaysAllow && entry.prompt.alwaysAllowRule && !cancelled) {
       const ruleText = formatPermissionRule(entry.prompt.alwaysAllowRule);
       try {
@@ -3122,6 +3212,7 @@ export class ChatController implements vscode.Disposable {
       tab.state.pendingElicitation =
         tab.pendingElicitations.values().next().value?.prompt;
     }
+    this.syncTabIcon(tab);
     if (action === "accept") {
       const answers = buildElicitationAnswers(entry.prompt, content);
       const answerText = formatElicitationAnswer(entry.prompt, content);
@@ -3715,6 +3806,7 @@ export class ChatController implements vscode.Disposable {
       type: "permissionRequest",
       prompt,
     });
+    this.syncTabIcon(tab);
     this.maybeNotify(
       "Agy Code — Approval needed",
       req.title?.trim() || tab.state.title?.trim() || "Agent needs your approval",
@@ -3745,6 +3837,7 @@ export class ChatController implements vscode.Disposable {
       type: "elicitationRequest",
       prompt,
     });
+    this.syncTabIcon(tab);
     this.maybeNotify(
       "Agy Code — Input needed",
       req.message?.trim() ||

@@ -237,6 +237,22 @@ textarea:focus-visible {
   animation: agy-pulse 1.3s ease-in-out infinite;
 }
 
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.status-dot.is-unread {
+  background: #e8853d;
+}
+
+.status-dot.is-idle {
+  background: var(--agy-fg-subtle);
+}
+
 @keyframes agy-pulse {
   0%,
   100% {

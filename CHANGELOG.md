@@ -2,6 +2,9 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.25
+- Add status dots on editor chat tabs (blue while running, orange on background completion, errors, or pending approvals/questions) and open-tab status dots in the Sessions sidebar (gray when open and idle, blue while running, orange when unread or awaiting attention), originally contributed by [@EthanLiao](https://github.com/EthanLiao) in [#1](https://github.com/boymep/agy-code/pull/1).
+
 ## 0.1.24
 - Add silent native macOS/Windows OS notifications when unfocused (`agyCode.notifications` / **Notifications** in `/settings`), `/artifact` (`/artifacts`) session markdown artifact browser, styled sidebar quota reset tooltips, and `---` horizontal dividers in the composer and user messages.
 - Fix stuck `Writing…` streaming indicators after turn completion, revalidate overwritten local image previews and Lightbox views, and clarify **Mask sensitive data & PII** in `/settings`.

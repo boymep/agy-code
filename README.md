@@ -88,6 +88,10 @@ code --install-extension boymep.agy-code
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for project layout, local build/test commands, and commit conventions.
 
+## Contributors
+
+Thanks to everyone who has contributed to **Agy Code**: [@EthanLiao](https://github.com/EthanLiao)
+
 ## License
 
 [MIT](LICENSE) © 2026 [boymep](https://github.com/boymep/agy-code)

@@ -4169,6 +4169,7 @@ describe("ChatController native notifications", () => {
       cancel: vi.fn(),
     } as unknown as AcpClient;
 
+    const setTabStatus = vi.fn();
     const sidebar: ChatSidebarBridge = {
       upsertSession: vi.fn(),
       markDraft: vi.fn(),
@@ -4177,6 +4178,7 @@ describe("ChatController native notifications", () => {
       touchSession: vi.fn(),
       setActiveSession: vi.fn(),
       setRunning: vi.fn(),
+      setTabStatus,
       getCustomTitle: vi.fn(() => undefined),
       getSessionUpdatedAt: vi.fn(() => undefined),
       applyServerSessions: vi.fn(),
@@ -4192,6 +4194,7 @@ describe("ChatController native notifications", () => {
     return {
       chat,
       prompts,
+      setTabStatus,
       emitPermission: (req: AcpPermissionRequest) => permissionListener?.(req),
       emitElicitation: (req: AcpElicitationRequest) =>
         elicitationListener?.(req),
@@ -4927,5 +4930,425 @@ describe("ChatController artifacts modal", () => {
       await rm(brainDir, { recursive: true, force: true });
       await rm(outsideDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("ChatController tab status dot", () => {
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  interface PendingPrompt {
+    resolve: (res: { stopReason?: string }) => void;
+    reject: (err: Error) => void;
+  }
+
+  const readIconPaths = (iconPath: unknown): { light?: string; dark?: string } => {
+    const icon = iconPath as
+      | { light?: { fsPath?: string }; dark?: { fsPath?: string } }
+      | undefined;
+    return {
+      light: icon?.light?.fsPath,
+      dark: icon?.dark?.fsPath,
+    };
+  };
+
+  const expectTabIcon = (
+    iconPath: unknown,
+    state: "idle" | "running" | "unread",
+  ): void => {
+    const suffix = state === "idle" ? "" : `-${state}`;
+    expect(readIconPaths(iconPath)).toEqual({
+      light: `/ext/media/agy-tab-light${suffix}.svg`,
+      dark: `/ext/media/agy-tab-dark${suffix}.svg`,
+    });
+  };
+
+  const makeHarness = (currentModeId = "default") => {
+    let permissionListener: ((req: AcpPermissionRequest) => void) | undefined;
+    let elicitationListener: ((req: AcpElicitationRequest) => void) | undefined;
+    const prompts: PendingPrompt[] = [];
+
+    const acp = {
+      onUpdate: () => () => undefined,
+      onPermission: (cb: (req: AcpPermissionRequest) => void) => {
+        permissionListener = cb;
+        return () => {
+          permissionListener = undefined;
+        };
+      },
+      onElicitation: (cb: (req: AcpElicitationRequest) => void) => {
+        elicitationListener = cb;
+        return () => {
+          elicitationListener = undefined;
+        };
+      },
+      newSession: vi.fn(async () => ({
+        sessionId: "sess-status-dot",
+        configOptions: [],
+        modes: [
+          { id: "default", name: "Default" },
+          { id: "auto", name: "Auto" },
+        ],
+        currentModeId,
+      })),
+      listSessions: vi.fn(async () => []),
+      loadSession: vi.fn(async () => ({
+        configOptions: [],
+        modes: [],
+        currentModeId,
+      })),
+      prompt: vi.fn(
+        () =>
+          new Promise<{ stopReason?: string }>((resolve, reject) => {
+            prompts.push({ resolve, reject });
+          }),
+      ),
+      setMode: vi.fn(async () => undefined),
+      setConfigOption: vi.fn(async () => []),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const setTabStatus = vi.fn();
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      setTabStatus,
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+
+    return {
+      chat,
+      prompts,
+      setTabStatus,
+      emitPermission: (req: AcpPermissionRequest) => permissionListener?.(req),
+      emitElicitation: (req: AcpElicitationRequest) =>
+        elicitationListener?.(req),
+    };
+  };
+
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  it("transitions idle -> running -> unread on background completion -> idle on focus", async () => {
+    const { chat, prompts, setTabStatus } = makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "idle");
+    expect(setTabStatus.mock.calls).toEqual([["sess-status-dot", "idle"]]);
+
+    panel.emitMessage({ type: "send", text: "Background task", attachments: [] });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "running");
+    expect(setTabStatus).toHaveBeenLastCalledWith("sess-status-dot", "running");
+
+    panel.emitViewState({ active: false });
+    expectTabIcon(panel.iconPath, "running");
+
+    prompts[0].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "unread");
+    expect(setTabStatus).toHaveBeenLastCalledWith("sess-status-dot", "unread");
+
+    panel.emitViewState({ active: true });
+    expectTabIcon(panel.iconPath, "idle");
+    expect(setTabStatus).toHaveBeenLastCalledWith("sess-status-dot", "idle");
+
+    panel.dispose();
+    expect(setTabStatus).toHaveBeenLastCalledWith("sess-status-dot", null);
+
+    chat.dispose();
+  });
+
+  it("reports sidebar tabStatus for existing sessions and clears it on tab disposal", async () => {
+    const { chat, setTabStatus } = makeHarness();
+
+    await chat.openExistingSession("sess-existing-dot", "Existing Session");
+    const panel = mocks.panels[0];
+    expectTabIcon(panel.iconPath, "idle");
+    expect(setTabStatus.mock.calls).toEqual([["sess-existing-dot", "idle"]]);
+
+    panel.dispose();
+    expect(setTabStatus).toHaveBeenLastCalledWith("sess-existing-dot", null);
+
+    chat.dispose();
+  });
+
+  it("transitions idle -> running -> idle when a turn completes on the active tab", async () => {
+    const { chat, prompts } = makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "idle");
+
+    panel.emitMessage({ type: "send", text: "Active task", attachments: [] });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "running");
+
+    prompts[0].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "idle");
+
+    chat.dispose();
+  });
+
+  it("transitions running -> unread on background error -> idle on focus, and running -> idle on active error", async () => {
+    const { chat, prompts } = makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Background error", attachments: [] });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "running");
+
+    panel.emitViewState({ active: false });
+    prompts[0].reject(new Error("Request failed"));
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "unread");
+
+    panel.emitViewState({ active: true });
+    expectTabIcon(panel.iconPath, "idle");
+
+    panel.emitMessage({ type: "send", text: "Active error", attachments: [] });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "running");
+
+    prompts[1].reject(new Error("Active failure"));
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "idle");
+
+    chat.dispose();
+  });
+
+  it("transitions running -> idle on cancelled turns without marking unread", async () => {
+    const { chat, prompts } = makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Cancelled response", attachments: [] });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "running");
+
+    panel.emitViewState({ active: false });
+    prompts[0].resolve({ stopReason: "cancelled" });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "idle");
+
+    panel.emitMessage({ type: "send", text: "User cancel", attachments: [] });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "running");
+
+    panel.emitViewState({ active: false });
+    panel.emitMessage({ type: "cancel" });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "idle");
+
+    prompts[1].reject(new Error("Aborted"));
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "idle");
+
+    chat.dispose();
+  });
+
+  it("stays running while draining a queue and only marks unread after the final prompt finishes in background", async () => {
+    mocks.setConfigValue("queueBehavior", "queue");
+    const { chat, prompts } = makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "First queued", attachments: [] });
+    await flushMicrotasks();
+    panel.emitMessage({ type: "send", text: "Second queued", attachments: [] });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "running");
+
+    panel.emitViewState({ active: false });
+    prompts[0].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "running");
+
+    prompts[1].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "unread");
+
+    panel.emitViewState({ active: true });
+    expectTabIcon(panel.iconPath, "idle");
+
+    chat.dispose();
+  });
+
+  it("switches running -> unread -> running for manual permissions and elicitations, while auto rules stay running", async () => {
+    const { chat, prompts, setTabStatus, emitPermission, emitElicitation } =
+      makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Run checks", attachments: [] });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "running");
+    panel.emitViewState({ active: false });
+
+    const options: PermissionOption[] = [
+      { optionId: "allow", name: "Allow", kind: "allow_once" },
+      { optionId: "deny", name: "Deny", kind: "reject_once" },
+    ];
+
+    mocks.readPermissionsConfig.mockResolvedValueOnce({
+      allow: ["command(npm test*)"],
+      ask: [],
+      deny: [],
+      allowNonWorkspaceAccess: false,
+      enableTerminalSandbox: false,
+      settingsPath: "/tmp/settings.json",
+    });
+    emitPermission({
+      requestId: "perm-auto-dot",
+      sessionId: "sess-status-dot",
+      title: "Run command",
+      detail: JSON.stringify({ CommandLine: "npm test" }),
+      options,
+      resolve: vi.fn<(outcome: PermissionOutcome) => void>(),
+    });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "running");
+
+    mocks.readPermissionsConfig.mockResolvedValueOnce({
+      allow: [],
+      ask: [],
+      deny: ["command(rm -rf*)"],
+      allowNonWorkspaceAccess: false,
+      enableTerminalSandbox: false,
+      settingsPath: "/tmp/settings.json",
+    });
+    emitPermission({
+      requestId: "perm-deny-dot",
+      sessionId: "sess-status-dot",
+      title: "Run command",
+      detail: JSON.stringify({ CommandLine: "rm -rf /tmp/foo" }),
+      options,
+      resolve: vi.fn<(outcome: PermissionOutcome) => void>(),
+    });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "running");
+
+    const manualPermResolve = vi.fn<(outcome: PermissionOutcome) => void>();
+    emitPermission({
+      requestId: "perm-manual-dot",
+      sessionId: "sess-status-dot",
+      title: "Execute git push",
+      detail: JSON.stringify({ CommandLine: "git push origin main" }),
+      options,
+      resolve: manualPermResolve,
+    });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "unread");
+    expect(setTabStatus).toHaveBeenLastCalledWith("sess-status-dot", "unread");
+
+    // Focusing while still awaiting manual approval keeps the attention dot until resolved.
+    panel.emitViewState({ active: true });
+    expectTabIcon(panel.iconPath, "unread");
+
+    panel.emitMessage({
+      type: "resolvePermission",
+      requestId: "perm-manual-dot",
+      optionId: "allow",
+    });
+    await flushMicrotasks();
+    expect(manualPermResolve).toHaveBeenCalledWith({
+      outcome: "selected",
+      optionId: "allow",
+    });
+    expectTabIcon(panel.iconPath, "running");
+    expect(setTabStatus).toHaveBeenLastCalledWith("sess-status-dot", "running");
+
+    // Elicitation switches running -> unread and back to running once answered.
+    panel.emitViewState({ active: false });
+    const schema: ElicitationSchema = {
+      type: "object",
+      properties: { env: { type: "string", title: "Environment" } },
+    };
+    const elicitResolve = vi.fn<(result: ElicitationResult) => void>();
+    emitElicitation({
+      requestId: "elicit-dot",
+      sessionId: "sess-status-dot",
+      mode: "form",
+      message: "Select target environment",
+      requestedSchema: schema,
+      resolve: elicitResolve,
+    });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "unread");
+
+    panel.emitViewState({ active: true });
+    expectTabIcon(panel.iconPath, "unread");
+
+    panel.emitMessage({
+      type: "resolveElicitation",
+      requestId: "elicit-dot",
+      action: "accept",
+      content: { env: "staging" },
+    });
+    await flushMicrotasks();
+    expect(elicitResolve).toHaveBeenCalledWith({
+      action: "accept",
+      content: { env: "staging" },
+    });
+    expectTabIcon(panel.iconPath, "running");
+
+    // Switching to bypass while a manual permission is pending resolves it back to running.
+    emitPermission({
+      requestId: "perm-bypass-dot",
+      sessionId: "sess-status-dot",
+      title: "Run deploy",
+      detail: JSON.stringify({ CommandLine: "npm run deploy" }),
+      options,
+      resolve: vi.fn<(outcome: PermissionOutcome) => void>(),
+    });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "unread");
+
+    panel.emitMessage({ type: "setMode", modeId: "bypass" });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "running");
+
+    prompts[0].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+    expectTabIcon(panel.iconPath, "idle");
+
+    chat.dispose();
   });
 });

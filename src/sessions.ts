@@ -10,6 +10,7 @@ import type {
   QuotaGroup,
   ServerStatus,
   SessionSummary,
+  SessionTabStatus,
   SidebarSession,
   SidebarToHostMessage,
 } from "./types";
@@ -223,6 +224,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   private serverSessions: SessionSummary[] = [];
   private readonly localSessions = new Map<string, SessionSummary>();
   private readonly runningIds = new Set<string>();
+  private readonly tabStatuses = new Map<string, SessionTabStatus>();
   private readonly draftIds = new Set<string>();
   private activeSessionId?: string;
   private hasLoaded = false;
@@ -356,6 +358,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       (item) => item.sessionId !== sessionId,
     );
     this.runningIds.delete(sessionId);
+    this.tabStatuses.delete(sessionId);
     if (this.activeSessionId === sessionId) {
       this.activeSessionId = undefined;
     }
@@ -408,6 +411,23 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     } else {
       this.runningIds.delete(sessionId);
     }
+    this.postSessions();
+  }
+
+  setTabStatus(sessionId: string, status: SessionTabStatus | null): void {
+    if (!sessionId || sessionId.startsWith("pending-")) {
+      return;
+    }
+    if (status === null) {
+      if (this.tabStatuses.delete(sessionId)) {
+        this.postSessions();
+      }
+      return;
+    }
+    if (this.tabStatuses.get(sessionId) === status) {
+      return;
+    }
+    this.tabStatuses.set(sessionId, status);
     this.postSessions();
   }
 
@@ -491,6 +511,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       case "deleteSession":
         await this.store.delete(msg.sessionId);
         this.localSessions.delete(msg.sessionId);
+        this.runningIds.delete(msg.sessionId);
+        this.tabStatuses.delete(msg.sessionId);
         this.actions.onSessionDeleted?.(msg.sessionId);
         this.postSessions();
         return;
@@ -535,12 +557,16 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       if (!matchesSessionCwd(summary.cwd, workspaceCwd, homeDir)) {
         continue;
       }
+      const running = this.runningIds.has(summary.sessionId);
       sessions.push({
         sessionId: summary.sessionId,
         title: this.store.getTitle(summary.sessionId) ?? summary.title,
         updatedAt: summary.updatedAt,
         active: summary.sessionId === this.activeSessionId,
-        running: this.runningIds.has(summary.sessionId),
+        running,
+        tabStatus:
+          this.tabStatuses.get(summary.sessionId) ??
+          (running ? "running" : undefined),
         archived: this.store.isArchived(summary.sessionId),
       });
     }

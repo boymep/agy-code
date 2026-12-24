@@ -235,6 +235,150 @@ test.describe("Sidebar webview", () => {
     errors.assertClean();
   });
 
+  test("shows app-styled reset tooltip on quota bucket hover within viewport", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "sidebar", "dark");
+
+    const now = Date.now();
+    const groups: QuotaGroup[] = [
+      {
+        name: "Gemini Models",
+        buckets: [
+          {
+            id: "g-5h",
+            window: "5h",
+            remainingPercent: 85,
+            resetTime: new Date(now + (2 * 60 + 15) * 60_000).toISOString(),
+          },
+          {
+            id: "g-wk",
+            window: "weekly",
+            remainingPercent: 35,
+            resetTime: new Date(now + 26 * 3_600_000).toISOString(),
+          },
+        ],
+      },
+      {
+        name: "Claude and GPT Models",
+        buckets: [
+          {
+            id: "c-5h",
+            window: "5h",
+            remainingPercent: 12,
+            resetTime: new Date(now + 20_000).toISOString(),
+          },
+          {
+            id: "c-wk",
+            window: "weekly",
+            remainingPercent: 64,
+          },
+        ],
+      },
+    ];
+
+    await sendHostMessage(page, {
+      type: "sessions",
+      sessions: makeSessions(20, 0),
+      loading: false,
+    });
+    await sendHostMessage(page, {
+      type: "quota",
+      groups,
+      loading: false,
+    });
+
+    const buckets = page.locator(".quota-bucket");
+    await expect(buckets).toHaveCount(4);
+    for (let i = 0; i < 4; i++) {
+      await expect(buckets.nth(i)).not.toHaveAttribute("title");
+    }
+
+    const tooltip = page.locator(".quota-tooltip");
+    await expect(tooltip).toHaveCount(0);
+
+    await buckets.nth(0).hover();
+    await expect(tooltip).toBeVisible();
+    await expect(tooltip).toHaveText("Resets in 2h 15m");
+    await expect(tooltip).toHaveAttribute("id", "quota-tooltip");
+    const leftBucketBox = await buckets.nth(0).boundingBox();
+    const leftBox = await tooltip.boundingBox();
+    expect(leftBucketBox).not.toBeNull();
+    expect(leftBox).not.toBeNull();
+    expect(leftBox!.x).toBeGreaterThanOrEqual(0);
+    expect(leftBox!.x + leftBox!.width).toBeLessThanOrEqual(280);
+    expect(leftBox!.y).toBeGreaterThanOrEqual(
+      leftBucketBox!.y + leftBucketBox!.height
+    );
+    expect(leftBox!.y + leftBox!.height).toBeLessThanOrEqual(600);
+
+    await buckets.nth(1).hover();
+    await expect(tooltip).toBeVisible();
+    await expect(tooltip).toHaveText("Resets in 1d 2h");
+    const rightBucketBox = await buckets.nth(1).boundingBox();
+    const rightBox = await tooltip.boundingBox();
+    expect(rightBucketBox).not.toBeNull();
+    expect(rightBox).not.toBeNull();
+    expect(rightBox!.x).toBeGreaterThanOrEqual(0);
+    expect(rightBox!.x + rightBox!.width).toBeLessThanOrEqual(280);
+    expect(rightBox!.y).toBeGreaterThanOrEqual(
+      rightBucketBox!.y + rightBucketBox!.height
+    );
+    expect(rightBox!.y + rightBox!.height).toBeLessThanOrEqual(600);
+
+    await buckets.nth(2).hover();
+    await expect(tooltip).toBeVisible();
+    await expect(tooltip).toHaveText("Resets soon");
+
+    await page.getByRole("button", { name: "New session" }).hover();
+    await expect(tooltip).toHaveCount(0);
+
+    await buckets.nth(3).hover();
+    await expect(tooltip).toHaveCount(0);
+
+    await buckets.nth(0).focus();
+    await expect(tooltip).toBeVisible();
+    await expect(tooltip).toHaveText("Resets in 2h 15m");
+    await expect(buckets.nth(0)).toHaveAttribute(
+      "aria-describedby",
+      "quota-tooltip"
+    );
+    await expect(buckets.nth(1)).not.toHaveAttribute("aria-describedby");
+
+    await buckets.nth(0).blur();
+    await expect(tooltip).toHaveCount(0);
+    await expect(buckets.nth(0)).not.toHaveAttribute("aria-describedby");
+
+    await buckets.nth(0).hover();
+    await expect(tooltip).toBeVisible();
+    await sendHostMessage(page, {
+      type: "quota",
+      groups,
+      loading: false,
+    });
+    await expect(tooltip).toHaveCount(0);
+
+    await buckets.nth(1).hover();
+    await expect(tooltip).toBeVisible();
+    await page.locator(".session-list").evaluate((el) => {
+      el.scrollTop = 40;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    await expect(tooltip).toHaveCount(0);
+
+    await buckets.nth(0).hover();
+    await expect(tooltip).toBeVisible();
+    await sendHostMessage(page, {
+      type: "status",
+      status: "starting",
+      message: "Reconnecting...",
+    });
+    await expect(tooltip).toHaveCount(0);
+
+    errors.assertClean();
+  });
+
   test("shows error status banner and triggers restartServer", async ({
     page,
   }) => {

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import type {
+  ArtifactEntry,
   ChatState,
   ChatToHostMessage,
   McpServer,
@@ -516,6 +517,7 @@ test.describe("Built-in slash command modals", () => {
         settings: {
           defaultMode: "auto",
           queueBehavior: "queue",
+          notifications: true,
           maskSensitiveData: true,
           useProxy: true,
           proxyEnvPath: "~/.config/agy-code/proxy.env",
@@ -548,6 +550,7 @@ test.describe("Built-in slash command modals", () => {
     await expect(immediateBtn).not.toHaveClass(/active/);
 
     await clearPosted(page);
+    await dialog.getByRole("switch", { name: "Notifications" }).click();
     await dialog
       .getByRole("switch", { name: "Mask sensitive data and PII" })
       .click();
@@ -567,6 +570,7 @@ test.describe("Built-in slash command modals", () => {
       .click();
 
     expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "updateSetting", key: "notifications", value: false },
       { type: "updateSetting", key: "maskSensitiveData", value: false },
       { type: "updateSetting", key: "defaultMode", value: "plan" },
       { type: "updateSetting", key: "defaultMode", value: "bypass" },
@@ -849,6 +853,119 @@ test.describe("Built-in slash command modals", () => {
     });
     await expect(dialog.getByText("Instance: Studio Mac")).toBeVisible();
     await assertNoHorizontalOverflow(page);
+
+    errors.assertClean();
+  });
+
+  test("/artifact renders empty state and list, opens preview and source, and has no overflow or nested buttons", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await setupChat(page, "dark", 768, 720);
+
+    await runSlash(page, "/artifact");
+
+    const dialog = page.getByRole("dialog", { name: "Artifacts" });
+    await expect(dialog).toBeVisible();
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "loadModal", kind: "artifact" },
+    ]);
+
+    await sendHostMessage(page, {
+      type: "modalData",
+      data: {
+        kind: "artifact",
+        sessionId: "session-1",
+        dir: "/Users/alice/.gemini/antigravity-cli/brain/session-1",
+        items: [],
+      },
+    });
+    await expect(
+      dialog.getByText("No artifacts in this session yet")
+    ).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+
+    const now = Date.now();
+    const items: ArtifactEntry[] = [
+      {
+        name: "implementation_plan.md",
+        title: "Implementation Plan",
+        summary: "Detailed rollout steps for the local artifacts command.",
+        path: "/Users/alice/.gemini/antigravity-cli/brain/session-1/implementation_plan.md",
+        size: 3240,
+        mtimeMs: now - 120_000,
+      },
+      {
+        name: "walkthrough.md",
+        title: "Walkthrough",
+        path: "/Users/alice/.gemini/antigravity-cli/brain/session-1/walkthrough.md",
+        size: 840,
+        mtimeMs: now - 3_600_000,
+      },
+    ];
+    await sendHostMessage(page, {
+      type: "modalData",
+      data: {
+        kind: "artifact",
+        sessionId: "session-1",
+        dir: "/Users/alice/.gemini/antigravity-cli/brain/session-1",
+        items,
+      },
+    });
+
+    await expect(dialog.getByText("Implementation Plan")).toBeVisible();
+    await expect(dialog.getByText("implementation_plan.md")).toBeVisible();
+    await expect(
+      dialog.getByText("Detailed rollout steps for the local artifacts command.")
+    ).toBeVisible();
+    await expect(
+      dialog.getByText("Walkthrough", { exact: true })
+    ).toBeVisible();
+    await expect(
+      dialog.getByText("walkthrough.md", { exact: true })
+    ).toBeVisible();
+
+    const nestedButtons = await dialog.locator("button button").count();
+    expect(nestedButtons).toBe(0);
+    await assertNoHorizontalOverflow(page);
+
+    await page.setViewportSize({ width: 360, height: 720 });
+    await assertNoHorizontalOverflow(page);
+
+    await clearPosted(page);
+    await dialog.getByRole("button", { name: /Implementation Plan/ }).click();
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      {
+        type: "openArtifact",
+        path: items[0].path,
+        mode: "preview",
+      },
+    ]);
+    await expect(dialog).toHaveCount(0);
+
+    await page.setViewportSize({ width: 768, height: 720 });
+    await runSlash(page, "/artifacts");
+    await expect(dialog).toBeVisible();
+    await sendHostMessage(page, {
+      type: "modalData",
+      data: {
+        kind: "artifact",
+        sessionId: "session-1",
+        dir: "/Users/alice/.gemini/antigravity-cli/brain/session-1",
+        items,
+      },
+    });
+
+    await clearPosted(page);
+    await dialog.getByRole("button", { name: "Source", exact: true }).first().click();
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      {
+        type: "openArtifact",
+        path: items[0].path,
+        mode: "source",
+      },
+    ]);
+    await expect(dialog).toHaveCount(0);
 
     errors.assertClean();
   });

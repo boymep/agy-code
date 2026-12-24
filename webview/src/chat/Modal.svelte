@@ -1,8 +1,10 @@
 <script lang="ts">
   import { BYPASS_MODE_ID } from "../../../src/permissions";
   import type {
+    ArtifactEntry,
     BuiltinModalKind,
     ConfigOption,
+    ExtensionSettingKey,
     ExtensionSettings,
     McpServer,
     ModalErrorAction,
@@ -37,10 +39,16 @@
       mcpConfigPath: string;
     } | null;
     remote: RemoteControlStatus | null;
+    artifacts?: {
+      sessionId: string;
+      dir: string;
+      items: ArtifactEntry[];
+    } | null;
     onClose: () => void;
     onRefresh: () => void;
     onOpenBuiltin: (name: string) => void;
     onOpenFile: (path: string) => void;
+    onOpenArtifact?: (path: string, mode: "preview" | "source") => void;
     onOpenVsCodeSettings: () => void;
     onReloadWindow: () => void;
     onRestartServer: () => void;
@@ -66,7 +74,7 @@
     onRemoveMcp: (name: string) => void;
     onTogglePlugin: (name: string, enabled: boolean) => void;
     onUpdateSetting: (
-      key: "defaultMode" | "queueBehavior" | "maskSensitiveData" | "useProxy",
+      key: ExtensionSettingKey,
       value: string | boolean
     ) => void;
   }
@@ -79,6 +87,7 @@
     usage: "Usage & Limits",
     settings: "Settings",
     remote: "Remote control",
+    artifact: "Artifacts",
     help: "Help",
   };
 
@@ -103,6 +112,7 @@
     { name: "usage", desc: "Context window and 5h/weekly quota limits" },
     { name: "settings", desc: "Extension settings and config files" },
     { name: "remote", desc: "Start or stop mobile and web remote control" },
+    { name: "artifact", desc: "View and open markdown artifacts from this session" },
   ];
 
   const SHORTCUTS: { keys: string[]; label: string }[] = [
@@ -129,10 +139,12 @@
     usageGroups,
     settings,
     remote,
+    artifacts = null,
     onClose,
     onRefresh,
     onOpenBuiltin,
     onOpenFile,
+    onOpenArtifact,
     onOpenVsCodeSettings,
     onReloadWindow,
     onRestartServer,
@@ -370,6 +382,48 @@
       copiedUrl = false;
       copyTimer = null;
     }, 1500);
+  }
+
+  function formatRelativeTime(ms: number): string {
+    if (!Number.isFinite(ms) || ms <= 0) {
+      return "";
+    }
+    const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (diffSec < 60) {
+      return "now";
+    }
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) {
+      return `${diffMin}m ago`;
+    }
+    const diffHour = Math.floor(diffMin / 60);
+    if (diffHour < 24) {
+      return `${diffHour}h ago`;
+    }
+    const diffDay = Math.floor(diffHour / 24);
+    if (diffDay === 1) {
+      return "Yesterday";
+    }
+    if (diffDay < 7) {
+      return `${diffDay}d ago`;
+    }
+    return new Date(ms).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+  }
+
+  function formatSize(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes < 0) {
+      return "";
+    }
+    if (bytes < 1024) {
+      return `${bytes} B`;
+    }
+    if (bytes < 1024 * 1024) {
+      return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+    }
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 </script>
 
@@ -982,7 +1036,24 @@
             <div class="row-list">
               <div class="item-row">
                 <div class="row-info">
+                  <span class="row-title">Notifications</span>
+                  <span class="row-sub wrap">
+                    Send a native notification on errors, agent replies, or manual approval requests
+                  </span>
+                </div>
+                {@render toggleSwitch(
+                  ext.notifications,
+                  "Notifications",
+                  () => onUpdateSetting("notifications", !ext.notifications)
+                )}
+              </div>
+
+              <div class="item-row">
+                <div class="row-info">
                   <span class="row-title">Mask sensitive data &amp; PII</span>
+                  <span class="row-sub wrap">
+                    Hide secrets (API keys, tokens, passwords) and personally identifiable info (cards, emails, phones, IDs)
+                  </span>
                 </div>
                 {@render toggleSwitch(
                   ext.maskSensitiveData,
@@ -1149,6 +1220,58 @@
               <pre class="remote-raw">{status.rawOutput}</pre>
             </details>
           {/if}
+        {/if}
+      {:else if kind === "artifact"}
+        {#if loading && !artifacts}
+          <div class="empty-note">Loading…</div>
+        {:else if !artifacts || artifacts.items.length === 0}
+          <div class="artifact-empty">
+            <span class="row-title">No artifacts in this session yet</span>
+            <span class="row-sub wrap">
+              Plans, walkthroughs, and reports saved by the agent appear here.
+            </span>
+          </div>
+        {:else}
+          <div class="row-list">
+            {#each artifacts.items as item (item.path)}
+              {@const relTime = formatRelativeTime(item.mtimeMs)}
+              {@const sizeLabel = formatSize(item.size)}
+              <div class="artifact-row">
+                <button
+                  type="button"
+                  class="artifact-main"
+                  title={`Open ${item.name} in Markdown Preview`}
+                  onclick={() => onOpenArtifact?.(item.path, "preview")}
+                >
+                  <span class="row-title">{item.title}</span>
+                  {#if item.summary}
+                    <span class="row-sub artifact-summary">{item.summary}</span>
+                  {/if}
+                  <span class="artifact-meta">
+                    <span class="artifact-file" title={item.name}>
+                      {item.name}
+                    </span>
+                    {#if relTime}
+                      <span aria-hidden="true">·</span>
+                      <span>{relTime}</span>
+                    {/if}
+                    {#if sizeLabel}
+                      <span aria-hidden="true">·</span>
+                      <span>{sizeLabel}</span>
+                    {/if}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="btn artifact-source-btn"
+                  title={`Open ${item.name} as source`}
+                  onclick={() => onOpenArtifact?.(item.path, "source")}
+                >
+                  Source
+                </button>
+              </div>
+            {/each}
+          </div>
         {/if}
       {:else if kind === "help"}
         <section class="section">
@@ -1642,6 +1765,11 @@
     white-space: nowrap;
   }
 
+  .row-sub.wrap {
+    white-space: normal;
+    line-height: 1.35;
+  }
+
   .row-sub.align-right {
     text-align: right;
     flex: 1;
@@ -2060,5 +2188,79 @@
     white-space: pre-wrap;
     word-break: break-word;
     color: var(--agy-fg-muted);
+  }
+
+  .artifact-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 18px 12px;
+    text-align: center;
+  }
+
+  .artifact-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-right: 10px;
+    border-radius: var(--agy-r-md);
+    border: 1px solid var(--agy-border);
+    background: var(--agy-surface-1);
+    min-width: 0;
+  }
+
+  .artifact-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 8px 8px 10px;
+    border-radius: var(--agy-r-md);
+    text-align: left;
+    transition: background 100ms ease;
+  }
+
+  .artifact-main:hover {
+    background: var(--agy-surface-hover);
+  }
+
+  .artifact-file {
+    font-family: var(--agy-mono);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .artifact-summary {
+    color: var(--agy-fg-muted);
+    white-space: normal;
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .artifact-meta {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--agy-fg-subtle);
+    min-width: 0;
+  }
+
+  .artifact-meta > span:not(.artifact-file) {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .artifact-source-btn {
+    flex-shrink: 0;
   }
 </style>

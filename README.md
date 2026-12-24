@@ -19,8 +19,8 @@ Native multi-tab chat, session manager, and quota monitor for the Antigravity CL
 - **Remote control** — Manage `agy remote-control` from the `/remote` panel with silent background sync into open chat tabs.
 - **Interactive polls & forms** — Answer `elicitation/create` poll and form cards inline; submitted answers collapse into compact **Answered** cards.
 - **Files, images & Lightbox** — Attach via file picker, clipboard paste, or `Shift`+drag-and-drop; view inline local/`https://` images with Lightbox zoom & **Copy image**, clickable `file://` links, right-click open/reveal menus, and an active editor selection chip.
-- **Composer & clipboard** — Ranked `/` command menu, automatic numbered/bulleted lists on `Shift+Enter`/`Tab`, and reliable `Cut`/`Copy`/`Paste` plus link/image context menus on macOS, Windows, and Linux.
-- **Live quota & built-in panels** — Track 5h and weekly quota limits in the sidebar and `/usage`, alongside `/mcp`, `/plugins`, `/models`, `/settings`, `/remote`, and `/help`.
+- **Composer & clipboard** — Ranked `/` command menu, automatic numbered/bulleted lists on `Shift+Enter`/`Tab`, `---` horizontal dividers in the composer and user messages, and reliable `Cut`/`Copy`/`Paste` plus link/image context menus on macOS, Windows, and Linux.
+- **Live quota, notifications & built-in panels** — Track 5h and weekly quota limits with reset tooltips in the sidebar and `/usage`, receive silent macOS/Windows notifications when unfocused, and open `/artifact`, `/mcp`, `/plugins`, `/models`, `/settings`, `/remote`, and `/help`.
 - **Optional privacy & proxy** — Client-side secret/PII masking and optional `.env` proxy loading with `NO_PROXY` hosts.
 
 ## Install
@@ -50,6 +50,7 @@ code --install-extension boymep.agy-code
 
 | Command | Aliases | Description |
 | --- | --- | --- |
+| `/artifact` | `/artifacts` | Browse and open session markdown artifacts in Preview or Source |
 | `/permissions` | — | Switch permission mode, toggle global flags, and edit allow/ask/deny rules |
 | `/mcp` | — | View, toggle, add, or remove MCP servers (`stdio` or `http`) |
 | `/plugins` | `/plugin` | View and toggle installed CLI plugins |
@@ -77,6 +78,7 @@ code --install-extension boymep.agy-code
 | `agyCode.binaryPath` | `string` | `""` | Path to `agy` CLI binary. Leave empty to auto-detect on `PATH` and standard macOS, Linux, and Windows (including WinGet) locations. |
 | `agyCode.defaultMode` | `string` | `"auto"` | Default permission mode for new sessions (`default`, `accept-edits`, `auto`, `plan`, `bypass`). |
 | `agyCode.queueBehavior` | `string` | `"interrupt"` | Handle messages sent during an active turn: steer the active turn immediately (`interrupt`) or queue follow-up messages (`queue`). |
+| `agyCode.notifications` | `boolean` | `true` | Send a native notification when VS Code is unfocused on errors, agent replies, or manual approval requests. |
 | `agyCode.maskSensitiveData` | `boolean` | `false` | Mask secrets and personal data before sending prompts or attached files. |
 | `agyCode.useProxy` | `boolean` | `false` | Load proxy environment variables from `agyCode.proxyEnvPath` when starting the ACP server. |
 | `agyCode.proxyEnvPath` | `string` | `""` | Path to an optional proxy `.env` file loaded when starting ACP. |

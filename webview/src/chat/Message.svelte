@@ -11,12 +11,14 @@
   interface ResolvedImage {
     dataUrl?: string;
     error?: string;
+    version?: string;
   }
 
   interface PreviewImage {
     src: string;
     alt: string;
     filePath?: string;
+    localSrc?: string;
   }
 
   interface Props {
@@ -59,8 +61,58 @@
     | { kind: "tools"; key: string; tools: ToolCall[] }
     | { kind: "text"; key: string; html: string };
 
+  type UserSegment =
+    | { type: "text"; text: string }
+    | { type: "divider" };
+
   const USER_COLLAPSE_CHARS = 500;
   const USER_COLLAPSE_LINES = 10;
+  const DIVIDER_LINE_RE = /(?:^|\r?\n)---(?=\r?\n|$)/;
+
+  function flushUserLines(
+    segments: UserSegment[],
+    buf: string[],
+    afterDivider: boolean,
+    beforeDivider: boolean
+  ): void {
+    let start = 0;
+    let end = buf.length;
+    if (afterDivider && start < end && buf[start] === "") {
+      start += 1;
+    }
+    if (beforeDivider && start < end && buf[end - 1] === "") {
+      end -= 1;
+    }
+    if (start >= end) {
+      return;
+    }
+    const slice = buf.slice(start, end);
+    if (slice[slice.length - 1] === "") {
+      slice[slice.length - 1] = "\u200b";
+    }
+    segments.push({ type: "text", text: slice.join("\n") });
+  }
+
+  function splitUserDividers(text: string): UserSegment[] {
+    if (!DIVIDER_LINE_RE.test(text)) {
+      return [{ type: "text", text }];
+    }
+    const segments: UserSegment[] = [];
+    let buf: string[] = [];
+    let afterDivider = false;
+    for (const line of text.split(/\r?\n/)) {
+      if (line === "---") {
+        flushUserLines(segments, buf, afterDivider, true);
+        buf = [];
+        segments.push({ type: "divider" });
+        afterDivider = true;
+      } else {
+        buf.push(line);
+      }
+    }
+    flushUserLines(segments, buf, afterDivider, false);
+    return segments;
+  }
 
   let userExpanded = $state(false);
   let answerOpen = $state(false);
@@ -81,6 +133,11 @@
         message.text.split("\n").length > USER_COLLAPSE_LINES)
   );
   const userCollapsed = $derived(isLongUserText && !userExpanded);
+  const userSegments = $derived(
+    message.role === "user" && message.text
+      ? splitUserDividers(message.text)
+      : []
+  );
 
   const renderBlocks = $derived.by((): RenderBlock[] => {
     if (message.role !== "assistant") {
@@ -157,9 +214,21 @@
 
   const assistantImages = $derived.by(() => {
     if (message.role !== "assistant") {
-      return [] as Array<{ id: string; src: string; alt: string; filePath?: string }>;
+      return [] as Array<{
+        id: string;
+        src: string;
+        alt: string;
+        filePath?: string;
+        localSrc?: string;
+      }>;
     }
-    const list: Array<{ id: string; src: string; alt: string; filePath?: string }> = [];
+    const list: Array<{
+      id: string;
+      src: string;
+      alt: string;
+      filePath?: string;
+      localSrc?: string;
+    }> = [];
     if (message.images?.length) {
       for (const img of message.images) {
         list.push({
@@ -177,6 +246,7 @@
           src: dataUrl,
           alt: imageLabel(href),
           filePath: href,
+          localSrc: href,
         });
       }
     }
@@ -360,10 +430,12 @@
       const img = target?.closest<HTMLImageElement>("img.md-img");
       if (img && img.getAttribute("src")) {
         event.preventDefault();
+        const localSrc = img.dataset.localSrc;
         onPreviewImage({
           src: img.src,
           alt: img.alt,
-          filePath: img.dataset.localSrc,
+          filePath: localSrc,
+          localSrc,
         });
         return;
       }
@@ -538,7 +610,19 @@
 
       {#if message.text}
         <div class="user-text-wrap" class:collapsed={userCollapsed}>
-          <div class="user-text">{message.text}</div>
+          {#if userSegments.length === 1 && userSegments[0].type === "text"}
+            <div class="user-text">{message.text}</div>
+          {:else}
+            <div class="user-text has-divider">
+              {#each userSegments as seg, idx (idx)}
+                {#if seg.type === "divider"}
+                  <hr class="user-divider" />
+                {:else}
+                  <div class="user-segment">{seg.text}</div>
+                {/if}
+              {/each}
+            </div>
+          {/if}
         </div>
         {#if isLongUserText}
           <button
@@ -773,6 +857,7 @@
                 src: img.src,
                 alt: img.alt,
                 filePath: img.filePath,
+                localSrc: img.localSrc,
               })
             }
           >
@@ -947,6 +1032,22 @@
     font-size: 13px;
     color: var(--agy-fg);
     line-height: 1.5;
+  }
+
+  .user-text.has-divider {
+    white-space: normal;
+  }
+
+  .user-segment {
+    white-space: pre-wrap;
+  }
+
+  .user-divider {
+    width: 100%;
+    min-width: 48px;
+    border: none;
+    border-top: 1px solid var(--agy-border-strong);
+    margin: 8px 0;
   }
 
   .user-toggle {

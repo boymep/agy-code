@@ -375,7 +375,7 @@ test.describe("Chat webview", () => {
     await page.getByRole("button", { name: "Slash commands" }).click();
     const listbox = page.getByRole("listbox", { name: "Slash commands" });
     await expect(listbox).toBeVisible();
-    await expect(listbox.getByRole("option")).toHaveCount(12);
+    await expect(listbox.getByRole("option")).toHaveCount(13);
 
     await input.fill("/comp");
     await expect(listbox.getByRole("option")).toHaveCount(1);
@@ -1003,8 +1003,8 @@ test.describe("Chat webview", () => {
     );
     expect(resolveMsgs).toEqual(
       expect.arrayContaining([
-        { type: "resolveImage", src: "/tmp/shot.png" },
-        { type: "resolveImage", src: "file:///tmp/dark.png" },
+        { type: "resolveImage", src: "/tmp/shot.png", epoch: 1 },
+        { type: "resolveImage", src: "file:///tmp/dark.png", epoch: 1 },
       ])
     );
 
@@ -2242,6 +2242,7 @@ test.describe("Chat webview", () => {
       return Boolean(w.__posted?.some((m) => m.type === "copyImage"));
     });
     expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "resolveImage", src: "/tmp/shot.png", epoch: 1 },
       { type: "copyImage", dataUrl: pngDataUrl, filePath: "/tmp/shot.png" },
     ]);
 
@@ -2345,6 +2346,7 @@ test.describe("Chat webview", () => {
     const persistedSettings = {
       defaultMode: "auto",
       queueBehavior: "queue" as const,
+      notifications: true,
       maskSensitiveData: false,
       useProxy: false,
       proxyEnvPath: "",
@@ -2600,6 +2602,465 @@ test.describe("Chat webview", () => {
       },
     ]);
     expect(posted.some((m) => m.type === "cancel")).toBe(false);
+
+    errors.assertClean();
+  });
+
+  test("clears Writing indicator from all streaming assistant messages on turnDone", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        running: true,
+        messages: [
+          {
+            id: "u-1",
+            role: "user",
+            text: "Start task",
+            timestamp: 1,
+          },
+          {
+            id: "a-1",
+            role: "assistant",
+            text: "First part",
+            timestamp: 2,
+            streaming: true,
+          },
+          {
+            id: "u-2",
+            role: "user",
+            text: "Follow-up",
+            timestamp: 3,
+          },
+          {
+            id: "a-2",
+            role: "assistant",
+            text: "Second part",
+            timestamp: 4,
+            streaming: true,
+          },
+        ],
+      }),
+    });
+
+    await expect(page.locator(".stream-indicator")).toHaveCount(2);
+    await expect(page.locator(".stream-label")).toHaveText([
+      "Writing…",
+      "Writing…",
+    ]);
+
+    await sendHostMessage(page, { type: "turnDone", messageId: "a-2" });
+    await expect(page.locator(".stream-indicator")).toHaveCount(0);
+
+    errors.assertClean();
+  });
+
+  test("revalidates local images with version, epoch, lightbox copy/error/recovery, and init reset", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+
+    const svgDataUrl = (fill: string) =>
+      `data:image/svg+xml;base64,${Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect fill="${fill}" width="4" height="4"/></svg>`,
+      ).toString("base64")}`;
+
+    const v1 = svgDataUrl("#ff0000");
+    const v2 = svgDataUrl("#00ff00");
+    const v3 = svgDataUrl("#0000ff");
+
+    const baseState = makeChatState({
+      messages: [
+        {
+          id: "a-revalidate",
+          role: "assistant",
+          text: "Inline:\n\n![shot](/tmp/shot.png)\n\nSee [card.png](/tmp/card.png).",
+          timestamp: Date.now(),
+        },
+      ],
+    });
+
+    await sendHostMessage(page, { type: "init", state: baseState });
+
+    await page.waitForFunction(() => {
+      const w = window as unknown as { __posted?: Array<{ type?: string }> };
+      return (w.__posted ?? []).filter((m) => m.type === "resolveImage").length >= 2;
+    });
+
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/shot.png",
+      dataUrl: v1,
+      version: "1000:10",
+      epoch: 1,
+    });
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/card.png",
+      dataUrl: v1,
+      version: "1500:10",
+      epoch: 1,
+    });
+
+    const mdImg = page.locator('.md img[data-local-src="/tmp/shot.png"]');
+    const cardImg = page.locator('.msg-images .msg-image-card[data-image-path="/tmp/card.png"] img');
+    await expect(mdImg).toHaveAttribute("src", v1);
+    await expect(cardImg).toHaveAttribute("src", v1);
+
+    await clearPosted(page);
+    await sendHostMessage(page, { type: "turnDone", messageId: "a-revalidate" });
+
+    await page.waitForFunction(() => {
+      const w = window as unknown as { __posted?: Array<{ type?: string }> };
+      return (w.__posted ?? []).filter((m) => m.type === "resolveImage").length >= 2;
+    });
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual(
+      expect.arrayContaining([
+        { type: "resolveImage", src: "/tmp/shot.png", version: "1000:10", epoch: 1 },
+        { type: "resolveImage", src: "/tmp/card.png", version: "1500:10", epoch: 1 },
+      ]),
+    );
+
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/shot.png",
+      dataUrl: v2,
+      version: "2000:12",
+      epoch: 1,
+    });
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/card.png",
+      version: "9999:99",
+      unchanged: true,
+      epoch: 1,
+    });
+
+    await expect(mdImg).toHaveAttribute("src", v2);
+    await expect(cardImg).toHaveAttribute("src", v1);
+
+    await clearPosted(page);
+    await mdImg.click();
+    const lightbox = page.locator(".lightbox");
+    await expect(lightbox).toBeVisible();
+    await expect(lightbox.locator("img")).toHaveAttribute("src", v2);
+
+    await page.waitForFunction(() => {
+      const w = window as unknown as { __posted?: Array<{ type?: string }> };
+      return (w.__posted ?? []).some((m) => m.type === "resolveImage");
+    });
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "resolveImage", src: "/tmp/shot.png", version: "2000:12", epoch: 1 },
+    ]);
+
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/shot.png",
+      dataUrl: v3,
+      version: "3000:14",
+      epoch: 1,
+    });
+    await expect(lightbox.locator("img")).toHaveAttribute("src", v3);
+    await expect(mdImg).toHaveAttribute("src", v3);
+
+    await clearPosted(page);
+    await lightbox.locator(".lightbox-btn").click();
+    await page.waitForFunction(() => {
+      const w = window as unknown as { __posted?: Array<{ type?: string }> };
+      return (w.__posted ?? []).some((m) => m.type === "copyImage");
+    });
+    const copyV3 = (await getPosted<ChatToHostMessage>(page)).find(
+      (m): m is Extract<ChatToHostMessage, { type: "copyImage" }> =>
+        m.type === "copyImage",
+    );
+    expect(copyV3?.filePath).toBe("/tmp/shot.png");
+    expect(copyV3?.dataUrl).toMatch(/^data:image\/png;base64,/);
+
+    const v2PngDataUrl = await page.evaluate(
+      (src) =>
+        new Promise<string>((resolve) => {
+          const el = new Image();
+          el.onload = () => {
+            const c = document.createElement("canvas");
+            c.width = el.naturalWidth;
+            c.height = el.naturalHeight;
+            c.getContext("2d")?.drawImage(el, 0, 0);
+            resolve(c.toDataURL("image/png"));
+          };
+          el.src = src;
+        }),
+      v2,
+    );
+    expect(copyV3?.dataUrl).not.toBe(v2PngDataUrl);
+
+    await clearPosted(page);
+    await sendHostMessage(page, { type: "turnDone", messageId: "a-revalidate" });
+    await page.waitForFunction(() => {
+      const w = window as unknown as { __posted?: Array<{ type?: string }> };
+      return (w.__posted ?? []).filter((m) => m.type === "resolveImage").length >= 2;
+    });
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/shot.png",
+      error: "ENOENT: no such file",
+      epoch: 1,
+    });
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/card.png",
+      unchanged: true,
+      epoch: 1,
+    });
+
+    await expect(lightbox.locator(".lightbox-error")).toHaveText(
+      "ENOENT: no such file",
+    );
+    await expect(lightbox.locator(".lightbox-stage img")).toHaveCount(0);
+    await expect(lightbox.locator(".lightbox-btn")).toHaveCount(0);
+    await expect(mdImg).toHaveClass(/is-broken/);
+
+    await clearPosted(page);
+    await sendHostMessage(page, { type: "turnDone", messageId: "a-revalidate" });
+    await page.waitForFunction(() => {
+      const w = window as unknown as { __posted?: Array<{ type?: string }> };
+      return (w.__posted ?? []).filter((m) => m.type === "resolveImage").length >= 2;
+    });
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual(
+      expect.arrayContaining([
+        { type: "resolveImage", src: "/tmp/shot.png", epoch: 1 },
+        { type: "resolveImage", src: "/tmp/card.png", version: "1500:10", epoch: 1 },
+      ]),
+    );
+
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/shot.png",
+      dataUrl: v2,
+      version: "4000:12",
+      epoch: 1,
+    });
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/card.png",
+      unchanged: true,
+      epoch: 1,
+    });
+
+    await expect(lightbox.locator(".lightbox-error")).toHaveCount(0);
+    await expect(lightbox.locator("img")).toHaveAttribute("src", v2);
+    await expect(lightbox.locator(".lightbox-btn")).toBeVisible();
+    await expect(mdImg).toHaveAttribute("src", v2);
+    await expect(mdImg).not.toHaveClass(/is-broken/);
+
+    await page.keyboard.press("Escape");
+    await expect(lightbox).toHaveCount(0);
+
+    await clearPosted(page);
+    await sendHostMessage(page, { type: "init", state: baseState });
+    await page.waitForFunction(() => {
+      const w = window as unknown as { __posted?: Array<{ type?: string }> };
+      return (w.__posted ?? []).filter((m) => m.type === "resolveImage").length >= 2;
+    });
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual(
+      expect.arrayContaining([
+        { type: "resolveImage", src: "/tmp/shot.png", epoch: 2 },
+        { type: "resolveImage", src: "/tmp/card.png", epoch: 2 },
+      ]),
+    );
+
+    await clearPosted(page);
+    await sendHostMessage(page, { type: "turnDone", messageId: "a-revalidate" });
+
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/shot.png",
+      dataUrl: v1,
+      version: "1000:10",
+      epoch: 1,
+    });
+    await expect(mdImg).not.toHaveAttribute("src", v1);
+
+    await sendHostMessage(page, {
+      type: "imageResolved",
+      src: "/tmp/shot.png",
+      dataUrl: v3,
+      version: "5000:14",
+      epoch: 2,
+    });
+    await expect(mdImg).toHaveAttribute("src", v3);
+
+    await page.waitForFunction(() => {
+      const w = window as unknown as { __posted?: Array<{ type?: string; src?: string }> };
+      return (w.__posted ?? []).some(
+        (m) => m.type === "resolveImage" && m.src === "/tmp/shot.png",
+      );
+    });
+    expect(await getPosted<ChatToHostMessage>(page)).toEqual([
+      { type: "resolveImage", src: "/tmp/shot.png", version: "5000:14", epoch: 2 },
+    ]);
+
+    errors.assertClean();
+  });
+
+  test("renders --- visual horizontal divider in composer with single-Backspace removal, scroll sync, and user message divider", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+    await clearPosted(page);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    const mirror = page.locator(".composer-mirror");
+
+    await input.click();
+    await input.type("Hello");
+    await expect(mirror).toHaveCount(0);
+    await expect(input).not.toHaveClass(/has-divider/);
+
+    await input.press("Shift+Enter");
+    await input.type("---");
+    await expect(input).toHaveValue("Hello\n---");
+    await expect(mirror).toBeVisible();
+    await expect(mirror.locator(".mirror-divider")).toHaveCount(1);
+    await expect(input).toHaveClass(/has-divider/);
+
+    await input.type("-");
+    await expect(mirror).toHaveCount(0);
+    await expect(input).not.toHaveClass(/has-divider/);
+
+    await input.press("Backspace");
+    await expect(input).toHaveValue("Hello\n---");
+    await expect(mirror).toBeVisible();
+
+    await input.press("Backspace");
+    await expect(input).toHaveValue("Hello\n");
+    await expect(mirror).toHaveCount(0);
+    await expect(input).not.toHaveClass(/has-divider/);
+
+    await input.type("---");
+    await input.press("Shift+Enter");
+    await input.type("World");
+    await expect(input).toHaveValue("Hello\n---\nWorld");
+    await expect(mirror.locator(".mirror-divider")).toHaveCount(1);
+
+    await input.press("Enter");
+    await expect(input).toHaveValue("");
+    await expect(mirror).toHaveCount(0);
+
+    const posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: "send",
+        text: "Hello\n---\nWorld",
+      }),
+    );
+
+    const userText = page.locator(".msg-user .user-text");
+    await expect(userText.locator("hr.user-divider")).toHaveCount(1);
+    await expect(userText.locator(".user-segment")).toHaveText([
+      "Hello",
+      "World",
+    ]);
+
+    const manyLines = Array.from({ length: 16 }, (_, idx) =>
+      idx === 8 ? "---" : `Line ${idx + 1} with enough content to stay aligned`,
+    ).join("\n");
+    await input.fill(manyLines);
+    await expect(mirror).toBeVisible();
+    await expect(mirror.locator(".mirror-divider")).toHaveCount(1);
+
+    const metrics = await page.evaluate(() => {
+      const ta = document.querySelector<HTMLTextAreaElement>("textarea");
+      const mr = document.querySelector<HTMLDivElement>(".composer-mirror");
+      if (!ta || !mr) {
+        throw new Error("composer elements missing");
+      }
+      ta.scrollTop = 60;
+      ta.dispatchEvent(new Event("scroll"));
+      return {
+        taClientWidth: ta.clientWidth,
+        mrWidth: Math.round(mr.getBoundingClientRect().width),
+        taScrollHeight: ta.scrollHeight,
+        mrScrollHeight: mr.scrollHeight,
+        taScrollTop: ta.scrollTop,
+        mrScrollTop: mr.scrollTop,
+      };
+    });
+
+    expect(Math.abs(metrics.taClientWidth - metrics.mrWidth)).toBeLessThanOrEqual(1);
+    expect(Math.abs(metrics.taScrollHeight - metrics.mrScrollHeight)).toBeLessThanOrEqual(2);
+    expect(metrics.mrScrollTop).toBe(metrics.taScrollTop);
+
+    await input.fill("");
+    await expect(mirror).toHaveCount(0);
+    await clearPosted(page);
+    await input.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Paste" }).click();
+    const pasteReq = (await getPosted<ChatToHostMessage>(page)).find(
+      (m): m is Extract<ChatToHostMessage, { type: "readClipboard" }> =>
+        m.type === "readClipboard",
+    );
+    expect(pasteReq).toBeDefined();
+    await sendHostMessage(page, {
+      type: "clipboardText",
+      text: "Top\r\n---\r\nBottom",
+    });
+    await expect(input).toHaveValue("Top\n---\nBottom");
+    await expect(mirror.locator(".mirror-divider")).toHaveCount(1);
+
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        messages: [
+          {
+            id: "u-crlf",
+            role: "user",
+            text: "First\r\n---\r\nSecond",
+            timestamp: 1,
+          },
+          {
+            id: "u-sym",
+            role: "user",
+            text: "a\n\n---\n\nb",
+            timestamp: 2,
+          },
+        ],
+      }),
+    });
+
+    const userTexts = page.locator(".msg-user .user-text");
+    await expect(userTexts).toHaveCount(2);
+
+    const crlfMsg = userTexts.nth(0);
+    await expect(crlfMsg.locator("hr.user-divider")).toHaveCount(1);
+    await expect(crlfMsg.locator(".user-segment")).toHaveText([
+      "First",
+      "Second",
+    ]);
+
+    const symMsg = userTexts.nth(1);
+    await expect(symMsg.locator("hr.user-divider")).toHaveCount(1);
+    await expect(symMsg.locator(".user-segment")).toHaveText(["a", "b"]);
+    const gaps = await symMsg.evaluate((el) => {
+      const segs = el.querySelectorAll<HTMLElement>(".user-segment");
+      const hr = el.querySelector<HTMLElement>("hr.user-divider");
+      if (segs.length !== 2 || !hr) {
+        throw new Error("expected two segments and divider");
+      }
+      const r0 = segs[0].getBoundingClientRect();
+      const rHr = hr.getBoundingClientRect();
+      const r1 = segs[1].getBoundingClientRect();
+      return {
+        top: rHr.top - r0.bottom,
+        bottom: r1.top - rHr.bottom,
+      };
+    });
+    expect(Math.abs(gaps.top - gaps.bottom)).toBeLessThanOrEqual(1);
 
     errors.assertClean();
   });

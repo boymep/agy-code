@@ -781,4 +781,46 @@ describe("AcpClient", () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(server.received.length).toBe(receivedBefore);
   });
+
+  it("logs non-JSON stdout lines instead of silently dropping them", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const logs: string[] = [];
+    const client = new AcpClient({
+      createTransport: () => server.transport,
+      log: (line) => logs.push(line),
+    });
+    const updates: AcpSessionUpdateEvent[] = [];
+    client.onUpdate((event) => updates.push(event));
+
+    await client.ensureStarted();
+    logs.length = 0;
+
+    const stdout = server.transport.input as PassThrough;
+    stdout.write("\n   \r\n");
+    stdout.write("unexpected stdout banner\n");
+    stdout.write(`${"x".repeat(250)}\n`);
+    server.sendToClient({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess-1",
+        update: { sessionUpdate: "agent_message_chunk", content: "ok" },
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(logs).toEqual([
+      "[stdout] Ignored non-JSON line: unexpected stdout banner",
+      `[stdout] Ignored non-JSON line: ${"x".repeat(200)}…`,
+    ]);
+    expect(updates).toHaveLength(1);
+    client.dispose();
+  });
 });

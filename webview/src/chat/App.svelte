@@ -1,11 +1,13 @@
 <script lang="ts">
   import type {
+    ArtifactEntry,
     Attachment,
     BuiltinModalKind,
     ChatMessage,
     ChatState,
     ChatToHostMessage,
     ElicitationAction,
+    ExtensionSettingKey,
     ExtensionSettings,
     HostToChatMessage,
     LoadableModalKind,
@@ -51,6 +53,8 @@
     config: "settings",
     remote: "remote",
     "remote-control": "remote",
+    artifact: "artifact",
+    artifacts: "artifact",
     help: "help",
     new: "new",
     clear: "new",
@@ -120,9 +124,23 @@
     mcpConfigPath: string;
   } | null>(null);
   let remoteData = $state<RemoteControlStatus | null>(null);
-  let resolvedImages = $state<Record<string, { dataUrl?: string; error?: string }>>({});
-  const requestedImages = new Set<string>();
-  let previewImage = $state<{ src: string; alt: string; filePath?: string } | null>(null);
+  let artifactsData = $state<{
+    sessionId: string;
+    dir: string;
+    items: ArtifactEntry[];
+  } | null>(null);
+  let resolvedImages = $state<
+    Record<string, { dataUrl?: string; error?: string; version?: string }>
+  >({});
+  const inFlightImages = new Set<string>();
+  const pendingRevalidate = new Set<string>();
+  let imageCacheEpoch = 0;
+  let previewImage = $state<{
+    src: string;
+    alt: string;
+    filePath?: string;
+    localSrc?: string;
+  } | null>(null);
   let imageCopied = $state(false);
   let imageCopiedTimer: number | null = null;
   let clientSeq = 0;
@@ -213,10 +231,17 @@
     switch (msg.type) {
       case "init":
       case "state":
-        if (msg.type === "init" && msg.state.sessionId !== chat.sessionId) {
-          fileBanner = null;
-          contextMenu = null;
-          pendingPaste = null;
+        if (msg.type === "init") {
+          imageCacheEpoch += 1;
+          resolvedImages = {};
+          inFlightImages.clear();
+          pendingRevalidate.clear();
+          if (msg.state.sessionId !== chat.sessionId) {
+            fileBanner = null;
+            contextMenu = null;
+            pendingPaste = null;
+            artifactsData = null;
+          }
         }
         chat = msg.state;
         initialized = true;
@@ -310,11 +335,15 @@
       case "turnDone":
         chat.running = false;
         for (const m of chat.messages) {
-          if (!msg.messageId || m.id === msg.messageId) {
-            if (m.streaming) {
-              m.streaming = false;
-            }
+          if (m.streaming) {
+            m.streaming = false;
           }
+        }
+        for (const src of new Set([
+          ...Object.keys(resolvedImages),
+          ...inFlightImages,
+        ])) {
+          handleResolveImage(src, true);
         }
         break;
       case "modalData": {
@@ -342,6 +371,13 @@
           case "remote":
             remoteData = data.data;
             break;
+          case "artifact":
+            artifactsData = {
+              sessionId: data.sessionId,
+              dir: data.dir,
+              items: data.items,
+            };
+            break;
         }
         if (activeModal === data.kind) {
           modalLoading = false;
@@ -356,12 +392,26 @@
           modalErrorAction = msg.action ?? null;
         }
         break;
-      case "imageResolved":
-        resolvedImages = {
-          ...resolvedImages,
-          [msg.src]: { dataUrl: msg.dataUrl, error: msg.error },
-        };
+      case "imageResolved": {
+        if (msg.epoch !== undefined && msg.epoch !== imageCacheEpoch) {
+          break;
+        }
+        inFlightImages.delete(msg.src);
+        if (!msg.unchanged) {
+          resolvedImages = {
+            ...resolvedImages,
+            [msg.src]: {
+              dataUrl: msg.dataUrl,
+              error: msg.error,
+              version: msg.version,
+            },
+          };
+        }
+        if (pendingRevalidate.delete(msg.src)) {
+          handleResolveImage(msg.src, true);
+        }
         break;
+      }
       case "clipboardText":
         if (pendingPaste) {
           const insert = pendingPaste;
@@ -858,12 +908,27 @@
     }
   }
 
-  function handleResolveImage(src: string): void {
-    if (!src || requestedImages.has(src)) {
+  function handleResolveImage(src: string, force = false): void {
+    if (!src) {
       return;
     }
-    requestedImages.add(src);
-    vscode.postMessage({ type: "resolveImage", src });
+    if (inFlightImages.has(src)) {
+      if (force) {
+        pendingRevalidate.add(src);
+      }
+      return;
+    }
+    const existing = resolvedImages[src];
+    if (!force && existing) {
+      return;
+    }
+    inFlightImages.add(src);
+    const version = force ? existing?.version : undefined;
+    vscode.postMessage(
+      version
+        ? { type: "resolveImage", src, version, epoch: imageCacheEpoch }
+        : { type: "resolveImage", src, epoch: imageCacheEpoch }
+    );
   }
 
   function resetImageCopied(): void {
@@ -878,9 +943,13 @@
     src: string;
     alt: string;
     filePath?: string;
+    localSrc?: string;
   }): void {
     resetImageCopied();
     previewImage = image;
+    if (image.localSrc) {
+      handleResolveImage(image.localSrc, true);
+    }
   }
 
   function closePreview(): void {
@@ -888,7 +957,20 @@
     resetImageCopied();
   }
 
-  async function handleCopyImage(src: string, filePath?: string): Promise<void> {
+  async function handleCopyImage(
+    src: string,
+    filePath?: string,
+    localSrc?: string,
+  ): Promise<void> {
+    if (localSrc && resolvedImages[localSrc]?.error) {
+      return;
+    }
+    if (!src) {
+      if (filePath && !resolvedImages[filePath]?.error) {
+        vscode.postMessage({ type: "copyImage", filePath });
+      }
+      return;
+    }
     const dataUrl = await imageToPngDataUrl(src);
     if (dataUrl) {
       vscode.postMessage({
@@ -898,7 +980,7 @@
       });
       return;
     }
-    if (filePath) {
+    if (filePath && !resolvedImages[filePath]?.error) {
       vscode.postMessage({ type: "copyImage", filePath });
     }
   }
@@ -1047,7 +1129,7 @@
   }
 
   function handleUpdateSetting(
-    key: "defaultMode" | "queueBehavior" | "maskSensitiveData" | "useProxy",
+    key: ExtensionSettingKey,
     value: string | boolean
   ): void {
     if (settingsData) {
@@ -1085,6 +1167,14 @@
 
   function handleOpenUrl(url: string): void {
     vscode.postMessage({ type: "openUrl", url });
+  }
+
+  function handleOpenArtifact(
+    filePath: string,
+    mode: "preview" | "source"
+  ): void {
+    vscode.postMessage({ type: "openArtifact", path: filePath, mode });
+    closeModal();
   }
 
   function resolvePermission(
@@ -1537,10 +1627,12 @@
       usageGroups={usageData}
       settings={settingsData}
       remote={remoteData}
+      artifacts={artifactsData}
       onClose={closeModal}
       onRefresh={refreshActiveModal}
       onOpenBuiltin={openBuiltinCommand}
       onOpenFile={handleOpenFile}
+      onOpenArtifact={handleOpenArtifact}
       onOpenVsCodeSettings={handleOpenVsCodeSettings}
       onReloadWindow={handleReloadWindow}
       onRestartServer={handleRestartServer}
@@ -1563,6 +1655,9 @@
 
   {#if previewImage}
     {@const img = previewImage}
+    {@const localEntry = img.localSrc ? resolvedImages[img.localSrc] : undefined}
+    {@const imgError = localEntry?.error}
+    {@const imgSrc = imgError ? "" : (localEntry?.dataUrl ?? img.src)}
     <div class="lightbox-backdrop">
       <button
         type="button"
@@ -1583,13 +1678,15 @@
             {img.alt || img.filePath || "Image"}
           </span>
           <div class="lightbox-actions">
-            <button
-              type="button"
-              class="btn lightbox-btn"
-              onclick={() => void handleCopyImage(img.src, img.filePath)}
-            >
-              {imageCopied ? "Copied" : "Copy image"}
-            </button>
+            {#if !imgError}
+              <button
+                type="button"
+                class="btn lightbox-btn"
+                onclick={() => void handleCopyImage(imgSrc, img.filePath, img.localSrc)}
+              >
+                {imageCopied ? "Copied" : "Copy image"}
+              </button>
+            {/if}
             {#if img.filePath}
               <button
                 type="button"
@@ -1618,7 +1715,11 @@
           </div>
         </div>
         <div class="lightbox-stage">
-          <img src={img.src} alt={img.alt} />
+          {#if imgError}
+            <div class="lightbox-error" role="alert">{imgError}</div>
+          {:else}
+            <img src={imgSrc} alt={img.alt} />
+          {/if}
         </div>
       </div>
     </div>
@@ -2416,6 +2517,15 @@
     height: auto;
     border-radius: var(--agy-r-sm);
     object-fit: contain;
+  }
+
+  .lightbox-error {
+    padding: 20px 24px;
+    font-size: 12px;
+    color: var(--agy-danger);
+    text-align: center;
+    max-width: 420px;
+    word-break: break-word;
   }
 
   @keyframes agy-fade-in {

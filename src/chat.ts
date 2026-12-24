@@ -1,7 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, extname, posix, win32 } from "node:path";
+import {
+  basename,
+  dirname,
+  extname,
+  isAbsolute,
+  posix,
+  relative,
+  resolve,
+  sep,
+  win32,
+} from "node:path";
 import * as vscode from "vscode";
 import {
   normalizeConfigOptions,
@@ -18,6 +28,7 @@ import {
   decodePngDataUrl,
 } from "./clipboard";
 import { buildElicitationAnswers, formatElicitationAnswer } from "./elicitation";
+import { sendNativeNotification } from "./notify";
 import {
   DEFAULT_MCP_CONFIG_PATH,
   DEFAULT_SETTINGS_PATH,
@@ -27,11 +38,13 @@ import {
   getRemoteControlStatus,
   listMcpServers,
   listPlugins,
+  listSessionArtifacts,
   readExtensionSettings,
   readPermissionsConfig,
   readQueueBehavior,
   removeMcpServer,
   removePermissionRule,
+  resolveBrainDir,
   setPermissionFlag,
   startRemoteControl,
   stopRemoteControl,
@@ -2032,7 +2045,7 @@ export class ChatController implements vscode.Disposable {
         );
         return;
       case "resolveImage":
-        await this.handleResolveImage(tab, msg.src);
+        await this.handleResolveImage(tab, msg.src, msg.version, msg.epoch);
         return;
       case "openDiff":
         await this.handleOpenDiff(msg.diff);
@@ -2203,6 +2216,9 @@ export class ChatController implements vscode.Disposable {
           await vscode.env.openExternal(vscode.Uri.parse(msg.url));
         }
         return;
+      case "openArtifact":
+        await this.handleOpenArtifact(tab, msg.path, msg.mode);
+        return;
       case "openVsCodeSettings":
         await vscode.commands.executeCommand(
           "workbench.action.openSettings",
@@ -2277,6 +2293,10 @@ export class ChatController implements vscode.Disposable {
           const data = await getRemoteControlStatus(this.output);
           this.setRemoteControlActive(data.running);
           return { kind: "remote", data };
+        }
+        case "artifact": {
+          const result = await listSessionArtifacts(tab.state.sessionId);
+          return { kind: "artifact", ...result };
         }
       }
     });
@@ -2648,19 +2668,11 @@ export class ChatController implements vscode.Disposable {
       const prevIndex = tab.state.messages.findIndex(
         (m) => m.id === tab.activeAssistantId,
       );
-      if (prevIndex >= 0) {
-        const prev = tab.state.messages[prevIndex];
-        prev.streaming = false;
-        const hasContent =
-          Boolean(prev.text) ||
-          Boolean(prev.thoughts) ||
-          Boolean(prev.tools && prev.tools.length > 0) ||
-          Boolean(prev.images && prev.images.length > 0);
-        if (!hasContent) {
-          tab.state.messages.splice(prevIndex, 1);
-        }
+      if (prevIndex >= 0 && isEmptyAssistant(tab.state.messages[prevIndex])) {
+        tab.state.messages.splice(prevIndex, 1);
       }
     }
+    this.finishStreaming(tab, "completed");
     const maskSensitive = this.shouldMaskSensitive();
     const initialMask = maskSensitive
       ? maskSensitiveText(text)
@@ -2817,6 +2829,12 @@ export class ChatController implements vscode.Disposable {
         messageId: finalAssistant.id,
         stopReason: res.stopReason,
       });
+      if (res.stopReason !== "cancelled" && tab.state.queued.length === 0) {
+        this.maybeNotify(
+          "Agy Code — Done",
+          tab.state.title?.trim() || "Agent finished working",
+        );
+      }
       void this.drainQueue(tab);
     } catch (err) {
       if (tab.disposed || tab.turnToken !== token) {
@@ -2858,7 +2876,24 @@ export class ChatController implements vscode.Disposable {
         this.post(tab, { type: "error", message });
       }
       this.post(tab, { type: "turnDone", messageId: finalAssistant.id });
+      this.maybeNotify(
+        "Agy Code — Error",
+        message.trim() || tab.state.title?.trim() || "Agent encountered an error",
+      );
     }
+  }
+
+  private maybeNotify(title: string, body: string): void {
+    if (vscode.window.state?.focused !== false) {
+      return;
+    }
+    const enabled = vscode.workspace
+      .getConfiguration("agyCode")
+      .get<boolean>("notifications", true);
+    if (!enabled) {
+      return;
+    }
+    sendNativeNotification(title, body);
   }
 
   private clearPendingPermissions(tab: ChatTab): void {
@@ -3289,20 +3324,32 @@ export class ChatController implements vscode.Disposable {
     }
   }
 
-  private async handleResolveImage(tab: ChatTab, src: string): Promise<void> {
+  private async handleResolveImage(
+    tab: ChatTab,
+    src: string,
+    version?: string,
+    epoch?: number,
+  ): Promise<void> {
+    const epochField = epoch !== undefined ? { epoch } : {};
     const resolved = resolveLocalImagePath(src, tab.state.cwd);
     if (!resolved) {
       this.post(tab, {
         type: "imageResolved",
         src,
         error: "Unsupported image path",
+        ...epochField,
       });
       return;
     }
     try {
       const info = await stat(resolved);
       if (!info.isFile()) {
-        this.post(tab, { type: "imageResolved", src, error: "Not a file" });
+        this.post(tab, {
+          type: "imageResolved",
+          src,
+          error: "Not a file",
+          ...epochField,
+        });
         return;
       }
       if (info.size > MAX_INLINE_IMAGE_BYTES) {
@@ -3310,6 +3357,7 @@ export class ChatController implements vscode.Disposable {
           type: "imageResolved",
           src,
           error: "Image exceeds 10 MB limit",
+          ...epochField,
         });
         return;
       }
@@ -3320,6 +3368,18 @@ export class ChatController implements vscode.Disposable {
           type: "imageResolved",
           src,
           error: "Unsupported image format",
+          ...epochField,
+        });
+        return;
+      }
+      const nextVersion = `${info.mtimeMs}:${info.size}`;
+      if (version && version === nextVersion) {
+        this.post(tab, {
+          type: "imageResolved",
+          src,
+          version: nextVersion,
+          unchanged: true,
+          ...epochField,
         });
         return;
       }
@@ -3328,12 +3388,15 @@ export class ChatController implements vscode.Disposable {
         type: "imageResolved",
         src,
         dataUrl: `data:${mime};base64,${buf.toString("base64")}`,
+        version: nextVersion,
+        ...epochField,
       });
     } catch (err) {
       this.post(tab, {
         type: "imageResolved",
         src,
         error: err instanceof Error ? err.message : String(err),
+        ...epochField,
       });
     }
   }
@@ -3396,6 +3459,128 @@ export class ChatController implements vscode.Disposable {
         type: "fileError",
         ...formatOpenFileError(uri.fsPath, err, true),
         path: uri.fsPath,
+      });
+    }
+  }
+
+  private async handleOpenArtifact(
+    tab: ChatTab,
+    filePath: string,
+    mode: "preview" | "source",
+  ): Promise<void> {
+    const brainDir = resolveBrainDir(tab.state.sessionId);
+    if (!brainDir || !filePath) {
+      this.post(tab, {
+        type: "fileError",
+        message: "Artifact is not available for this session",
+        path: filePath,
+        canOpenExternal: false,
+        canReveal: false,
+      });
+      return;
+    }
+
+    const isOutside = (base: string, candidate: string): boolean => {
+      const rel = relative(base, candidate);
+      return (
+        !rel ||
+        rel === ".." ||
+        rel.startsWith(`..${sep}`) ||
+        isAbsolute(rel)
+      );
+    };
+
+    const root = resolve(brainDir);
+    const resolved = resolve(filePath);
+    if (isOutside(root, resolved) || extname(resolved).toLowerCase() !== ".md") {
+      this.post(tab, {
+        type: "fileError",
+        message: "Artifact path is outside the current session",
+        path: filePath,
+        canOpenExternal: false,
+        canReveal: false,
+      });
+      return;
+    }
+
+    let info: Awaited<ReturnType<typeof lstat>>;
+    try {
+      info = await lstat(resolved);
+    } catch (err) {
+      this.post(tab, {
+        type: "fileError",
+        ...formatOpenFileError(resolved, err, false),
+        path: resolved,
+      });
+      return;
+    }
+
+    if (info.isSymbolicLink()) {
+      this.post(tab, {
+        type: "fileError",
+        message: "Artifact path is outside the current session",
+        path: filePath,
+        canOpenExternal: false,
+        canReveal: false,
+      });
+      return;
+    }
+
+    if (!info.isFile()) {
+      this.post(tab, {
+        type: "fileError",
+        message: `Artifact is not a file: "${basename(resolved) || resolved}"`,
+        path: resolved,
+        canOpenExternal: false,
+        canReveal: false,
+      });
+      return;
+    }
+
+    let realRoot: string;
+    let realTarget: string;
+    try {
+      [realRoot, realTarget] = await Promise.all([
+        realpath(root),
+        realpath(resolved),
+      ]);
+    } catch (err) {
+      this.post(tab, {
+        type: "fileError",
+        ...formatOpenFileError(resolved, err, false),
+        path: resolved,
+      });
+      return;
+    }
+
+    if (isOutside(realRoot, realTarget)) {
+      this.post(tab, {
+        type: "fileError",
+        message: "Artifact path is outside the current session",
+        path: filePath,
+        canOpenExternal: false,
+        canReveal: false,
+      });
+      return;
+    }
+
+    const uri = vscode.Uri.file(resolved);
+    if (mode === "preview") {
+      try {
+        await vscode.commands.executeCommand("markdown.showPreview", uri);
+        return;
+      } catch {
+      }
+    }
+
+    try {
+      const doc = await vscode.workspace.openTextDocument(uri);
+      await vscode.window.showTextDocument(doc, { preview: false });
+    } catch (err) {
+      this.post(tab, {
+        type: "fileError",
+        ...formatOpenFileError(resolved, err, true),
+        path: resolved,
       });
     }
   }
@@ -3530,6 +3715,10 @@ export class ChatController implements vscode.Disposable {
       type: "permissionRequest",
       prompt,
     });
+    this.maybeNotify(
+      "Agy Code — Approval needed",
+      req.title?.trim() || tab.state.title?.trim() || "Agent needs your approval",
+    );
   }
 
   private handleElicitationRequest(req: AcpElicitationRequest): void {
@@ -3556,6 +3745,12 @@ export class ChatController implements vscode.Disposable {
       type: "elicitationRequest",
       prompt,
     });
+    this.maybeNotify(
+      "Agy Code — Input needed",
+      req.message?.trim() ||
+        tab.state.title?.trim() ||
+        "Agent is waiting for your input",
+    );
   }
 
   private handleSessionUpdate(event: AcpSessionUpdateEvent): void {
@@ -3586,13 +3781,31 @@ export class ChatController implements vscode.Disposable {
           return;
         }
         const target = tab.refreshBuffer ?? tab.state.messages;
+        const isLive = !tab.replayMode && !buffering;
+        let removedEmptyAssistant = false;
         if (buffering) {
           tab.refreshAssistantId = undefined;
         } else {
+          if (isLive) {
+            if (tab.activeAssistantId) {
+              const activeIdx = target.findIndex(
+                (m) => m.id === tab.activeAssistantId,
+              );
+              if (activeIdx >= 0 && isEmptyAssistant(target[activeIdx])) {
+                target.splice(activeIdx, 1);
+                removedEmptyAssistant = true;
+              }
+            }
+            for (const m of target) {
+              if (m.streaming) {
+                m.streaming = false;
+              }
+            }
+          }
           tab.activeAssistantId = undefined;
         }
         const last = target.at(-1);
-        if (last && last.role === "user") {
+        if (!removedEmptyAssistant && last && last.role === "user") {
           if (delta) {
             last.text += delta;
           }
@@ -3608,7 +3821,7 @@ export class ChatController implements vscode.Disposable {
             timestamp: Date.now(),
           });
         }
-        if (images.length > 0 && !tab.replayMode && !buffering) {
+        if (isLive) {
           this.post(tab, { type: "state", state: tab.state });
         }
         return;

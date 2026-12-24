@@ -2,6 +2,10 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.24
+- Add silent native macOS/Windows OS notifications when unfocused (`agyCode.notifications` / **Notifications** in `/settings`), `/artifact` (`/artifacts`) session markdown artifact browser, styled sidebar quota reset tooltips, and `---` horizontal dividers in the composer and user messages.
+- Fix stuck `Writing…` streaming indicators after turn completion, revalidate overwritten local image previews and Lightbox views, and clarify **Mask sensitive data & PII** in `/settings`.
+
 ## 0.1.23
 - Detect Windows Remote Control daemons running via Registry Run fallback (`agy server status` in `remote-control` mode), preserve `start` output, extend startup polling, and fall back to `agy server stop`.
 

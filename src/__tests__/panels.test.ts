@@ -1,4 +1,12 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -38,6 +46,7 @@ import {
   addPermissionRule,
   formatSettingUpdateError,
   getRemoteControlStatus,
+  listSessionArtifacts,
   mergeServerRemoteStatus,
   parseMcpListOutput,
   parsePluginListOutput,
@@ -46,6 +55,7 @@ import {
   readPermissionsConfig,
   readQueueBehavior,
   removePermissionRule,
+  resolveBrainDir,
   setPermissionFlag,
   startRemoteControl,
   stopRemoteControl,
@@ -890,5 +900,203 @@ describe("readQueueBehavior", () => {
 
     configStore.values.queueBehavior = "interrupt";
     expect(readQueueBehavior()).toBe("interrupt");
+  });
+});
+
+describe("resolveBrainDir and listSessionArtifacts", () => {
+  const dirs: string[] = [];
+
+  async function makeTempDir(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "agy-artifacts-test-"));
+    dirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    await Promise.all(
+      dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
+    );
+  });
+
+  it("validates sessionId in resolveBrainDir", () => {
+    expect(resolveBrainDir("session-123_abc.1", "/brain")).toBe(
+      join("/brain", "session-123_abc.1"),
+    );
+    expect(resolveBrainDir("", "/brain")).toBeNull();
+    expect(resolveBrainDir("pending-1", "/brain")).toBeNull();
+    expect(resolveBrainDir(".", "/brain")).toBeNull();
+    expect(resolveBrainDir("..", "/brain")).toBeNull();
+    expect(resolveBrainDir("../escape", "/brain")).toBeNull();
+    expect(resolveBrainDir("a/b", "/brain")).toBeNull();
+    expect(resolveBrainDir("a\\b", "/brain")).toBeNull();
+  });
+
+  it("lists markdown artifacts with titles, metadata summaries, filtering, and newest-first sort", async () => {
+    const root = await makeTempDir();
+    const sessionDir = join(root, "sess-1");
+    await mkdir(join(sessionDir, ".system_generated"), { recursive: true });
+    await mkdir(join(sessionDir, "scratch"), { recursive: true });
+
+    const planPath = join(sessionDir, "plan.md");
+    const walkPath = join(sessionDir, "walkthrough.md");
+    const tieAPath = join(sessionDir, "alpha.md");
+    const tieBPath = join(sessionDir, "beta.md");
+
+    await writeFile(planPath, "# Implementation Plan\n\nDetails here.\n", "utf8");
+    const longSummary = `\n  First summary line ${"x".repeat(200)}\nSecond line ignored`;
+    await writeFile(
+      `${planPath}.metadata.json`,
+      JSON.stringify({ summary: longSummary }),
+      "utf8",
+    );
+
+    await writeFile(walkPath, "No top-level heading here.\n## Subheading\n", "utf8");
+    await writeFile(
+      `${walkPath}.metadata.json`,
+      JSON.stringify({ summary: "Walkthrough summary\nMore details" }),
+      "utf8",
+    );
+
+    await writeFile(tieAPath, "# Alpha Report\n", "utf8");
+    await writeFile(tieBPath, "# Beta Report #\n", "utf8");
+    await writeFile(`${tieAPath}.metadata.json`, "{ broken json", "utf8");
+
+    await writeFile(join(sessionDir, ".hidden.md"), "# Hidden\n", "utf8");
+    await writeFile(join(sessionDir, "plan.md.resolved.0"), "# Old\n", "utf8");
+    await writeFile(join(sessionDir, "plan.resolved.md"), "# Resolved\n", "utf8");
+    await writeFile(join(sessionDir, "notes.txt"), "text", "utf8");
+    await writeFile(join(sessionDir, ".system_generated", "sys.md"), "# Sys\n", "utf8");
+    await writeFile(join(sessionDir, "scratch", "draft.md"), "# Draft\n", "utf8");
+
+    const tOld = new Date(1_700_000_001_000);
+    const tTie = new Date(1_700_000_005_000);
+    const tNew = new Date(1_700_000_010_000);
+    await utimes(planPath, tOld, tOld);
+    await utimes(tieAPath, tTie, tTie);
+    await utimes(tieBPath, tTie, tTie);
+    await utimes(walkPath, tNew, tNew);
+
+    const result = await listSessionArtifacts("sess-1", root);
+    expect(result.sessionId).toBe("sess-1");
+    expect(result.dir).toBe(sessionDir);
+    expect(result.items.map((i) => i.name)).toEqual([
+      "walkthrough.md",
+      "alpha.md",
+      "beta.md",
+      "plan.md",
+    ]);
+
+    expect(result.items[0]).toMatchObject({
+      name: "walkthrough.md",
+      title: "walkthrough",
+      summary: "Walkthrough summary",
+      path: walkPath,
+    });
+    expect(result.items[1]).toMatchObject({
+      name: "alpha.md",
+      title: "Alpha Report",
+      path: tieAPath,
+    });
+    expect(result.items[1].summary).toBeUndefined();
+    expect(result.items[2]).toMatchObject({
+      name: "beta.md",
+      title: "Beta Report",
+      path: tieBPath,
+    });
+    expect(result.items[3]).toMatchObject({
+      name: "plan.md",
+      title: "Implementation Plan",
+      path: planPath,
+    });
+    expect(result.items[3].summary?.endsWith("…")).toBe(true);
+    expect(result.items[3].summary?.length).toBeLessThanOrEqual(160);
+    expect(result.items[3].size).toBeGreaterThan(0);
+    expect(result.items[3].mtimeMs).toBeGreaterThan(0);
+  });
+
+  it("returns empty items cleanly for missing dir, pending session, or traversal sessionId", async () => {
+    const root = await makeTempDir();
+
+    expect(await listSessionArtifacts("missing-session", root)).toEqual({
+      sessionId: "missing-session",
+      dir: join(root, "missing-session"),
+      items: [],
+    });
+    expect(await listSessionArtifacts("pending-1", root)).toEqual({
+      sessionId: "pending-1",
+      dir: "",
+      items: [],
+    });
+    expect(await listSessionArtifacts("../etc", root)).toEqual({
+      sessionId: "../etc",
+      dir: "",
+      items: [],
+    });
+  });
+
+  it("skips YAML frontmatter and fenced code block comments when extracting titles", async () => {
+    const root = await makeTempDir();
+    const sessionDir = join(root, "sess-md");
+    await mkdir(sessionDir, { recursive: true });
+
+    await writeFile(
+      join(sessionDir, "frontmatter.md"),
+      [
+        "---",
+        "# frontmatter comment",
+        "title: ignored",
+        "---",
+        "",
+        "```bash",
+        "# bash comment",
+        "```",
+        "",
+        "~~~python",
+        "# python comment",
+        "~~~",
+        "",
+        "# Real Document Title",
+      ].join("\n"),
+      "utf8",
+    );
+
+    await writeFile(
+      join(sessionDir, "only-code.md"),
+      ["```sh", "# not a heading", "```"].join("\n"),
+      "utf8",
+    );
+
+    const utf8BoundaryTitle = `${"a".repeat(4093)}é`;
+    await writeFile(join(sessionDir, "utf8.md"), `# ${utf8BoundaryTitle}\n`, "utf8");
+
+    const result = await listSessionArtifacts("sess-md", root);
+    const byName = new Map(result.items.map((item) => [item.name, item]));
+    expect(byName.get("frontmatter.md")?.title).toBe("Real Document Title");
+    expect(byName.get("only-code.md")?.title).toBe("only-code");
+    expect(byName.get("utf8.md")?.title).toBe("a".repeat(4093));
+    expect(byName.get("utf8.md")?.title.includes("\uFFFD")).toBe(false);
+  });
+
+  it("handles an unreadable markdown file without failing other artifacts", async () => {
+    const root = await makeTempDir();
+    const sessionDir = join(root, "sess-perm");
+    await mkdir(sessionDir, { recursive: true });
+
+    const okPath = join(sessionDir, "ok.md");
+    const lockedPath = join(sessionDir, "locked.md");
+    await writeFile(okPath, "# Readable Plan\n", "utf8");
+    await writeFile(lockedPath, "# Secret Title\n", "utf8");
+    await chmod(lockedPath, 0o000);
+
+    try {
+      const result = await listSessionArtifacts("sess-perm", root);
+      const byName = new Map(result.items.map((item) => [item.name, item]));
+      expect(byName.get("ok.md")?.title).toBe("Readable Plan");
+      if (process.getuid && process.getuid() !== 0) {
+        expect(byName.get("locked.md")?.title).toBe("locked");
+      }
+    } finally {
+      await chmod(lockedPath, 0o644);
+    }
   });
 });

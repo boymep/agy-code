@@ -106,6 +106,7 @@ interface PendingRequest {
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const LOAD_TIMEOUT_MS = 60_000;
+const MAX_DROPPED_LINE_LOG = 200;
 
 export function parseJsonRpcLine(line: string): JsonRpcMessage | null {
   const trimmed = line.trim();
@@ -675,6 +676,15 @@ export class AcpClient {
       const message = parseJsonRpcLine(line);
       if (message) {
         this.handleMessage(message);
+      } else {
+        const cleaned = line.replace(/[\s\p{Cc}]+/gu, " ").trim();
+        if (cleaned) {
+          const preview =
+            cleaned.length > MAX_DROPPED_LINE_LOG
+              ? `${cleaned.slice(0, MAX_DROPPED_LINE_LOG)}…`
+              : cleaned;
+          this.options.log?.(`[stdout] Ignored non-JSON line: ${preview}`);
+        }
       }
       newlineIndex = this.buffer.indexOf("\n");
     }

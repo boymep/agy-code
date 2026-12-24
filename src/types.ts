@@ -274,7 +274,15 @@ export type HostToChatMessage =
       message: string;
       action?: ModalErrorAction;
     }
-  | { type: "imageResolved"; src: string; dataUrl?: string; error?: string }
+  | {
+      type: "imageResolved";
+      src: string;
+      dataUrl?: string;
+      error?: string;
+      version?: string;
+      unchanged?: boolean;
+      epoch?: number;
+    }
   | { type: "clipboardText"; text: string }
   | { type: "imageCopied"; ok: boolean; error?: string };
 
@@ -286,6 +294,7 @@ export type BuiltinModalKind =
   | "usage"
   | "settings"
   | "remote"
+  | "artifact"
   | "help";
 
 export type ModalErrorAction = "reloadWindow";
@@ -321,11 +330,19 @@ export interface PluginEntry {
 export interface ExtensionSettings {
   defaultMode: string;
   queueBehavior: QueueBehavior;
+  notifications: boolean;
   maskSensitiveData: boolean;
   useProxy: boolean;
   proxyEnvPath: string;
   binaryPath: string;
 }
+
+export type ExtensionSettingKey =
+  | "defaultMode"
+  | "queueBehavior"
+  | "notifications"
+  | "maskSensitiveData"
+  | "useProxy";
 
 export interface RemoteControlStatus {
   running: boolean;
@@ -333,6 +350,15 @@ export interface RemoteControlStatus {
   instanceName?: string;
   dashboardUrl: string;
   rawOutput?: string;
+}
+
+export interface ArtifactEntry {
+  name: string;
+  title: string;
+  summary?: string;
+  path: string;
+  size: number;
+  mtimeMs: number;
 }
 
 export type ModalData =
@@ -346,7 +372,8 @@ export type ModalData =
       settingsPath: string;
       mcpConfigPath: string;
     }
-  | { kind: "remote"; data: RemoteControlStatus };
+  | { kind: "remote"; data: RemoteControlStatus }
+  | { kind: "artifact"; sessionId: string; dir: string; items: ArtifactEntry[] };
 
 export type ChatToHostMessage =
   | { type: "ready" }
@@ -409,16 +436,17 @@ export type ChatToHostMessage =
   | { type: "togglePlugin"; name: string; enabled: boolean }
   | {
       type: "updateSetting";
-      key: "defaultMode" | "queueBehavior" | "maskSensitiveData" | "useProxy";
+      key: ExtensionSettingKey;
       value: string | boolean;
     }
   | { type: "openVsCodeSettings" }
   | { type: "reloadWindow" }
   | { type: "restartServer" }
-  | { type: "resolveImage"; src: string }
+  | { type: "resolveImage"; src: string; version?: string; epoch?: number }
   | { type: "startRemote"; name?: string; sessionOnly?: boolean }
   | { type: "stopRemote" }
-  | { type: "openUrl"; url: string };
+  | { type: "openUrl"; url: string }
+  | { type: "openArtifact"; path: string; mode: "preview" | "source" };
 
 export interface QuotaBucket {
   id: string;

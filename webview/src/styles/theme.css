@@ -8,6 +8,7 @@
   --agy-border: color-mix(in srgb, var(--vscode-foreground, #cccccc) 11%, transparent);
   --agy-border-strong: color-mix(in srgb, var(--vscode-foreground, #cccccc) 20%, transparent);
   --agy-border-focus: color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 75%, transparent);
+  --agy-selection: color-mix(in srgb, var(--vscode-editor-selectionBackground, #3b82f6) 45%, transparent);
   --agy-fg: var(--vscode-foreground, #cccccc);
   --agy-fg-muted: color-mix(in srgb, var(--vscode-foreground, #cccccc) 68%, transparent);
   --agy-fg-subtle: color-mix(in srgb, var(--vscode-foreground, #cccccc) 46%, transparent);

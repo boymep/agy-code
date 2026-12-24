@@ -1,3 +1,13 @@
+import {
+  mkdtemp,
+  rm,
+  symlink,
+  unlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as vscode from "vscode";
 
@@ -115,14 +125,35 @@ const mocks = vi.hoisted(() => {
     settingsPath: "/tmp/settings.json",
   }));
   const readPermissionsConfig = vi.fn(async () => ({
-    allow: [],
-    ask: [],
-    deny: [],
+    allow: [] as string[],
+    ask: [] as string[],
+    deny: [] as string[],
     allowNonWorkspaceAccess: false,
     enableTerminalSandbox: false,
     settingsPath: "/tmp/settings.json",
   }));
   const executeCommand = vi.fn(async () => undefined);
+  const openTextDocument = vi.fn(async (uri: { fsPath: string }) => ({
+    uri,
+  }));
+  const showTextDocument = vi.fn(async () => undefined);
+  const listSessionArtifacts = vi.fn(async (sessionId: string) => ({
+    sessionId,
+    dir: `/tmp/brain/${sessionId}`,
+    items: [] as Array<{
+      name: string;
+      title: string;
+      summary?: string;
+      path: string;
+      size: number;
+      mtimeMs: number;
+    }>,
+  }));
+  const resolveBrainDir = vi.fn((sessionId: string): string | null =>
+    sessionId && !sessionId.startsWith("pending-")
+      ? `/tmp/brain/${sessionId}`
+      : null,
+  );
   const readQueueBehavior = () =>
     configValues.queueBehavior === "queue" ? "queue" : "interrupt";
   const readExtensionSettings = vi.fn(() => ({
@@ -131,6 +162,10 @@ const mocks = vi.hoisted(() => {
         ? configValues.defaultMode
         : "auto",
     queueBehavior: readQueueBehavior(),
+    notifications:
+      configValues.notifications === undefined
+        ? true
+        : Boolean(configValues.notifications),
     maskSensitiveData: Boolean(configValues.maskSensitiveData),
     useProxy: Boolean(configValues.useProxy),
     proxyEnvPath:
@@ -142,6 +177,8 @@ const mocks = vi.hoisted(() => {
         ? configValues.binaryPath
         : "agy",
   }));
+  const sendNativeNotification = vi.fn();
+  const readFilePaths: string[] = [];
   const defaultUpdateExtensionSetting = async (
     key: string,
     value: string | boolean,
@@ -241,12 +278,32 @@ const mocks = vi.hoisted(() => {
         settingsPath: "/tmp/settings.json",
       });
       executeCommand.mockClear();
+      openTextDocument.mockReset().mockImplementation(async (uri: { fsPath: string }) => ({
+        uri,
+      }));
+      showTextDocument.mockReset().mockResolvedValue(undefined);
+      listSessionArtifacts.mockReset().mockImplementation(async (sessionId: string) => ({
+        sessionId,
+        dir: `/tmp/brain/${sessionId}`,
+        items: [],
+      }));
+      resolveBrainDir.mockReset().mockImplementation((sessionId: string): string | null =>
+        sessionId && !sessionId.startsWith("pending-")
+          ? `/tmp/brain/${sessionId}`
+          : null,
+      );
       readExtensionSettings.mockClear();
+      sendNativeNotification.mockClear();
+      readFilePaths.length = 0;
       updateExtensionSetting
         .mockReset()
         .mockImplementation(defaultUpdateExtensionSetting);
     },
     executeCommand,
+    openTextDocument,
+    showTextDocument,
+    listSessionArtifacts,
+    resolveBrainDir,
     getRemoteControlStatus,
     startRemoteControl,
     stopRemoteControl,
@@ -254,7 +311,14 @@ const mocks = vi.hoisted(() => {
     readPermissionsConfig,
     readExtensionSettings,
     readQueueBehavior,
+    sendNativeNotification,
     updateExtensionSetting,
+    get readFilePaths() {
+      return readFilePaths;
+    },
+    recordReadFile(filePath: string) {
+      readFilePaths.push(filePath);
+    },
   };
 });
 
@@ -274,6 +338,7 @@ vi.mock("vscode", () => ({
     get workspaceFolders() {
       return mocks.workspaceFolders;
     },
+    openTextDocument: mocks.openTextDocument,
     getConfiguration: () => ({
       get: (key: string, fallback?: unknown) => mocks.getConfigValue(key, fallback),
     }),
@@ -291,6 +356,7 @@ vi.mock("vscode", () => ({
     onDidChangeWindowState: (cb: (state: { focused: boolean }) => void) =>
       mocks.addWindowStateListener(cb),
     createWebviewPanel: () => mocks.createPanel(),
+    showTextDocument: mocks.showTextDocument,
   },
   commands: {
     executeCommand: mocks.executeCommand,
@@ -309,11 +375,13 @@ vi.mock("../panels", async () => {
     getRemoteControlStatus: mocks.getRemoteControlStatus,
     listMcpServers: vi.fn(),
     listPlugins: vi.fn(),
+    listSessionArtifacts: mocks.listSessionArtifacts,
     readExtensionSettings: mocks.readExtensionSettings,
     readPermissionsConfig: mocks.readPermissionsConfig,
     readQueueBehavior: () => mocks.readQueueBehavior(),
     removeMcpServer: vi.fn(),
     removePermissionRule: vi.fn(),
+    resolveBrainDir: mocks.resolveBrainDir,
     setPermissionFlag: vi.fn(),
     startRemoteControl: mocks.startRemoteControl,
     stopRemoteControl: mocks.stopRemoteControl,
@@ -322,6 +390,22 @@ vi.mock("../panels", async () => {
     updateExtensionSetting: mocks.updateExtensionSetting,
   };
 });
+
+vi.mock("node:fs/promises", async () => {
+  const actual =
+    await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  return {
+    ...actual,
+    readFile: ((...args: Parameters<typeof actual.readFile>) => {
+      mocks.recordReadFile(String(args[0]));
+      return actual.readFile(...args);
+    }) as typeof actual.readFile,
+  };
+});
+
+vi.mock("../notify", () => ({
+  sendNativeNotification: mocks.sendNativeNotification,
+}));
 
 import type {
   AcpClient,
@@ -2899,6 +2983,7 @@ describe("ChatController queueBehavior setting", () => {
           settings: {
             defaultMode: "auto",
             queueBehavior: "queue",
+            notifications: true,
             maskSensitiveData: false,
             useProxy: false,
             proxyEnvPath: "",
@@ -3864,5 +3949,983 @@ describe("ChatController ACP protocol, steering, cancel-and-await, permissions, 
     );
     expect(errors).toEqual([]);
     chat.dispose();
+  });
+
+  it("finishes prior streaming assistant and updates webview when user_message_chunk arrives mid-turn", async () => {
+    const sim = createStatefulAcpMock();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      sim.acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Start task", attachments: [] });
+    await flushMicrotasks();
+
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "First part",
+    });
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "tool_call",
+      toolCallId: "t-mid",
+      title: "Read file",
+      status: "in_progress",
+    });
+
+    panel.posted.length = 0;
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "user_message_chunk",
+      content: "Follow-",
+    });
+
+    const stateAfterFirstChunk = panel.posted.find(
+      (m) => (m as { type: string }).type === "state",
+    ) as { state: ChatState } | undefined;
+    expect(stateAfterFirstChunk).toBeDefined();
+    const firstAssistant = stateAfterFirstChunk!.state.messages.find(
+      (m) => m.role === "assistant",
+    );
+    expect(firstAssistant?.text).toBe("First part");
+    expect(firstAssistant?.streaming).toBe(false);
+    expect(firstAssistant?.tools?.[0]?.status).toBe("in_progress");
+
+    panel.posted.length = 0;
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "user_message_chunk",
+      content: "up",
+    });
+
+    const stateAfterSecondChunk = panel.posted.find(
+      (m) => (m as { type: string }).type === "state",
+    ) as { state: ChatState } | undefined;
+    expect(stateAfterSecondChunk).toBeDefined();
+    expect(
+      stateAfterSecondChunk!.state.messages
+        .filter((m) => m.role === "user")
+        .map((m) => m.text),
+    ).toEqual(["Start task", "Follow-up"]);
+
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "Second part",
+    });
+    sim.settleActive("sim-sess-1");
+    await flushMicrotasks();
+
+    const assistants = stateAfterSecondChunk!.state.messages.filter(
+      (m) => m.role === "assistant",
+    );
+    expect(assistants.map((m) => ({ text: m.text, streaming: m.streaming }))).toEqual([
+      { text: "First part", streaming: false },
+      { text: "Second part", streaming: false },
+    ]);
+    expect(assistants[0].tools?.[0]?.status).toBe("completed");
+
+    const turnDone = panel.posted.find(
+      (m) => (m as { type: string }).type === "turnDone",
+    ) as { messageId?: string } | undefined;
+    expect(turnDone?.messageId).toBe(assistants[1].id);
+
+    chat.dispose();
+  });
+
+  it("drops empty active assistant placeholder on live user_message_chunk without merging into prior user message", async () => {
+    const sim = createStatefulAcpMock();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      sim.acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Initial prompt", attachments: [] });
+    await flushMicrotasks();
+
+    panel.posted.length = 0;
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "user_message_chunk",
+      content: "Injected",
+    });
+
+    const stateAfterChunk = panel.posted.find(
+      (m) => (m as { type: string }).type === "state",
+    ) as { state: ChatState } | undefined;
+    expect(stateAfterChunk).toBeDefined();
+    expect(
+      stateAfterChunk!.state.messages.map((m) => ({
+        role: m.role,
+        text: m.text,
+      })),
+    ).toEqual([
+      { role: "user", text: "Initial prompt" },
+      { role: "user", text: "Injected" },
+    ]);
+
+    chat.dispose();
+  });
+
+  it("marks in-progress tool calls completed rather than failed when steering starts a new prompt", async () => {
+    mocks.setConfigValue("queueBehavior", "interrupt");
+    const sim = createStatefulAcpMock();
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      sim.acp,
+      new DiffContentProvider(),
+      makeSidebar(),
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Turn 1", attachments: [] });
+    await flushMicrotasks();
+    sim.emitUpdate("sim-sess-1", {
+      sessionUpdate: "tool_call",
+      toolCallId: "t-steer",
+      title: "Search",
+      status: "in_progress",
+    });
+
+    panel.emitMessage({ type: "send", text: "Steer 2", attachments: [] });
+    await flushMicrotasks();
+
+    const state = latestState(panel.posted);
+    const firstAssistant = state.messages.find((m) => m.role === "assistant");
+    expect(firstAssistant?.streaming).toBe(false);
+    expect(firstAssistant?.tools?.[0]?.status).toBe("completed");
+
+    chat.dispose();
+  });
+});
+
+describe("ChatController native notifications", () => {
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  interface PendingPrompt {
+    resolve: (res: { stopReason?: string }) => void;
+    reject: (err: Error) => void;
+  }
+
+  const makeHarness = (currentModeId = "default") => {
+    let permissionListener: ((req: AcpPermissionRequest) => void) | undefined;
+    let elicitationListener: ((req: AcpElicitationRequest) => void) | undefined;
+    const prompts: PendingPrompt[] = [];
+
+    const acp = {
+      onUpdate: () => () => undefined,
+      onPermission: (cb: (req: AcpPermissionRequest) => void) => {
+        permissionListener = cb;
+        return () => {
+          permissionListener = undefined;
+        };
+      },
+      onElicitation: (cb: (req: AcpElicitationRequest) => void) => {
+        elicitationListener = cb;
+        return () => {
+          elicitationListener = undefined;
+        };
+      },
+      newSession: vi.fn(async () => ({
+        sessionId: "sess-notify",
+        configOptions: [],
+        modes: [
+          { id: "default", name: "Default" },
+          { id: "auto", name: "Auto" },
+        ],
+        currentModeId,
+      })),
+      listSessions: vi.fn(async () => []),
+      loadSession: vi.fn(async () => ({
+        configOptions: [],
+        modes: [],
+        currentModeId,
+      })),
+      prompt: vi.fn(
+        () =>
+          new Promise<{ stopReason?: string }>((resolve, reject) => {
+            prompts.push({ resolve, reject });
+          }),
+      ),
+      setMode: vi.fn(async () => undefined),
+      setConfigOption: vi.fn(async () => []),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+
+    return {
+      chat,
+      prompts,
+      emitPermission: (req: AcpPermissionRequest) => permissionListener?.(req),
+      emitElicitation: (req: AcpElicitationRequest) =>
+        elicitationListener?.(req),
+    };
+  };
+
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  it("notifies on turn completion only when unfocused, enabled, uncancelled, and queue is empty", async () => {
+    mocks.setConfigValue("queueBehavior", "queue");
+    const { chat, prompts } = makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    mocks.windowState.focused = true;
+    panel.emitMessage({ type: "send", text: "Focused turn", attachments: [] });
+    await flushMicrotasks();
+    prompts[0].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+    expect(mocks.sendNativeNotification).not.toHaveBeenCalled();
+
+    mocks.windowState.focused = false;
+    panel.emitMessage({ type: "send", text: "First queued", attachments: [] });
+    await flushMicrotasks();
+    panel.emitMessage({ type: "send", text: "Second queued", attachments: [] });
+    await flushMicrotasks();
+    prompts[1].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+    expect(mocks.sendNativeNotification).not.toHaveBeenCalled();
+
+    prompts[2].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+    expect(mocks.sendNativeNotification).toHaveBeenCalledTimes(1);
+    expect(mocks.sendNativeNotification).toHaveBeenCalledWith(
+      "Agy Code — Done",
+      "Focused turn",
+    );
+
+    mocks.sendNativeNotification.mockClear();
+    panel.emitMessage({ type: "send", text: "Cancelled turn", attachments: [] });
+    await flushMicrotasks();
+    prompts[3].resolve({ stopReason: "cancelled" });
+    await flushMicrotasks();
+    expect(mocks.sendNativeNotification).not.toHaveBeenCalled();
+
+    mocks.setConfigValue("notifications", false);
+    panel.emitMessage({ type: "send", text: "Muted turn", attachments: [] });
+    await flushMicrotasks();
+    prompts[4].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+    expect(mocks.sendNativeNotification).not.toHaveBeenCalled();
+
+    chat.dispose();
+  });
+
+  it("notifies on turn error when unfocused and suppresses when cancelled", async () => {
+    const { chat, prompts } = makeHarness();
+    mocks.windowState.focused = false;
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Failing task", attachments: [] });
+    await flushMicrotasks();
+    prompts[0].reject(new Error("Rate limit exceeded"));
+    await flushMicrotasks();
+
+    expect(mocks.sendNativeNotification).toHaveBeenCalledTimes(1);
+    expect(mocks.sendNativeNotification).toHaveBeenCalledWith(
+      "Agy Code — Error",
+      "Rate limit exceeded",
+    );
+
+    mocks.sendNativeNotification.mockClear();
+    panel.emitMessage({ type: "send", text: "Cancel before fail", attachments: [] });
+    await flushMicrotasks();
+    panel.emitMessage({ type: "cancel" });
+    await flushMicrotasks();
+    prompts[1].reject(new Error("Aborted"));
+    await flushMicrotasks();
+    expect(mocks.sendNativeNotification).not.toHaveBeenCalled();
+
+    chat.dispose();
+  });
+
+  it("notifies for manual permission prompts and skips auto-approved or auto-denied rules", async () => {
+    const { chat, emitPermission } = makeHarness();
+    mocks.windowState.focused = false;
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Run checks", attachments: [] });
+    await flushMicrotasks();
+
+    const options: PermissionOption[] = [
+      { optionId: "allow", name: "Allow", kind: "allow_once" },
+      { optionId: "deny", name: "Deny", kind: "reject_once" },
+    ];
+
+    mocks.readPermissionsConfig.mockResolvedValueOnce({
+      allow: ["command(npm test*)"],
+      ask: [],
+      deny: [],
+      allowNonWorkspaceAccess: false,
+      enableTerminalSandbox: false,
+      settingsPath: "/tmp/settings.json",
+    });
+    const autoAllowResolve = vi.fn<(outcome: PermissionOutcome) => void>();
+    emitPermission({
+      requestId: "perm-auto",
+      sessionId: "sess-notify",
+      title: "Run command",
+      detail: JSON.stringify({ CommandLine: "npm test" }),
+      options,
+      resolve: autoAllowResolve,
+    });
+    await flushMicrotasks();
+    expect(autoAllowResolve).toHaveBeenCalledWith({
+      outcome: "selected",
+      optionId: "allow",
+    });
+    expect(mocks.sendNativeNotification).not.toHaveBeenCalled();
+
+    mocks.readPermissionsConfig.mockResolvedValueOnce({
+      allow: [],
+      ask: [],
+      deny: ["command(rm -rf*)"],
+      allowNonWorkspaceAccess: false,
+      enableTerminalSandbox: false,
+      settingsPath: "/tmp/settings.json",
+    });
+    const autoDenyResolve = vi.fn<(outcome: PermissionOutcome) => void>();
+    emitPermission({
+      requestId: "perm-deny",
+      sessionId: "sess-notify",
+      title: "Run command",
+      detail: JSON.stringify({ CommandLine: "rm -rf /tmp/foo" }),
+      options,
+      resolve: autoDenyResolve,
+    });
+    await flushMicrotasks();
+    expect(autoDenyResolve).toHaveBeenCalledWith({ outcome: "cancelled" });
+    expect(mocks.sendNativeNotification).not.toHaveBeenCalled();
+
+    const manualResolve = vi.fn<(outcome: PermissionOutcome) => void>();
+    emitPermission({
+      requestId: "perm-manual",
+      sessionId: "sess-notify",
+      title: "Execute git push",
+      detail: JSON.stringify({ CommandLine: "git push origin main" }),
+      options,
+      resolve: manualResolve,
+    });
+    await flushMicrotasks();
+    expect(mocks.sendNativeNotification).toHaveBeenCalledTimes(1);
+    expect(mocks.sendNativeNotification).toHaveBeenCalledWith(
+      "Agy Code — Approval needed",
+      "Execute git push",
+    );
+
+    mocks.sendNativeNotification.mockClear();
+    panel.emitMessage({ type: "setMode", modeId: "bypass" });
+    await flushMicrotasks();
+    const bypassResolve = vi.fn<(outcome: PermissionOutcome) => void>();
+    emitPermission({
+      requestId: "perm-bypass",
+      sessionId: "sess-notify",
+      title: "Run bypass command",
+      detail: JSON.stringify({ CommandLine: "echo hi" }),
+      options,
+      resolve: bypassResolve,
+    });
+    await flushMicrotasks();
+    expect(bypassResolve).toHaveBeenCalledWith({
+      outcome: "selected",
+      optionId: "allow",
+    });
+    expect(mocks.sendNativeNotification).not.toHaveBeenCalled();
+
+    chat.dispose();
+  });
+
+  it("notifies for elicitation requests when unfocused and respects updateSetting toggle", async () => {
+    const { chat, emitElicitation } = makeHarness();
+    mocks.windowState.focused = false;
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Deploy app", attachments: [] });
+    await flushMicrotasks();
+
+    const schema: ElicitationSchema = {
+      type: "object",
+      properties: { env: { type: "string", title: "Environment" } },
+    };
+
+    emitElicitation({
+      requestId: "elicit-1",
+      sessionId: "sess-notify",
+      mode: "form",
+      message: "Select target environment",
+      requestedSchema: schema,
+      resolve: vi.fn<(result: ElicitationResult) => void>(),
+    });
+    await flushMicrotasks();
+
+    expect(mocks.sendNativeNotification).toHaveBeenCalledTimes(1);
+    expect(mocks.sendNativeNotification).toHaveBeenCalledWith(
+      "Agy Code — Input needed",
+      "Select target environment",
+    );
+
+    mocks.sendNativeNotification.mockClear();
+    panel.emitMessage({
+      type: "updateSetting",
+      key: "notifications",
+      value: false,
+    });
+    await flushMicrotasks();
+
+    emitElicitation({
+      requestId: "elicit-2",
+      sessionId: "sess-notify",
+      mode: "form",
+      message: "Confirm rollout",
+      requestedSchema: schema,
+      resolve: vi.fn<(result: ElicitationResult) => void>(),
+    });
+    await flushMicrotasks();
+
+    expect(mocks.sendNativeNotification).not.toHaveBeenCalled();
+
+    chat.dispose();
+  });
+
+  it("trims whitespace-only notification bodies before fallback and avoids readExtensionSettings", async () => {
+    const { chat, prompts, emitPermission, emitElicitation } = makeHarness();
+    mocks.windowState.focused = false;
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    mocks.readExtensionSettings.mockClear();
+    panel.emitMessage({ type: "send", text: "Deploy service", attachments: [] });
+    await flushMicrotasks();
+
+    emitPermission({
+      requestId: "perm-ws",
+      sessionId: "sess-notify",
+      title: "   \n\t ",
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      resolve: vi.fn<(outcome: PermissionOutcome) => void>(),
+    });
+    await flushMicrotasks();
+    expect(mocks.sendNativeNotification).toHaveBeenLastCalledWith(
+      "Agy Code — Approval needed",
+      "Deploy service",
+    );
+
+    emitElicitation({
+      requestId: "elicit-ws",
+      sessionId: "sess-notify",
+      mode: "form",
+      message: "  \t ",
+      requestedSchema: { type: "object", properties: {} },
+      resolve: vi.fn<(result: ElicitationResult) => void>(),
+    });
+    await flushMicrotasks();
+    expect(mocks.sendNativeNotification).toHaveBeenLastCalledWith(
+      "Agy Code — Input needed",
+      "Deploy service",
+    );
+
+    prompts[0].reject(new Error("   \n "));
+    await flushMicrotasks();
+    expect(mocks.sendNativeNotification).toHaveBeenLastCalledWith(
+      "Agy Code — Error",
+      "Deploy service",
+    );
+
+    expect(mocks.readExtensionSettings).not.toHaveBeenCalled();
+
+    chat.dispose();
+  });
+});
+
+describe("ChatController resolveImage revalidation", () => {
+  const makeHarness = () => {
+    const acp = {
+      onUpdate: () => () => undefined,
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      newSession: vi.fn(async () => ({
+        sessionId: "sess-img",
+        configOptions: [],
+        modes: [{ id: "auto", name: "Auto" }],
+        currentModeId: "auto",
+      })),
+      listSessions: vi.fn(async () => []),
+      loadSession: vi.fn(async () => ({
+        configOptions: [],
+        modes: [],
+        currentModeId: "auto",
+      })),
+      prompt: vi.fn(async () => ({ stopReason: "end_turn" })),
+      setMode: vi.fn(async () => undefined),
+      setConfigOption: vi.fn(async () => []),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+    return { chat };
+  };
+
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  it("returns version and epoch, skips readFile when unchanged, refreshes on same-mtime size change or mtime change, and reports deletion", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agy-img-"));
+    const imgPath = join(dir, "shot.png");
+    const v1 = Buffer.from([137, 80, 78, 71, 1, 2, 3, 4]);
+    const v2SameMtime = Buffer.from([137, 80, 78, 71, 1, 2, 3, 4, 9, 10, 11, 12]);
+    const v3NewMtime = Buffer.from([137, 80, 78, 71, 5, 6, 7, 8]);
+    const { chat } = makeHarness();
+
+    try {
+      const t1 = new Date(1_700_000_001_000);
+      await writeFile(imgPath, v1);
+      await utimes(imgPath, t1, t1);
+
+      await chat.openNewSession();
+      const panel = mocks.panels[0];
+      panel.emitMessage({ type: "ready" });
+
+      const replies = () =>
+        panel.posted.filter(
+          (m): m is Record<string, unknown> =>
+            typeof m === "object" &&
+            m !== null &&
+            (m as { type?: string }).type === "imageResolved",
+        );
+
+      panel.emitMessage({ type: "resolveImage", src: imgPath, epoch: 3 });
+      await vi.waitFor(() => expect(replies()).toHaveLength(1));
+
+      const first = replies()[0];
+      expect(first.src).toBe(imgPath);
+      expect(first.dataUrl).toBe(`data:image/png;base64,${v1.toString("base64")}`);
+      expect(typeof first.version).toBe("string");
+      expect(String(first.version).endsWith(`:${v1.length}`)).toBe(true);
+      expect(first.epoch).toBe(3);
+      expect(first.unchanged).toBeUndefined();
+      expect(mocks.readFilePaths.filter((p) => p === imgPath)).toHaveLength(1);
+
+      panel.emitMessage({
+        type: "resolveImage",
+        src: imgPath,
+        version: first.version,
+        epoch: 4,
+      });
+      await vi.waitFor(() => expect(replies()).toHaveLength(2));
+
+      const second = replies()[1];
+      expect(second).toEqual({
+        type: "imageResolved",
+        src: imgPath,
+        version: first.version,
+        unchanged: true,
+        epoch: 4,
+      });
+      expect("dataUrl" in second).toBe(false);
+      expect(mocks.readFilePaths.filter((p) => p === imgPath)).toHaveLength(1);
+
+      await writeFile(imgPath, v2SameMtime);
+      await utimes(imgPath, t1, t1);
+
+      panel.emitMessage({
+        type: "resolveImage",
+        src: imgPath,
+        version: first.version,
+        epoch: 5,
+      });
+      await vi.waitFor(() => expect(replies()).toHaveLength(3));
+
+      const third = replies()[2];
+      expect(third.src).toBe(imgPath);
+      expect(third.dataUrl).toBe(
+        `data:image/png;base64,${v2SameMtime.toString("base64")}`,
+      );
+      expect(typeof third.version).toBe("string");
+      expect(third.version).not.toBe(first.version);
+      expect(String(third.version).endsWith(`:${v2SameMtime.length}`)).toBe(true);
+      expect(third.epoch).toBe(5);
+      expect(third.unchanged).toBeUndefined();
+      expect(mocks.readFilePaths.filter((p) => p === imgPath)).toHaveLength(2);
+
+      const t2 = new Date(1_700_000_005_000);
+      await writeFile(imgPath, v3NewMtime);
+      await utimes(imgPath, t2, t2);
+
+      panel.emitMessage({
+        type: "resolveImage",
+        src: imgPath,
+        version: third.version,
+        epoch: 6,
+      });
+      await vi.waitFor(() => expect(replies()).toHaveLength(4));
+
+      const fourth = replies()[3];
+      expect(fourth.src).toBe(imgPath);
+      expect(fourth.dataUrl).toBe(
+        `data:image/png;base64,${v3NewMtime.toString("base64")}`,
+      );
+      expect(fourth.version).not.toBe(third.version);
+      expect(fourth.epoch).toBe(6);
+      expect(fourth.unchanged).toBeUndefined();
+      expect(mocks.readFilePaths.filter((p) => p === imgPath)).toHaveLength(3);
+
+      await unlink(imgPath);
+      panel.emitMessage({
+        type: "resolveImage",
+        src: imgPath,
+        version: fourth.version,
+        epoch: 7,
+      });
+      await vi.waitFor(() => expect(replies()).toHaveLength(5));
+
+      const fifth = replies()[4];
+      expect(fifth.src).toBe(imgPath);
+      expect(typeof fifth.error).toBe("string");
+      expect(fifth.epoch).toBe(7);
+      expect("dataUrl" in fifth).toBe(false);
+      expect(fifth.unchanged).toBeUndefined();
+    } finally {
+      chat.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("ChatController artifacts modal", () => {
+  const makeHarness = () => {
+    const acp = {
+      onUpdate: () => () => undefined,
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      newSession: vi.fn(async () => ({
+        sessionId: "sess-artifact",
+        configOptions: [],
+        modes: [{ id: "auto", name: "Auto" }],
+        currentModeId: "auto",
+      })),
+      listSessions: vi.fn(async () => []),
+      loadSession: vi.fn(async () => ({
+        configOptions: [],
+        modes: [],
+        currentModeId: "auto",
+      })),
+      prompt: vi.fn(async () => ({ stopReason: "end_turn" })),
+      cancel: vi.fn(async () => undefined),
+      setConfigOption: vi.fn(async () => []),
+      setMode: vi.fn(async () => undefined),
+      deleteSession: vi.fn(async () => undefined),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      getCustomTitle: () => undefined,
+      getSessionUpdatedAt: () => undefined,
+      applyServerSessions: vi.fn(),
+    };
+
+    const output = { appendLine: vi.fn() } as unknown as vscode.OutputChannel;
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+      output,
+    );
+    return { chat };
+  };
+
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  it("loads session artifacts via loadModal and opens artifacts in preview or source while blocking outside paths", async () => {
+    const brainDir = await mkdtemp(join(tmpdir(), "agy-chat-artifact-"));
+    const outsideDir = await mkdtemp(join(tmpdir(), "agy-chat-outside-"));
+    const planPath = join(brainDir, "plan.md");
+    const nonMdPath = join(brainDir, "notes.txt");
+    const outsidePath = join(outsideDir, "secret.md");
+    const { chat } = makeHarness();
+
+    try {
+      await writeFile(planPath, "# Implementation Plan\n", "utf8");
+      await writeFile(nonMdPath, "plain text", "utf8");
+      await writeFile(outsidePath, "# Secret\n", "utf8");
+
+      const sampleItems = [
+        {
+          name: "plan.md",
+          title: "Implementation Plan",
+          summary: "Step-by-step plan",
+          path: planPath,
+          size: 22,
+          mtimeMs: 1_700_000_000_000,
+        },
+      ];
+      mocks.listSessionArtifacts.mockResolvedValue({
+        sessionId: "sess-artifact",
+        dir: brainDir,
+        items: sampleItems,
+      });
+      mocks.resolveBrainDir.mockReturnValue(brainDir);
+
+      await chat.openNewSession();
+      const panel = mocks.panels[0];
+      panel.emitMessage({ type: "ready" });
+
+      panel.emitMessage({ type: "loadModal", kind: "artifact" });
+      await vi.waitFor(() =>
+        expect(
+          panel.posted.some(
+            (m) =>
+              typeof m === "object" &&
+              m !== null &&
+              (m as { type?: string }).type === "modalData" &&
+              (m as { data?: { kind?: string } }).data?.kind === "artifact",
+          ),
+        ).toBe(true),
+      );
+
+      expect(mocks.listSessionArtifacts).toHaveBeenCalledWith("sess-artifact");
+      const modalMsg = panel.posted.find(
+        (m): m is { type: "modalData"; data: Record<string, unknown> } =>
+          typeof m === "object" &&
+          m !== null &&
+          (m as { type?: string }).type === "modalData",
+      );
+      expect(modalMsg?.data).toEqual({
+        kind: "artifact",
+        sessionId: "sess-artifact",
+        dir: brainDir,
+        items: sampleItems,
+      });
+
+      panel.emitMessage({
+        type: "openArtifact",
+        path: planPath,
+        mode: "preview",
+      });
+      await vi.waitFor(() =>
+        expect(mocks.executeCommand).toHaveBeenCalledWith(
+          "markdown.showPreview",
+          expect.objectContaining({ fsPath: planPath }),
+        ),
+      );
+      expect(mocks.showTextDocument).not.toHaveBeenCalled();
+
+      mocks.executeCommand.mockRejectedValueOnce(new Error("preview unavailable"));
+      panel.emitMessage({
+        type: "openArtifact",
+        path: planPath,
+        mode: "preview",
+      });
+      await vi.waitFor(() => expect(mocks.showTextDocument).toHaveBeenCalledTimes(1));
+      expect(mocks.openTextDocument).toHaveBeenCalledWith(
+        expect.objectContaining({ fsPath: planPath }),
+      );
+
+      mocks.executeCommand.mockClear();
+      mocks.openTextDocument.mockClear();
+      mocks.showTextDocument.mockClear();
+
+      panel.emitMessage({
+        type: "openArtifact",
+        path: planPath,
+        mode: "source",
+      });
+      await vi.waitFor(() => expect(mocks.showTextDocument).toHaveBeenCalledTimes(1));
+      expect(mocks.openTextDocument).toHaveBeenCalledWith(
+        expect.objectContaining({ fsPath: planPath }),
+      );
+      expect(mocks.showTextDocument).toHaveBeenCalledWith(
+        expect.objectContaining({ uri: expect.objectContaining({ fsPath: planPath }) }),
+        { preview: false },
+      );
+      expect(mocks.executeCommand).not.toHaveBeenCalled();
+
+      mocks.executeCommand.mockClear();
+      mocks.openTextDocument.mockClear();
+      mocks.showTextDocument.mockClear();
+      panel.posted.length = 0;
+
+      panel.emitMessage({
+        type: "openArtifact",
+        path: outsidePath,
+        mode: "preview",
+      });
+      panel.emitMessage({
+        type: "openArtifact",
+        path: join(brainDir, "..", "escape.md"),
+        mode: "source",
+      });
+      panel.emitMessage({
+        type: "openArtifact",
+        path: nonMdPath,
+        mode: "source",
+      });
+
+      await vi.waitFor(() =>
+        expect(
+          panel.posted.filter(
+            (m) =>
+              typeof m === "object" &&
+              m !== null &&
+              (m as { type?: string }).type === "fileError",
+          ),
+        ).toHaveLength(3),
+      );
+      expect(mocks.executeCommand).not.toHaveBeenCalled();
+      expect(mocks.openTextDocument).not.toHaveBeenCalled();
+      expect(mocks.showTextDocument).not.toHaveBeenCalled();
+    } finally {
+      chat.dispose();
+      await rm(brainDir, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects symlinked artifacts and accepts valid ..notes.md filenames inside brain dir", async () => {
+    const brainDir = await mkdtemp(join(tmpdir(), "agy-chat-sym-"));
+    const outsideDir = await mkdtemp(join(tmpdir(), "agy-chat-sym-out-"));
+    const outsidePath = join(outsideDir, "secret.md");
+    const symlinkFilePath = join(brainDir, "leak.md");
+    const symlinkDirPath = join(brainDir, "linked-dir");
+    const dotDotFilePath = join(brainDir, "..notes.md");
+    const { chat } = makeHarness();
+
+    try {
+      await writeFile(outsidePath, "# Secret\n", "utf8");
+      await writeFile(dotDotFilePath, "# Double Dot Notes\n", "utf8");
+      await symlink(outsidePath, symlinkFilePath);
+      await symlink(outsideDir, symlinkDirPath);
+
+      mocks.resolveBrainDir.mockReturnValue(brainDir);
+
+      await chat.openNewSession();
+      const panel = mocks.panels[0];
+      panel.emitMessage({ type: "ready" });
+      panel.posted.length = 0;
+
+      panel.emitMessage({
+        type: "openArtifact",
+        path: symlinkFilePath,
+        mode: "preview",
+      });
+      panel.emitMessage({
+        type: "openArtifact",
+        path: join(symlinkDirPath, "secret.md"),
+        mode: "source",
+      });
+
+      await vi.waitFor(() =>
+        expect(
+          panel.posted.filter(
+            (m) =>
+              typeof m === "object" &&
+              m !== null &&
+              (m as { type?: string }).type === "fileError",
+          ),
+        ).toHaveLength(2),
+      );
+      expect(mocks.executeCommand).not.toHaveBeenCalled();
+      expect(mocks.openTextDocument).not.toHaveBeenCalled();
+      expect(mocks.showTextDocument).not.toHaveBeenCalled();
+
+      panel.emitMessage({
+        type: "openArtifact",
+        path: dotDotFilePath,
+        mode: "preview",
+      });
+      await vi.waitFor(() =>
+        expect(mocks.executeCommand).toHaveBeenCalledWith(
+          "markdown.showPreview",
+          expect.objectContaining({ fsPath: dotDotFilePath }),
+        ),
+      );
+    } finally {
+      chat.dispose();
+      await rm(brainDir, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
+    }
   });
 });

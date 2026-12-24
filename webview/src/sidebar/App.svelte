@@ -23,6 +23,19 @@
   let renamingSessionId = $state<string | null>(null);
   let renameSessionDraft = $state("");
 
+  interface QuotaTooltip {
+    key: string;
+    text: string;
+    anchor: DOMRect;
+  }
+
+  const TOOLTIP_GAP = 6;
+  const TOOLTIP_MARGIN = 8;
+
+  let tooltip = $state<QuotaTooltip | null>(null);
+  let tooltipEl = $state<HTMLDivElement | null>(null);
+  let tooltipPos = $state<{ left: number; top: number } | null>(null);
+
   function focusInput(node: HTMLInputElement): void {
     queueMicrotask(() => {
       node.focus();
@@ -43,6 +56,7 @@
       case "quota":
         if (msg.groups.length > 0 || !msg.loading) {
           quotaGroups = msg.groups;
+          hideTooltip();
         }
         quotaLoading = Boolean(msg.loading);
         quotaError = msg.error;
@@ -53,10 +67,12 @@
         if (msg.status === "ready") {
           errorMessage = null;
         }
+        hideTooltip();
         break;
       case "error":
         errorMessage = msg.message;
         sessionsLoading = false;
+        hideTooltip();
         break;
     }
   }
@@ -65,6 +81,46 @@
     window.addEventListener("message", handleHostMessage);
     vscode.postMessage({ type: "ready" });
     return () => window.removeEventListener("message", handleHostMessage);
+  });
+
+  $effect(() => {
+    if (!tooltip || !tooltipEl) {
+      tooltipPos = null;
+      return;
+    }
+    const { anchor } = tooltip;
+    const width = tooltipEl.offsetWidth;
+    const height = tooltipEl.offsetHeight;
+    const maxLeft = Math.max(
+      TOOLTIP_MARGIN,
+      window.innerWidth - width - TOOLTIP_MARGIN
+    );
+    const centeredLeft = anchor.left + anchor.width / 2 - width / 2;
+    const left = Math.min(maxLeft, Math.max(TOOLTIP_MARGIN, centeredLeft));
+
+    let top = anchor.bottom + TOOLTIP_GAP;
+    if (top + height > window.innerHeight - TOOLTIP_MARGIN) {
+      top = Math.max(TOOLTIP_MARGIN, anchor.top - height - TOOLTIP_GAP);
+    }
+
+    tooltipPos = { left, top };
+  });
+
+  $effect(() => {
+    if (!tooltip) {
+      return;
+    }
+    window.addEventListener("scroll", hideTooltip, {
+      capture: true,
+      passive: true,
+    });
+    window.addEventListener("blur", hideTooltip);
+    window.addEventListener("resize", hideTooltip);
+    return () => {
+      window.removeEventListener("scroll", hideTooltip, { capture: true });
+      window.removeEventListener("blur", hideTooltip);
+      window.removeEventListener("resize", hideTooltip);
+    };
   });
 
   const activeSessions = $derived(sessions.filter((s) => !s.archived));
@@ -134,15 +190,19 @@
     return windowName;
   }
 
-  function formatResetIn(iso: string): string {
+  function formatResetIn(iso?: string): string | null {
+    if (!iso) {
+      return null;
+    }
     const ms = Date.parse(iso);
     if (Number.isNaN(ms)) {
-      return iso;
+      return null;
     }
-    const totalMinutes = Math.max(0, Math.ceil((ms - Date.now()) / 60000));
-    if (totalMinutes === 0) {
-      return "resets soon";
+    const diffMs = ms - Date.now();
+    if (diffMs < 60_000) {
+      return "Resets soon";
     }
+    const totalMinutes = Math.ceil(diffMs / 60_000);
     const days = Math.floor(totalMinutes / 1440);
     const hours = Math.floor((totalMinutes % 1440) / 60);
     const minutes = totalMinutes % 60;
@@ -156,18 +216,26 @@
     if (days === 0 && minutes > 0) {
       parts.push(`${minutes}m`);
     }
-    return `resets in ${parts.join(" ")}`;
+    return `Resets in ${parts.join(" ")}`;
   }
 
-  function bucketTooltip(group: QuotaGroup, bucket: QuotaBucket): string {
-    const pct = clampPercent(bucket.remainingPercent);
-    const parts = [`${group.name} · ${bucket.window} remaining: ${pct}%`];
-    if (bucket.resetTime) {
-      parts.push(formatResetIn(bucket.resetTime));
-    } else if (bucket.description) {
-      parts.push(bucket.description);
+  function showTooltip(
+    event: MouseEvent | FocusEvent,
+    key: string,
+    bucket: QuotaBucket
+  ): void {
+    const text = formatResetIn(bucket.resetTime);
+    if (!text) {
+      hideTooltip();
+      return;
     }
-    return parts.join(" · ");
+    const target = event.currentTarget as HTMLElement;
+    tooltip = { key, text, anchor: target.getBoundingClientRect() };
+  }
+
+  function hideTooltip(): void {
+    tooltip = null;
+    tooltipPos = null;
   }
 
   function startRenameSession(session: SidebarSession): void {
@@ -327,6 +395,21 @@
   </div>
 {/snippet}
 
+{#snippet quotaBucketBody(bucket: QuotaBucket, pct: number)}
+  <div class="quota-bucket-meta">
+    <span class="quota-window">{shortWindow(bucket.window)}</span>
+    <span class="quota-pct">{pct}%</span>
+  </div>
+  <div class="quota-bar">
+    <div
+      class="quota-fill"
+      class:is-warn={pct > 15 && pct <= 40}
+      class:is-danger={pct <= 15}
+      style:width={`${pct}%`}
+    ></div>
+  </div>
+{/snippet}
+
 <div class="sidebar-shell">
   {#if serverStatus === "error" || errorMessage}
     <div class="status-banner status-error" role="alert">
@@ -400,20 +483,32 @@
             <div class="quota-buckets">
               {#each group.buckets as bucket (bucket.id)}
                 {@const pct = clampPercent(bucket.remainingPercent)}
-                <div class="quota-bucket" title={bucketTooltip(group, bucket)}>
-                  <div class="quota-bucket-meta">
-                    <span class="quota-window">{shortWindow(bucket.window)}</span>
-                    <span class="quota-pct">{pct}%</span>
+                {@const hasReset = formatResetIn(bucket.resetTime) !== null}
+                {@const tipKey = `${group.name}:${bucket.id}`}
+                {#if hasReset}
+                  <button
+                    type="button"
+                    class="quota-bucket"
+                    aria-describedby={tooltip?.key === tipKey
+                      ? "quota-tooltip"
+                      : undefined}
+                    onmouseenter={(e) => showTooltip(e, tipKey, bucket)}
+                    onmouseleave={hideTooltip}
+                    onfocus={(e) => showTooltip(e, tipKey, bucket)}
+                    onblur={hideTooltip}
+                    onkeydown={(e) => {
+                      if (e.key === "Escape") {
+                        hideTooltip();
+                      }
+                    }}
+                  >
+                    {@render quotaBucketBody(bucket, pct)}
+                  </button>
+                {:else}
+                  <div class="quota-bucket">
+                    {@render quotaBucketBody(bucket, pct)}
                   </div>
-                  <div class="quota-bar">
-                    <div
-                      class="quota-fill"
-                      class:is-warn={pct > 15 && pct <= 40}
-                      class:is-danger={pct <= 15}
-                      style:width={`${pct}%`}
-                    ></div>
-                  </div>
-                </div>
+                {/if}
               {/each}
             </div>
           </div>
@@ -482,6 +577,20 @@
     {/if}
   </footer>
 </div>
+
+{#if tooltip}
+  <div
+    id="quota-tooltip"
+    bind:this={tooltipEl}
+    class="quota-tooltip"
+    class:is-ready={tooltipPos !== null}
+    role="tooltip"
+    style:left={tooltipPos ? `${tooltipPos.left}px` : "0px"}
+    style:top={tooltipPos ? `${tooltipPos.top}px` : "0px"}
+  >
+    {tooltip.text}
+  </div>
+{/if}
 
 <style>
   .sidebar-shell {
@@ -645,8 +754,18 @@
   .quota-bucket {
     display: flex;
     flex-direction: column;
+    align-items: stretch;
     gap: 2px;
     min-width: 0;
+    width: 100%;
+    text-align: left;
+    cursor: default;
+    border-radius: var(--agy-r-sm);
+  }
+
+  .quota-bucket:focus-visible {
+    outline: 1px solid var(--agy-border-focus);
+    outline-offset: 2px;
   }
 
   .quota-bucket-meta {
@@ -698,6 +817,40 @@
     font-size: 11.5px;
     line-height: 1.3;
     color: var(--agy-fg-subtle);
+  }
+
+  .quota-tooltip {
+    position: fixed;
+    z-index: 60;
+    pointer-events: none;
+    max-width: calc(100vw - 16px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 4px 8px;
+    border-radius: var(--agy-r-sm);
+    background: var(--agy-menu-bg);
+    color: var(--agy-fg);
+    border: 1px solid var(--agy-border-strong);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16), 0 1px 3px rgba(0, 0, 0, 0.12);
+    font-size: 11px;
+    line-height: 1.3;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    visibility: hidden;
+  }
+
+  .quota-tooltip.is-ready {
+    visibility: visible;
+    animation: quota-tooltip-in 110ms ease forwards;
+  }
+
+  @keyframes quota-tooltip-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
   }
 
   .session-list {

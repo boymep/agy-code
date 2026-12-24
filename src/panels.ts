@@ -1,7 +1,17 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
 import {
@@ -13,6 +23,8 @@ import {
   resolveAgyBinary,
 } from "./proxy";
 import type {
+  ArtifactEntry,
+  ExtensionSettingKey,
   ExtensionSettings,
   McpServer,
   ModalErrorAction,
@@ -34,7 +46,21 @@ export const DEFAULT_SETTINGS_PATH = expandHome(
 export const DEFAULT_MCP_CONFIG_PATH = expandHome(
   "~/.gemini/config/mcp_config.json",
 );
+export const DEFAULT_BRAIN_ROOT = expandHome("~/.gemini/antigravity-cli/brain");
 export const REMOTE_DASHBOARD_URL = "https://antigravity.google";
+
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]+$/;
+const ARTIFACT_HEAD_BYTES = 4096;
+const ARTIFACT_SUMMARY_MAX = 160;
+const RESOLVED_ARTIFACT_RE = /\.resolved(?:\.|$)/i;
+const SKIPPABLE_STAT_CODES = new Set([
+  "ENOENT",
+  "EACCES",
+  "EPERM",
+  "EBUSY",
+  "EISDIR",
+]);
+const SKIPPABLE_READ_CODES = new Set(["EACCES", "EPERM", "EBUSY"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -383,6 +409,7 @@ export function readExtensionSettings(): ExtensionSettings {
   return {
     defaultMode: cfg.get<string>("defaultMode", "auto"),
     queueBehavior: readQueueBehavior(),
+    notifications: cfg.get<boolean>("notifications", true),
     maskSensitiveData: cfg.get<boolean>("maskSensitiveData", false),
     useProxy: cfg.get<boolean>("useProxy", false),
     proxyEnvPath: cfg.get<string>("proxyEnvPath", ""),
@@ -391,7 +418,7 @@ export function readExtensionSettings(): ExtensionSettings {
 }
 
 export async function updateExtensionSetting(
-  key: "defaultMode" | "queueBehavior" | "maskSensitiveData" | "useProxy",
+  key: ExtensionSettingKey,
   value: string | boolean,
 ): Promise<ExtensionSettings> {
   const cfg = vscode.workspace.getConfiguration("agyCode");
@@ -651,4 +678,192 @@ export async function stopRemoteControl(
     status = await getRemoteControlStatus(output);
   }
   return status;
+}
+
+export function resolveBrainDir(
+  sessionId: string,
+  brainRoot: string = DEFAULT_BRAIN_ROOT,
+): string | null {
+  if (
+    !sessionId ||
+    sessionId === "." ||
+    sessionId.includes("..") ||
+    sessionId.startsWith("pending-") ||
+    !SAFE_SESSION_ID_RE.test(sessionId)
+  ) {
+    return null;
+  }
+  return join(brainRoot, sessionId);
+}
+
+async function readHeadText(filePath: string): Promise<string> {
+  const handle = await open(filePath, "r");
+  try {
+    const buffer = Buffer.alloc(ARTIFACT_HEAD_BYTES);
+    const { bytesRead } = await handle.read(buffer, 0, ARTIFACT_HEAD_BYTES, 0);
+    return new StringDecoder("utf8").write(buffer.subarray(0, bytesRead));
+  } finally {
+    await handle.close();
+  }
+}
+
+function extractMarkdownTitle(head: string, fileName: string): string {
+  const lines = head.replace(/^\uFEFF/, "").split(/\r?\n/);
+  let start = 0;
+  if (lines.length > 0 && /^---\s*$/.test(lines[0])) {
+    let closed = -1;
+    for (let i = 1; i < lines.length; i += 1) {
+      if (/^(?:---|\.\.\.)\s*$/.test(lines[i])) {
+        closed = i;
+        break;
+      }
+    }
+    if (closed === -1) {
+      return fileName.replace(/\.md$/i, "");
+    }
+    start = closed + 1;
+  }
+
+  let fenceChar = "";
+  let fenceLen = 0;
+  for (let i = start; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (fenceChar) {
+      const closeMatch = line.match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
+      if (
+        closeMatch &&
+        closeMatch[1][0] === fenceChar &&
+        closeMatch[1].length >= fenceLen
+      ) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const openMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (openMatch) {
+      fenceChar = openMatch[1][0];
+      fenceLen = openMatch[1].length;
+      continue;
+    }
+
+    const match = line.match(/^#\s+(.+)$/);
+    if (match) {
+      const heading = match[1].replace(/\s+#+\s*$/, "").trim();
+      if (heading) {
+        return heading;
+      }
+    }
+  }
+  return fileName.replace(/\.md$/i, "");
+}
+
+async function readArtifactSummary(filePath: string): Promise<string | undefined> {
+  try {
+    const raw = await readFile(`${filePath}.metadata.json`, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || typeof parsed.summary !== "string") {
+      return undefined;
+    }
+    const firstLine = parsed.summary
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean);
+    if (!firstLine) {
+      return undefined;
+    }
+    return firstLine.length > ARTIFACT_SUMMARY_MAX
+      ? `${firstLine.slice(0, ARTIFACT_SUMMARY_MAX - 1).trimEnd()}…`
+      : firstLine;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function listSessionArtifacts(
+  sessionId: string,
+  brainRoot: string = DEFAULT_BRAIN_ROOT,
+): Promise<{ sessionId: string; dir: string; items: ArtifactEntry[] }> {
+  const dir = resolveBrainDir(sessionId, brainRoot);
+  if (!dir) {
+    return { sessionId, dir: "", items: [] };
+  }
+
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (err) {
+    const code =
+      err && typeof err === "object" && "code" in err ? err.code : undefined;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { sessionId, dir, items: [] };
+    }
+    throw err;
+  }
+
+  const mdNames = entries
+    .filter(
+      (entry) =>
+        entry.isFile() &&
+        !entry.name.startsWith(".") &&
+        /\.md$/i.test(entry.name) &&
+        !RESOLVED_ARTIFACT_RE.test(entry.name),
+    )
+    .map((entry) => entry.name);
+
+  const items: ArtifactEntry[] = [];
+  await Promise.all(
+    mdNames.map(async (name) => {
+      const filePath = join(dir, name);
+      let info;
+      try {
+        info = await stat(filePath);
+      } catch (err) {
+        const code =
+          err && typeof err === "object" && "code" in err
+            ? String(err.code)
+            : "";
+        if (SKIPPABLE_STAT_CODES.has(code)) {
+          return;
+        }
+        throw err;
+      }
+      if (!info.isFile()) {
+        return;
+      }
+
+      let head = "";
+      try {
+        head = await readHeadText(filePath);
+      } catch (err) {
+        const code =
+          err && typeof err === "object" && "code" in err
+            ? String(err.code)
+            : "";
+        if (code === "ENOENT") {
+          return;
+        }
+        if (!SKIPPABLE_READ_CODES.has(code)) {
+          throw err;
+        }
+      }
+
+      const summary = await readArtifactSummary(filePath);
+      const entry: ArtifactEntry = {
+        name,
+        title: extractMarkdownTitle(head, name),
+        path: filePath,
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+      };
+      if (summary) {
+        entry.summary = summary;
+      }
+      items.push(entry);
+    }),
+  );
+
+  items.sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
+  return { sessionId, dir, items };
 }

@@ -62,9 +62,20 @@
 
   const MODE_CYCLE_ORDER = ["default", "accept-edits", "auto", "plan"];
   const BUILTIN_REGEX =
-    /^\/(permissions|mcp|plugins?|models?|usage|quota|settings|config|remote(?:-control)?|help|new|clear)$/i;
+    /^\/(artifacts?|permissions|mcp|plugins?|models?|usage|quota|settings|config|remote(?:-control)?|help|new|clear)$/i;
+  const DIVIDER_LINE_RE = /(?:^|\n)---(?=\n|$)/;
+
+  function hasDividerLine(text: string): boolean {
+    return DIVIDER_LINE_RE.test(text);
+  }
 
   const BUILTIN_COMMANDS: MenuCommand[] = [
+    {
+      name: "artifact",
+      description: "Browse and open session markdown artifacts",
+      builtin: "panel",
+      aliases: ["artifacts"],
+    },
     {
       name: "permissions",
       description: "Manage session mode and allow/ask/deny rules",
@@ -147,10 +158,14 @@
   }: Props = $props();
 
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
+  let mirrorEl = $state<HTMLDivElement | null>(null);
   let rootEl = $state<HTMLDivElement | null>(null);
   let openMenu = $state<"attach" | "config" | "mode" | null>(null);
   let slashForceOpen = $state(false);
   let slashIndex = $state(0);
+
+  const hasDivider = $derived(hasDividerLine(draft));
+  const draftLines = $derived(hasDivider ? draft.split("\n") : []);
 
   const slashQuery = $derived.by(() => {
     const match = draft.match(/^\/([^\s]*)$/);
@@ -231,17 +246,40 @@
 
   const canSend = $derived(draft.trim().length > 0 || attachments.length > 0);
 
+  function syncMirror(): void {
+    if (!textareaEl || !mirrorEl) {
+      return;
+    }
+    mirrorEl.style.width = `${textareaEl.clientWidth}px`;
+    mirrorEl.scrollTop = textareaEl.scrollTop;
+    mirrorEl.scrollLeft = textareaEl.scrollLeft;
+  }
+
   function resizeTextarea(): void {
     if (!textareaEl) {
       return;
     }
     textareaEl.style.height = "auto";
     textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, 180)}px`;
+    syncMirror();
   }
 
   $effect(() => {
     draft;
     resizeTextarea();
+  });
+
+  $effect(() => {
+    if (!hasDivider || !textareaEl || !mirrorEl) {
+      return;
+    }
+    syncMirror();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(() => syncMirror());
+    observer.observe(textareaEl);
+    return () => observer.disconnect();
   });
 
   $effect(() => {
@@ -364,7 +402,34 @@
       resizeTextarea();
       if (next.caret === next.value.length) {
         textareaEl.scrollTop = textareaEl.scrollHeight;
+        syncMirror();
       }
+    });
+  }
+
+  function deleteRange(start: number, end: number): void {
+    if (!textareaEl || start === end) {
+      return;
+    }
+    textareaEl.focus();
+    textareaEl.setSelectionRange(start, end);
+    const before = textareaEl.value;
+    const ok =
+      typeof document.execCommand === "function" &&
+      document.execCommand("delete");
+    if (ok && textareaEl.value !== before) {
+      draft = textareaEl.value;
+      resizeTextarea();
+      return;
+    }
+    draft = before.slice(0, start) + before.slice(end);
+    void tick().then(() => {
+      if (!textareaEl) {
+        return;
+      }
+      textareaEl.focus();
+      textareaEl.setSelectionRange(start, start);
+      resizeTextarea();
     });
   }
 
@@ -389,15 +454,16 @@
     if (!textareaEl) {
       return;
     }
-    if (!text) {
+    const normalized = text.replace(/\r\n?/g, "\n");
+    if (!normalized) {
       textareaEl.focus();
       return;
     }
     const value = textareaEl.value;
     const safeStart = Math.min(start, value.length);
     const safeEnd = Math.min(end, value.length);
-    const caret = safeStart + text.length;
-    draft = value.slice(0, safeStart) + text + value.slice(safeEnd);
+    const caret = safeStart + normalized.length;
+    draft = value.slice(0, safeStart) + normalized + value.slice(safeEnd);
     void tick().then(() => {
       if (!textareaEl) {
         return;
@@ -503,6 +569,28 @@
       event.preventDefault();
       cycleMode();
       return;
+    }
+
+    if (
+      event.key === "Backspace" &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      textareaEl &&
+      textareaEl.selectionStart === textareaEl.selectionEnd &&
+      textareaEl.selectionStart > 0
+    ) {
+      const value = textareaEl.value;
+      const caret = textareaEl.selectionStart;
+      const lineStart = value.lastIndexOf("\n", caret - 1) + 1;
+      const nextNewline = value.indexOf("\n", caret);
+      const lineEnd = nextNewline === -1 ? value.length : nextNewline;
+      if (caret === lineEnd && value.slice(lineStart, lineEnd) === "---") {
+        event.preventDefault();
+        deleteRange(lineStart, lineEnd);
+        return;
+      }
     }
 
     if (event.key === "Enter" && event.shiftKey && textareaEl) {
@@ -690,15 +778,31 @@
       </div>
     {/if}
 
-    <textarea
-      bind:this={textareaEl}
-      bind:value={draft}
-      rows="1"
-      placeholder="Ask Agy Code..."
-      onkeydown={handleKeyDown}
-      onpaste={handlePaste}
-      oncontextmenu={handleTextareaContextMenu}
-    ></textarea>
+    <div class="composer-input-wrap">
+      {#if hasDivider}
+        <div class="composer-mirror" aria-hidden="true" bind:this={mirrorEl}>
+          {#each draftLines as line, idx (idx)}
+            {#if line === "---"}
+              <div class="mirror-line mirror-divider">---</div>
+            {:else}
+              <div class="mirror-line">{line || "\u200b"}</div>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+      <textarea
+        bind:this={textareaEl}
+        bind:value={draft}
+        class:has-divider={hasDivider}
+        rows="1"
+        placeholder="Ask Agy Code..."
+        oninput={syncMirror}
+        onscroll={syncMirror}
+        onkeydown={handleKeyDown}
+        onpaste={handlePaste}
+        oncontextmenu={handleTextareaContextMenu}
+      ></textarea>
+    </div>
 
     <div class="toolbar">
       <div class="toolbar-left">
@@ -1198,19 +1302,47 @@
     color: var(--agy-fg);
   }
 
-  textarea {
+  .composer-input-wrap {
+    position: relative;
+    width: 100%;
+  }
+
+  textarea,
+  .composer-mirror {
     display: block;
     width: 100%;
     min-height: 24px;
     max-height: 180px;
     padding: 0;
     border: none;
-    background: transparent;
-    color: var(--agy-fg);
+    font-family: var(--agy-font);
     font-size: 13px;
     line-height: 1.45;
+    letter-spacing: normal;
+    word-spacing: normal;
+    tab-size: 8;
+  }
+
+  textarea {
+    position: relative;
+    z-index: 1;
+    background: transparent;
+    color: var(--agy-fg);
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    word-break: normal;
     resize: none;
     outline: none;
+  }
+
+  textarea.has-divider {
+    color: transparent;
+    caret-color: var(--agy-fg);
+  }
+
+  textarea.has-divider::selection {
+    background: var(--agy-selection);
+    color: transparent;
   }
 
   textarea:focus-visible {
@@ -1219,6 +1351,40 @@
 
   textarea::placeholder {
     color: var(--agy-fg-subtle);
+  }
+
+  .composer-mirror {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 0;
+    color: var(--agy-fg);
+    pointer-events: none;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  .mirror-line {
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    word-break: normal;
+    tab-size: 8;
+  }
+
+  .mirror-divider {
+    position: relative;
+    color: transparent;
+  }
+
+  .mirror-divider::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    height: 1px;
+    background: var(--agy-border-strong);
   }
 
   .toolbar {

@@ -58,6 +58,7 @@ code --install-extension boymep.agy-code
 | `/usage` | `/quota` | Inspect session context usage and 5h/weekly account limits |
 | `/remote` | `/remote-control` | Manage `agy remote-control` and background session sync |
 | `/settings` | `/config` | Adjust extension settings and open CLI or VS Code config files |
+| `/login` | `/auth` | Sign in to Antigravity in your default browser or with an authorization code |
 | `/help` | — | View built-in panels, keyboard shortcuts, and discovered agent skills |
 | `/new` | `/clear` | Start a new session immediately |
 

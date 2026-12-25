@@ -2,6 +2,10 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.26
+- Add Antigravity sign-in form in chat and the Sessions sidebar (replacing raw `-32000` errors) with default-browser Google OAuth (`agy login`), authorization-code fallback (`agy login --no-browser`), `/login` (`/auth`) slash command, `Agy Code: Sign In` command, and automatic ACP restart + tab recovery after signing in.
+- Fix stuck "Drop files to attach" overlay after Shift-clicks or interrupted drags: add top-priority `Escape` dismissal (without cancelling active turns), suppress internal webview drags, and auto-clear on pointer movement, click, blur, or leave.
+
 ## 0.1.25
 - Add status dots on editor chat tabs (blue while running, orange on background completion, errors, or pending approvals/questions) and open-tab status dots in the Sessions sidebar (gray when open and idle, blue while running, orange when unread or awaiting attention), originally contributed by [@EthanLiao](https://github.com/EthanLiao) in [#1](https://github.com/boymep/agy-code/pull/1).
 

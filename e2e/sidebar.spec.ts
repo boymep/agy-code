@@ -404,4 +404,54 @@ test.describe("Sidebar webview", () => {
 
     errors.assertClean();
   });
+
+  test("renders compact sign-in card and dispatches auth actions", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "sidebar", "dark");
+    await sendHostMessage(page, {
+      type: "sessions",
+      sessions: makeSessions(2, 0),
+      loading: false,
+    });
+    await clearPosted(page);
+
+    await sendHostMessage(page, {
+      type: "authState",
+      auth: { status: "required" },
+    });
+    const card = page.locator(".auth-sidebar-card");
+    await expect(card).toBeVisible();
+    await expect(card.getByText("Sign in required")).toBeVisible();
+
+    await card.getByRole("button", { name: "Sign in in browser" }).click();
+    let posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "startLogin", mode: "browser" });
+
+    await clearPosted(page);
+    await card.getByRole("button", { name: "Open form" }).click();
+    posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "openLogin" });
+
+    await clearPosted(page);
+    await sendHostMessage(page, {
+      type: "authState",
+      auth: { status: "waiting", mode: "browser" },
+    });
+    await expect(
+      card.getByText("Waiting for browser sign-in...")
+    ).toBeVisible();
+    await card.getByRole("button", { name: "Cancel" }).click();
+    posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "cancelLogin" });
+
+    await sendHostMessage(page, {
+      type: "authState",
+      auth: { status: "idle" },
+    });
+    await expect(card).toHaveCount(0);
+
+    errors.assertClean();
+  });
 });

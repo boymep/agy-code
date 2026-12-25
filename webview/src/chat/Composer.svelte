@@ -62,7 +62,7 @@
 
   const MODE_CYCLE_ORDER = ["default", "accept-edits", "auto", "plan"];
   const BUILTIN_REGEX =
-    /^\/(artifacts?|permissions|mcp|plugins?|models?|usage|quota|settings|config|remote(?:-control)?|help|new|clear)$/i;
+    /^\/(artifacts?|permissions|mcp|plugins?|models?|usage|quota|settings|config|remote(?:-control)?|help|new|clear|login|auth)$/i;
   const DIVIDER_LINE_RE = /(?:^|\n)---(?=\n|$)/;
 
   function hasDividerLine(text: string): boolean {
@@ -126,6 +126,12 @@
       description: "Start a new session immediately",
       builtin: "action",
       aliases: ["clear"],
+    },
+    {
+      name: "login",
+      description: "Sign in to Antigravity in browser",
+      builtin: "action",
+      aliases: ["auth"],
     },
   ];
 

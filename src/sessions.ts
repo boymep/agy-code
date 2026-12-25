@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import * as vscode from "vscode";
-import type { AcpClient } from "./acp";
+import { isAuthRequiredError, type AcpClient } from "./acp";
+import type { AuthManager } from "./auth";
 import { normalizeAcpCwd } from "./proxy";
 import { fetchQuota } from "./quota";
 import type {
@@ -210,16 +211,21 @@ export interface SidebarActions {
   openNewSession: () => void | Promise<void>;
   openSession: (sessionId: string, title?: string, cwd?: string) => void | Promise<void>;
   restartServer: () => void | Promise<void>;
+  openLogin?: () => void | Promise<void>;
   onSessionRenamed?: (sessionId: string, title: string) => void;
   onSessionDeleted?: (sessionId: string) => void;
 }
 
-export class SidebarProvider implements vscode.WebviewViewProvider {
+export class SidebarProvider
+  implements vscode.WebviewViewProvider, vscode.Disposable
+{
   private readonly extensionUri: vscode.Uri;
   private readonly acp: AcpClient;
   private readonly store: SessionStore;
   private readonly actions: SidebarActions;
   private readonly output?: vscode.OutputChannel;
+  private readonly auth?: AuthManager;
+  private unsubAuth?: () => void;
   private view?: vscode.WebviewView;
   private serverSessions: SessionSummary[] = [];
   private readonly localSessions = new Map<string, SessionSummary>();
@@ -241,12 +247,24 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     store: SessionStore,
     actions: SidebarActions,
     output?: vscode.OutputChannel,
+    auth?: AuthManager,
   ) {
     this.extensionUri = extensionUri;
     this.acp = acp;
     this.store = store;
     this.actions = actions;
     this.output = output;
+    this.auth = auth;
+    if (this.auth) {
+      this.unsubAuth = this.auth.onDidChangeState((authState) => {
+        this.post({ type: "authState", auth: authState });
+      });
+    }
+  }
+
+  dispose(): void {
+    this.unsubAuth?.();
+    this.unsubAuth = undefined;
   }
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
@@ -288,7 +306,12 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       this.hasLoaded = true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.post({ type: "error", message });
+      if (this.auth && isAuthRequiredError(err)) {
+        this.auth.markRequired(message);
+        this.post({ type: "authState", auth: this.auth.getState() });
+      } else {
+        this.post({ type: "error", message });
+      }
     } finally {
       this.sessionsLoading = false;
       this.postSessions();
@@ -471,6 +494,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           status: this.lastStatus,
           message: this.lastStatusMessage,
         });
+        if (this.auth) {
+          this.post({ type: "authState", auth: this.auth.getState() });
+        }
         if (this.hasLoaded) {
           this.postSessions();
         }
@@ -521,6 +547,19 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         return;
       case "refreshQuota":
         await this.refreshQuota(true);
+        return;
+      case "startLogin":
+        this.auth?.startLogin(msg.mode ?? "browser");
+        return;
+      case "openLogin":
+        if (this.actions.openLogin) {
+          await this.actions.openLogin();
+        } else {
+          this.auth?.openLoginPrompt();
+        }
+        return;
+      case "cancelLogin":
+        this.auth?.cancelLogin();
         return;
     }
   }

@@ -1,5 +1,6 @@
 <script lang="ts">
   import type {
+    AuthUiState,
     HostToSidebarMessage,
     QuotaBucket,
     QuotaGroup,
@@ -19,6 +20,7 @@
   let serverStatus = $state<ServerStatus>("idle");
   let statusMessage = $state<string | undefined>(undefined);
   let errorMessage = $state<string | null>(null);
+  let authState = $state<AuthUiState>({ status: "idle" });
   let archivedOpen = $state(false);
   let renamingSessionId = $state<string | null>(null);
   let renameSessionDraft = $state("");
@@ -73,6 +75,9 @@
         errorMessage = msg.message;
         sessionsLoading = false;
         hideTooltip();
+        break;
+      case "authState":
+        authState = msg.auth;
         break;
     }
   }
@@ -236,6 +241,17 @@
   function hideTooltip(): void {
     tooltip = null;
     tooltipPos = null;
+  }
+
+  function isRawRpcAuthMessage(message?: string): boolean {
+    if (!message) {
+      return true;
+    }
+    const trimmed = message.trim();
+    if (!trimmed) {
+      return true;
+    }
+    return /-32000\b/i.test(trimmed) || /authentication required/i.test(trimmed);
   }
 
   function startRenameSession(session: SidebarSession): void {
@@ -527,6 +543,61 @@
       <div class="quota-empty" title={quotaError}>Limits unavailable</div>
     {/if}
   </section>
+
+  {#if authState.status !== "idle"}
+    <section class="auth-sidebar-card" aria-label="Sign in">
+      {#if authState.status === "waiting"}
+        <div class="auth-sidebar-waiting" role="status">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span>Waiting for browser sign-in...</span>
+        </div>
+        <div class="auth-sidebar-actions auth-sidebar-actions-two">
+          <button
+            type="button"
+            class="btn auth-sidebar-btn"
+            onclick={() => vscode.postMessage({ type: "openLogin" })}
+          >
+            Open form
+          </button>
+          <button
+            type="button"
+            class="btn auth-sidebar-btn"
+            onclick={() => vscode.postMessage({ type: "cancelLogin" })}
+          >
+            Cancel
+          </button>
+        </div>
+      {:else}
+        <h2 class="auth-sidebar-title">Sign in required</h2>
+        {#if authState.status === "error"}
+          <p class="auth-sidebar-error" role="alert">{authState.message}</p>
+        {:else}
+          <p class="auth-sidebar-text">
+            {isRawRpcAuthMessage(authState.message)
+              ? "Connect your Google account to use Agy Code."
+              : authState.message}
+          </p>
+        {/if}
+        <div class="auth-sidebar-actions">
+          <button
+            type="button"
+            class="btn btn-primary auth-sidebar-btn"
+            onclick={() =>
+              vscode.postMessage({ type: "startLogin", mode: "browser" })}
+          >
+            Sign in in browser
+          </button>
+          <button
+            type="button"
+            class="btn auth-sidebar-btn"
+            onclick={() => vscode.postMessage({ type: "openLogin" })}
+          >
+            Open form
+          </button>
+        </div>
+      {/if}
+    </section>
+  {/if}
 
   <div class="session-list">
     {#if activeSessions.length === 0}
@@ -1061,5 +1132,73 @@
     padding: 4px 8px;
     font-size: 11.5px;
     color: var(--agy-fg-subtle);
+  }
+
+  .auth-sidebar-card {
+    margin: 8px 8px 2px;
+    padding: 10px;
+    border-radius: var(--agy-r-md);
+    background: var(--agy-surface-1);
+    border: 1px solid var(--agy-border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .auth-sidebar-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--agy-fg);
+  }
+
+  .auth-sidebar-text {
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--agy-fg-muted);
+    word-break: break-word;
+  }
+
+  .auth-sidebar-error {
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--agy-danger);
+    word-break: break-word;
+  }
+
+  .auth-sidebar-waiting {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--agy-fg);
+  }
+
+  .auth-sidebar-waiting .pulse-dot {
+    margin-top: 5px;
+  }
+
+  .auth-sidebar-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .auth-sidebar-actions-two {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .auth-sidebar-btn {
+    width: 100%;
+    height: 26px;
+    padding: 0 8px;
+    font-size: 11.5px;
+    justify-content: center;
+    white-space: nowrap;
   }
 </style>

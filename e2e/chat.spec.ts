@@ -375,7 +375,7 @@ test.describe("Chat webview", () => {
     await page.getByRole("button", { name: "Slash commands" }).click();
     const listbox = page.getByRole("listbox", { name: "Slash commands" });
     await expect(listbox).toBeVisible();
-    await expect(listbox.getByRole("option")).toHaveCount(13);
+    await expect(listbox.getByRole("option")).toHaveCount(14);
 
     await input.fill("/comp");
     await expect(listbox.getByRole("option")).toHaveCount(1);
@@ -1239,7 +1239,10 @@ test.describe("Chat webview", () => {
     });
 
     await expect(page.locator(".drop-overlay")).toBeVisible();
-    await expect(page.locator(".drop-pill")).toHaveText("Drop files to attach");
+    await expect(page.locator(".drop-pill-label")).toHaveText(
+      "Drop files to attach"
+    );
+    await expect(page.locator(".drop-pill-hint")).toHaveText("Esc to dismiss");
 
     await page.evaluate(() => {
       const target = document.querySelector(".chat-shell");
@@ -3061,6 +3064,200 @@ test.describe("Chat webview", () => {
       };
     });
     expect(Math.abs(gaps.top - gaps.bottom)).toBeLessThanOrEqual(1);
+
+    errors.assertClean();
+  });
+
+  test("dismisses stuck drop overlay via Escape, mousemove, and pointerdown without cancelling active turn", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        running: true,
+        messages: [
+          { id: "u-1", role: "user", text: "Keep running", timestamp: Date.now() },
+        ],
+      }),
+    });
+    await clearPosted(page);
+
+    async function triggerStuckFileDrag(): Promise<void> {
+      await page.evaluate(() => {
+        const target = document.querySelector(".chat-shell");
+        if (!target) {
+          throw new Error("chat-shell missing");
+        }
+        const dt = new DataTransfer();
+        dt.items.add(new File(["hello"], "stuck.txt", { type: "text/plain" }));
+        target.dispatchEvent(
+          new DragEvent("dragenter", {
+            dataTransfer: dt,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+        target.dispatchEvent(
+          new DragEvent("dragover", {
+            dataTransfer: dt,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+      });
+    }
+
+    await triggerStuckFileDrag();
+    await expect(page.locator(".drop-overlay")).toBeVisible();
+    await expect(page.getByText("Esc to dismiss")).toBeVisible();
+
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".drop-overlay")).toHaveCount(0);
+    const afterEsc = await getPosted<ChatToHostMessage>(page);
+    expect(afterEsc.some((m) => m.type === "cancel")).toBe(false);
+
+    await triggerStuckFileDrag();
+    await expect(page.locator(".drop-overlay")).toBeVisible();
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new MouseEvent("mousemove", { bubbles: true, buttons: 0 })
+      );
+    });
+    await expect(page.locator(".drop-overlay")).toHaveCount(0);
+
+    await triggerStuckFileDrag();
+    await expect(page.locator(".drop-overlay")).toBeVisible();
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, buttons: 1 })
+      );
+    });
+    await expect(page.locator(".drop-overlay")).toHaveCount(0);
+
+    await dropTextFile(page, "notes.txt", "attached after recovery");
+    await expect(page.locator(".drop-overlay")).toHaveCount(0);
+    await expect(
+      page.locator(".att-pill", { hasText: "notes.txt" })
+    ).toBeVisible();
+
+    errors.assertClean();
+  });
+
+  test("renders AuthCard for browser/code/error/idle states and exposes /login slash command", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+    await clearPosted(page);
+
+    const input = page.getByPlaceholder("Ask Agy Code...");
+    await input.fill("/auth");
+    const listbox = page.getByRole("listbox", { name: "Slash commands" });
+    await expect(listbox).toBeVisible();
+    await expect(listbox).toContainText("/login");
+    await expect(listbox).toContainText("Sign in to Antigravity in browser");
+    await input.press("Escape");
+
+    await sendHostMessage(page, {
+      type: "authState",
+      auth: {
+        status: "required",
+        message: "RPC error -32000: Authentication required",
+      },
+    });
+    const card = page.locator(".auth-card");
+    await expect(card).toBeVisible();
+    await expect(
+      card.getByRole("heading", { name: "Sign in to Antigravity" })
+    ).toBeVisible();
+    await expect(card.locator(".auth-note")).toHaveCount(0);
+
+    await card
+      .getByRole("button", { name: "Continue with Google in browser" })
+      .click();
+    let posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "startLogin", mode: "browser" });
+
+    await clearPosted(page);
+    const oauthUrl = "https://accounts.google.com/o/oauth2/auth?state=abc";
+    await sendHostMessage(page, {
+      type: "authState",
+      auth: {
+        status: "waiting",
+        mode: "browser",
+        url: oauthUrl,
+      },
+    });
+    await expect(
+      card.getByText("Waiting for sign-in to complete in your browser...")
+    ).toBeVisible();
+    await card.getByRole("button", { name: "Open in browser" }).click();
+    posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "openUrl", url: oauthUrl });
+
+    await clearPosted(page);
+    await sendHostMessage(page, {
+      type: "authState",
+      auth: {
+        status: "waiting",
+        mode: "code",
+        url: oauthUrl,
+      },
+    });
+    const codeInput = card.getByPlaceholder(
+      "Paste authorization code or callback URL"
+    );
+    const submitBtn = card.getByRole("button", { name: "Submit code" });
+    await expect(submitBtn).toBeDisabled();
+    await codeInput.fill("4/0A-auth-code-123");
+    await expect(submitBtn).toBeEnabled();
+    await submitBtn.click();
+    posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toContainEqual({
+      type: "submitAuthCode",
+      code: "4/0A-auth-code-123",
+    });
+
+    await clearPosted(page);
+    await sendHostMessage(page, {
+      type: "authState",
+      auth: {
+        status: "error",
+        mode: "browser",
+        message: "Browser sign-in timed out.",
+      },
+    });
+    await expect(card.getByRole("alert")).toHaveText(
+      "Browser sign-in timed out."
+    );
+    await card.getByRole("button", { name: "Try again" }).click();
+    posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "startLogin", mode: "browser" });
+
+    await sendHostMessage(page, {
+      type: "authState",
+      auth: { status: "idle" },
+    });
+    await expect(card).toHaveCount(0);
+    await expect(page.locator(".empty-state .brand-mark")).toBeVisible();
+
+    await sendHostMessage(page, {
+      type: "state",
+      state: makeChatState({
+        messages: [
+          { id: "u-1", role: "user", text: "Existing message", timestamp: 1 },
+        ],
+      }),
+    });
+    await sendHostMessage(page, {
+      type: "authState",
+      auth: { status: "required" },
+    });
+    await expect(page.locator(".banner-wrap .auth-card")).toBeVisible();
+    await expect(page.locator(".user-text")).toHaveText("Existing message");
 
     errors.assertClean();
   });

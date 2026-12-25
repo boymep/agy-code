@@ -2,6 +2,8 @@
   import type {
     ArtifactEntry,
     Attachment,
+    AuthLoginMode,
+    AuthUiState,
     BuiltinModalKind,
     ChatMessage,
     ChatState,
@@ -27,11 +29,17 @@
   } from "../../../src/types";
   import { getVsCodeApi } from "../vscode";
   import { imageToPngDataUrl } from "./clipboard";
+  import AuthCard from "./AuthCard.svelte";
   import Composer from "./Composer.svelte";
   import {
     extractDroppedUris,
     hasDraggedFiles,
+    nextDragDepthOnEnter,
+    nextDragDepthOnOver,
     readFilesAsAttachments,
+    shouldActivateDropOverlay,
+    shouldClearDropOnLeave,
+    shouldClearDropOnPointerMove,
   } from "./drop";
   import ElicitationCard from "./ElicitationCard.svelte";
   import Message from "./Message.svelte";
@@ -40,7 +48,7 @@
   const vscode = getVsCodeApi<ChatToHostMessage, PersistedWebviewState>();
   const savedState = vscode.getState();
 
-  const BUILTIN_ALIASES: Record<string, BuiltinModalKind | "new"> = {
+  const BUILTIN_ALIASES: Record<string, BuiltinModalKind | "new" | "login"> = {
     permissions: "permissions",
     mcp: "mcp",
     plugin: "plugins",
@@ -58,6 +66,8 @@
     help: "help",
     new: "new",
     clear: "new",
+    login: "login",
+    auth: "login",
   };
 
   function emptyState(): ChatState {
@@ -92,6 +102,7 @@
       };
 
   let chat = $state<ChatState>(emptyState());
+  let authState = $state<AuthUiState>({ status: "idle" });
   let initialized = $state(false);
   let draft = $state(savedState?.draft ?? "");
   let attachments = $state<Attachment[]>([]);
@@ -107,7 +118,13 @@
   let pendingPaste: ((text: string) => void) | null = null;
   let draggingFiles = $state(false);
   let dragDepth = 0;
+  let localDragActive = false;
   let focusTick = $state(0);
+
+  function clearDropOverlay(): void {
+    dragDepth = 0;
+    draggingFiles = false;
+  }
   let userScrolledUp = $state(false);
   let streamEl = $state<HTMLElement | null>(null);
   let activeModal = $state<BuiltinModalKind | null>(null);
@@ -429,6 +446,9 @@
           }, 1500);
         }
         break;
+      case "authState":
+        authState = msg.auth;
+        break;
     }
   }
 
@@ -460,6 +480,64 @@
       draft: draft || undefined,
     };
     vscode.setState(next);
+  });
+
+  $effect(() => {
+    function handleLocalDragStart(): void {
+      localDragActive = true;
+      clearDropOverlay();
+    }
+    function resetDrag(): void {
+      localDragActive = false;
+      clearDropOverlay();
+    }
+    function handleVisibilityChange(): void {
+      if (document.hidden) {
+        localDragActive = false;
+        clearDropOverlay();
+      }
+    }
+    function handlePointerDown(): void {
+      localDragActive = false;
+      if (draggingFiles) {
+        clearDropOverlay();
+      }
+    }
+    function handlePointerMove(event: PointerEvent | MouseEvent): void {
+      if (event.buttons === 0 && localDragActive) {
+        localDragActive = false;
+      }
+      if (shouldClearDropOnPointerMove(draggingFiles, event.buttons)) {
+        clearDropOverlay();
+      }
+    }
+    function handleDropEsc(event: KeyboardEvent): void {
+      if (!draggingFiles || event.key !== "Escape") {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      clearDropOverlay();
+    }
+    window.addEventListener("keydown", handleDropEsc, true);
+    window.addEventListener("dragstart", handleLocalDragStart, true);
+    window.addEventListener("blur", resetDrag);
+    window.addEventListener("dragend", resetDrag, true);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pointerdown", handlePointerDown, true);
+    window.addEventListener("pointermove", handlePointerMove, true);
+    window.addEventListener("mousemove", handlePointerMove, true);
+    return () => {
+      window.removeEventListener("keydown", handleDropEsc, true);
+      window.removeEventListener("dragstart", handleLocalDragStart, true);
+      window.removeEventListener("blur", resetDrag);
+      window.removeEventListener("dragend", resetDrag, true);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pointerdown", handlePointerDown, true);
+      window.removeEventListener("pointermove", handlePointerMove, true);
+      window.removeEventListener("mousemove", handlePointerMove, true);
+    };
   });
 
   $effect(() => {
@@ -513,6 +591,7 @@
       if (
         event.key !== "Escape" ||
         event.defaultPrevented ||
+        draggingFiles ||
         activeModal ||
         previewImage ||
         contextMenu
@@ -530,19 +609,6 @@
     }
     window.addEventListener("keydown", handleEsc);
     return () => window.removeEventListener("keydown", handleEsc);
-  });
-
-  $effect(() => {
-    function resetDrag(): void {
-      dragDepth = 0;
-      draggingFiles = false;
-    }
-    window.addEventListener("blur", resetDrag);
-    window.addEventListener("dragend", resetDrag);
-    return () => {
-      window.removeEventListener("blur", resetDrag);
-      window.removeEventListener("dragend", resetDrag);
-    };
   });
 
   function withMenuCoords<T extends ContextMenuState>(
@@ -854,22 +920,23 @@
   }
 
   function handleDragEnter(event: DragEvent): void {
-    if (!hasDraggedFiles(event.dataTransfer)) {
+    if (!shouldActivateDropOverlay(event.dataTransfer, localDragActive)) {
       return;
     }
     event.preventDefault();
-    dragDepth += 1;
+    dragDepth = nextDragDepthOnEnter(dragDepth);
     draggingFiles = true;
   }
 
   function handleDragOver(event: DragEvent): void {
-    if (!hasDraggedFiles(event.dataTransfer)) {
+    if (!shouldActivateDropOverlay(event.dataTransfer, localDragActive)) {
       return;
     }
     event.preventDefault();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = "copy";
     }
+    dragDepth = nextDragDepthOnOver(dragDepth);
     draggingFiles = true;
   }
 
@@ -878,17 +945,22 @@
       return;
     }
     event.preventDefault();
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) {
-      draggingFiles = false;
+    if (shouldClearDropOnLeave(dragDepth, event.relatedTarget)) {
+      clearDropOverlay();
+      return;
     }
+    dragDepth -= 1;
   }
 
   function handleDrop(event: DragEvent): void {
+    const wasLocalDrag = localDragActive;
+    localDragActive = false;
+    clearDropOverlay();
+    if (wasLocalDrag) {
+      return;
+    }
     const dt = event.dataTransfer;
     const hasFiles = hasDraggedFiles(dt);
-    dragDepth = 0;
-    draggingFiles = false;
     if (!hasFiles) {
       return;
     }
@@ -1048,6 +1120,13 @@
       vscode.postMessage({ type: "newSession" });
       return;
     }
+    if (target === "login") {
+      activeModal = null;
+      modalLoading = false;
+      clearModalError();
+      vscode.postMessage({ type: "send", text: "/login", attachments: [] });
+      return;
+    }
     activeModal = target;
     clearModalError();
     if (isLoadableModal(target)) {
@@ -1169,6 +1248,22 @@
     vscode.postMessage({ type: "openUrl", url });
   }
 
+  function handleStartLogin(mode: AuthLoginMode): void {
+    vscode.postMessage({ type: "startLogin", mode });
+  }
+
+  function handleSubmitAuthCode(code: string): void {
+    vscode.postMessage({ type: "submitAuthCode", code });
+  }
+
+  function handleCancelLogin(): void {
+    vscode.postMessage({ type: "cancelLogin" });
+  }
+
+  function handleCheckAuthStatus(): void {
+    vscode.postMessage({ type: "checkAuthStatus" });
+  }
+
   function handleOpenArtifact(
     filePath: string,
     mode: "preview" | "source"
@@ -1254,7 +1349,20 @@
     </header>
   {/if}
 
-  {#if chat.loading && chat.messages.length === 0}
+  {#if authState.status !== "idle" && chat.messages.length === 0}
+    <main class="empty-state">
+      <div class="auth-empty-wrap">
+        <AuthCard
+          auth={authState}
+          onStartLogin={handleStartLogin}
+          onSubmitCode={handleSubmitAuthCode}
+          onCancelLogin={handleCancelLogin}
+          onCheckStatus={handleCheckAuthStatus}
+          onOpenUrl={handleOpenUrl}
+        />
+      </div>
+    </main>
+  {:else if chat.loading && chat.messages.length === 0}
     <main class="loading-state" role="status" aria-label="Loading conversation">
       <div class="loading-inner">
         <div class="skel-row skel-user">
@@ -1579,6 +1687,19 @@
           </div>
         {/each}
       </div>
+    </div>
+  {/if}
+
+  {#if authState.status !== "idle" && chat.messages.length > 0}
+    <div class="banner-wrap">
+      <AuthCard
+        auth={authState}
+        onStartLogin={handleStartLogin}
+        onSubmitCode={handleSubmitAuthCode}
+        onCancelLogin={handleCancelLogin}
+        onCheckStatus={handleCheckAuthStatus}
+        onOpenUrl={handleOpenUrl}
+      />
     </div>
   {/if}
 
@@ -1959,7 +2080,10 @@
 
   {#if draggingFiles}
     <div class="drop-overlay" aria-hidden="true">
-      <div class="drop-pill">Drop files to attach</div>
+      <div class="drop-pill">
+        <span class="drop-pill-label">Drop files to attach</span>
+        <span class="drop-pill-hint">Esc to dismiss</span>
+      </div>
     </div>
   {/if}
 </div>
@@ -2089,6 +2213,12 @@
     align-items: center;
     text-align: center;
     gap: 8px;
+  }
+
+  .auth-empty-wrap {
+    width: min(var(--agy-chat-width), 460px);
+    margin-inline: auto;
+    padding: 0 14px;
   }
 
   .brand-mark {
@@ -2263,14 +2393,29 @@
   }
 
   .drop-pill {
-    padding: 7px 14px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 8px 16px;
     border-radius: 999px;
     background: var(--agy-menu-bg);
     border: 1px solid var(--agy-border-strong);
     color: var(--agy-fg);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2);
+  }
+
+  .drop-pill-label {
     font-size: 12.5px;
     font-weight: 500;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2);
+    line-height: 1.3;
+  }
+
+  .drop-pill-hint {
+    font-size: 11px;
+    font-weight: 400;
+    line-height: 1.25;
+    color: var(--agy-fg-subtle);
   }
 
   .perm-card {

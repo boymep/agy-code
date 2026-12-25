@@ -240,6 +240,20 @@ export interface PersistedWebviewState {
 
 export type ServerStatus = "idle" | "starting" | "ready" | "error";
 
+export type AuthLoginMode = "browser" | "code";
+
+export type AuthUiState =
+  | { status: "idle"; account?: string }
+  | { status: "required"; message?: string }
+  | { status: "waiting"; mode: AuthLoginMode; url?: string; message?: string }
+  | { status: "error"; message: string; mode?: AuthLoginMode };
+
+export interface AuthMethod {
+  id: string;
+  name?: string;
+  description?: string;
+}
+
 export type HostToChatMessage =
   | { type: "init"; state: ChatState }
   | { type: "state"; state: ChatState }
@@ -287,7 +301,8 @@ export type HostToChatMessage =
       epoch?: number;
     }
   | { type: "clipboardText"; text: string }
-  | { type: "imageCopied"; ok: boolean; error?: string };
+  | { type: "imageCopied"; ok: boolean; error?: string }
+  | { type: "authState"; auth: AuthUiState };
 
 export type BuiltinModalKind =
   | "permissions"
@@ -449,7 +464,11 @@ export type ChatToHostMessage =
   | { type: "startRemote"; name?: string; sessionOnly?: boolean }
   | { type: "stopRemote" }
   | { type: "openUrl"; url: string }
-  | { type: "openArtifact"; path: string; mode: "preview" | "source" };
+  | { type: "openArtifact"; path: string; mode: "preview" | "source" }
+  | { type: "startLogin"; mode: AuthLoginMode }
+  | { type: "submitAuthCode"; code: string }
+  | { type: "cancelLogin" }
+  | { type: "checkAuthStatus" };
 
 export interface QuotaBucket {
   id: string;
@@ -468,7 +487,8 @@ export type HostToSidebarMessage =
   | { type: "sessions"; sessions: SidebarSession[]; loading?: boolean }
   | { type: "quota"; groups: QuotaGroup[]; loading?: boolean; error?: string }
   | { type: "error"; message: string }
-  | { type: "status"; status: ServerStatus; message?: string };
+  | { type: "status"; status: ServerStatus; message?: string }
+  | { type: "authState"; auth: AuthUiState };
 
 export type SidebarToHostMessage =
   | { type: "ready" }
@@ -479,4 +499,7 @@ export type SidebarToHostMessage =
   | { type: "renameSession"; sessionId: string; title: string }
   | { type: "deleteSession"; sessionId: string }
   | { type: "restartServer" }
-  | { type: "refreshQuota" };
+  | { type: "refreshQuota" }
+  | { type: "startLogin"; mode?: AuthLoginMode }
+  | { type: "openLogin" }
+  | { type: "cancelLogin" };

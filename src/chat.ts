@@ -14,6 +14,7 @@ import {
 } from "node:path";
 import * as vscode from "vscode";
 import {
+  isAuthRequiredError,
   normalizeConfigOptions,
   type AcpClient,
   type AcpElicitationRequest,
@@ -22,6 +23,7 @@ import {
   type ContentBlock,
   type PermissionOutcome,
 } from "./acp";
+import type { AuthManager } from "./auth";
 import {
   MAX_CLIPBOARD_PNG_BYTES,
   copyPngToClipboard,
@@ -67,6 +69,7 @@ import { maskSensitiveText } from "./redact";
 import { buildWebviewHtml, getWorkspaceCwd } from "./sessions";
 import type {
   Attachment,
+  AuthUiState,
   ChatMessage,
   ChatState,
   ChatToHostMessage,
@@ -1004,6 +1007,7 @@ export class ChatController implements vscode.Disposable {
   private readonly sidebar: ChatSidebarBridge;
   private readonly output?: vscode.OutputChannel;
   private readonly onRestartServer?: () => Promise<void>;
+  private readonly auth?: AuthManager;
   private readonly recovery: RecoveryStore;
   private readonly openTabs: OpenTabStore;
   private readonly tabs = new Map<string, ChatTab>();
@@ -1028,6 +1032,7 @@ export class ChatController implements vscode.Disposable {
     output?: vscode.OutputChannel,
     onRestartServer?: () => Promise<void>,
     workspaceState?: vscode.Memento,
+    auth?: AuthManager,
   ) {
     this.extensionUri = extensionUri;
     this.acp = acp;
@@ -1035,6 +1040,7 @@ export class ChatController implements vscode.Disposable {
     this.sidebar = sidebar;
     this.output = output;
     this.onRestartServer = onRestartServer;
+    this.auth = auth;
     this.recovery = new RecoveryStore(workspaceState);
     this.openTabs = new OpenTabStore(workspaceState);
 
@@ -1077,6 +1083,14 @@ export class ChatController implements vscode.Disposable {
         this.handleElicitationRequest(req);
       }),
     );
+
+    if (this.auth) {
+      this.unsubscribes.push(
+        this.auth.onDidChangeState((authState) => {
+          this.broadcastAuthState(authState);
+        }),
+      );
+    }
 
     void this.probeRemoteControlStatus();
   }
@@ -1337,6 +1351,13 @@ export class ChatController implements vscode.Disposable {
       }
       tab.initFailed = true;
       const message = err instanceof Error ? err.message : String(err);
+      if (this.auth && isAuthRequiredError(err)) {
+        tab.state.error = undefined;
+        this.post(tab, { type: "init", state: tab.state });
+        this.auth.markRequired(message);
+        this.post(tab, { type: "authState", auth: this.auth.getState() });
+        return;
+      }
       tab.state.error = message;
       this.post(tab, { type: "init", state: tab.state });
       this.post(tab, { type: "error", message });
@@ -1345,6 +1366,7 @@ export class ChatController implements vscode.Disposable {
 
   private async loadExistingTab(tab: ChatTab): Promise<void> {
     const sessionId = tab.state.sessionId;
+    tab.initFailed = false;
     tab.lastSyncedUpdatedAt = undefined;
     try {
       const loaded = await this.acp.loadSession(sessionId, tab.state.cwd);
@@ -1413,9 +1435,17 @@ export class ChatController implements vscode.Disposable {
       if (tab.disposed) {
         return;
       }
+      tab.initFailed = true;
       tab.replayMode = false;
       tab.state.loading = false;
       const message = err instanceof Error ? err.message : String(err);
+      if (this.auth && isAuthRequiredError(err)) {
+        tab.state.error = undefined;
+        this.post(tab, { type: "state", state: tab.state });
+        this.auth.markRequired(message);
+        this.post(tab, { type: "authState", auth: this.auth.getState() });
+        return;
+      }
       tab.state.error = message;
       this.post(tab, { type: "state", state: tab.state });
       this.post(tab, { type: "error", message });
@@ -1716,6 +1746,61 @@ export class ChatController implements vscode.Disposable {
     tab?.panel.dispose();
   }
 
+  async openLoginPrompt(): Promise<void> {
+    this.auth?.openLoginPrompt();
+    const target =
+      Array.from(this.tabs.values()).find((t) => !t.disposed && t.panel.active) ??
+      (this.lastFocusedSessionId
+        ? this.tabs.get(this.lastFocusedSessionId)
+        : undefined) ??
+      Array.from(this.tabs.values()).find((t) => !t.disposed);
+    if (target) {
+      target.panel.reveal(
+        target.panel.viewColumn ?? vscode.ViewColumn.Active,
+        false,
+      );
+      if (this.auth) {
+        this.post(target, { type: "authState", auth: this.auth.getState() });
+      }
+      return;
+    }
+    await this.openNewSession();
+  }
+
+  async handleAuthRecovered(): Promise<void> {
+    const recoveries: Promise<void>[] = [];
+    for (const tab of Array.from(this.tabs.values())) {
+      if (tab.disposed) {
+        continue;
+      }
+      const needsRecovery = tab.initFailed || Boolean(tab.state.error);
+      if (!needsRecovery) {
+        continue;
+      }
+      tab.state.error = undefined;
+      if (tab.initFailed) {
+        tab.initFailed = false;
+        if (tab.state.sessionId.startsWith("pending-")) {
+          recoveries.push(this.initNewTab(tab, tab.state.sessionId));
+        } else {
+          tab.replayMode = true;
+          tab.state.loading = true;
+          this.post(tab, { type: "state", state: tab.state });
+          recoveries.push(this.loadExistingTab(tab));
+        }
+      } else {
+        this.post(tab, { type: "state", state: tab.state });
+      }
+    }
+    await Promise.allSettled(recoveries);
+  }
+
+  private broadcastAuthState(auth: AuthUiState): void {
+    for (const tab of this.tabs.values()) {
+      this.post(tab, { type: "authState", auth });
+    }
+  }
+
   private hasAutoMode(tab: ChatTab): boolean {
     return (
       tab.state.modes.some((mode) => mode.id === "auto") ||
@@ -2009,6 +2094,9 @@ export class ChatController implements vscode.Disposable {
       case "ready":
         tab.ready = true;
         this.post(tab, { type: "init", state: tab.state });
+        if (this.auth) {
+          this.post(tab, { type: "authState", auth: this.auth.getState() });
+        }
         if (tab.shouldFocusComposer) {
           tab.shouldFocusComposer = false;
           this.post(tab, { type: "focusComposer" });
@@ -2266,6 +2354,18 @@ export class ChatController implements vscode.Disposable {
           });
         }
         return;
+      case "startLogin":
+        this.auth?.startLogin(msg.mode);
+        return;
+      case "submitAuthCode":
+        this.auth?.submitCode(msg.code);
+        return;
+      case "cancelLogin":
+        this.auth?.cancelLogin();
+        return;
+      case "checkAuthStatus":
+        await this.auth?.checkStatus();
+        return;
     }
   }
 
@@ -2388,6 +2488,14 @@ export class ChatController implements vscode.Disposable {
     clientId?: string,
   ): Promise<void> {
     this.clearNoticeActions(tab);
+    const slash = parseSlashCommand(text);
+    if ((slash === "/login" || slash === "/auth") && this.auth) {
+      tab.state.error = undefined;
+      this.auth.openLoginPrompt();
+      this.post(tab, { type: "state", state: tab.state });
+      this.post(tab, { type: "authState", auth: this.auth.getState() });
+      return;
+    }
     const sessionNotReady =
       tab.replayMode ||
       tab.state.loading ||
@@ -2890,6 +2998,18 @@ export class ChatController implements vscode.Disposable {
       this.syncRecovery(tab);
       const message = err instanceof Error ? err.message : String(err);
       const finalIdx = tab.state.messages.indexOf(finalAssistant);
+      if (this.auth && isAuthRequiredError(err)) {
+        if (finalIdx >= 0 && isEmptyAssistant(finalAssistant)) {
+          tab.state.messages.splice(finalIdx, 1);
+        }
+        tab.state.error = undefined;
+        this.post(tab, { type: "state", state: tab.state });
+        this.post(tab, { type: "turnDone", messageId: finalAssistant.id });
+        this.auth.markRequired(message);
+        this.post(tab, { type: "authState", auth: this.auth.getState() });
+        this.syncTabIcon(tab);
+        return;
+      }
       if (slashCommand && finalIdx >= 0 && isEmptyAssistant(finalAssistant)) {
         const notice = formatSlashNotice(slashCommand, { error: message });
         finalAssistant.role = "notice";

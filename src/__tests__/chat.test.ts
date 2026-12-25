@@ -407,14 +407,16 @@ vi.mock("../notify", () => ({
   sendNativeNotification: mocks.sendNativeNotification,
 }));
 
-import type {
-  AcpClient,
-  AcpElicitationRequest,
-  AcpPermissionRequest,
-  AcpSessionUpdateEvent,
-  ContentBlock,
-  PermissionOutcome,
+import {
+  AcpRpcError,
+  type AcpClient,
+  type AcpElicitationRequest,
+  type AcpPermissionRequest,
+  type AcpSessionUpdateEvent,
+  type ContentBlock,
+  type PermissionOutcome,
 } from "../acp";
+import { AuthManager } from "../auth";
 import {
   ChatController,
   DiffContentProvider,
@@ -5350,5 +5352,126 @@ describe("ChatController tab status dot", () => {
     expectTabIcon(panel.iconPath, "idle");
 
     chat.dispose();
+  });
+});
+
+describe("ChatController auth integration", () => {
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  const flushMicrotasks = async (ticks = 6): Promise<void> => {
+    for (let i = 0; i < ticks; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  it("marks auth required on -32000, broadcasts authState, and recovers failed tabs via handleAuthRecovered", async () => {
+    let signedIn = false;
+    const newSession = vi.fn(async () => {
+      if (!signedIn) {
+        throw new AcpRpcError(-32000, "Authentication required");
+      }
+      return {
+        sessionId: "sess-recovered",
+        configOptions: [],
+        modes: [{ id: "auto", name: "Auto" }],
+        currentModeId: "auto",
+      };
+    });
+    const acp = {
+      onUpdate: () => () => undefined,
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      newSession,
+      loadSession: vi.fn(),
+      prompt: vi.fn(async () => ({ stopReason: "end_turn" })),
+      setMode: vi.fn(async () => undefined),
+      setConfigOption: vi.fn(async () => []),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    const auth = new AuthManager({
+      resolveBinary: () => "agy",
+      buildEnv: () => ({}),
+      execFile: vi.fn(async () => ({
+        stdout: "Signed in as user@example.com (Google OAuth).\n",
+        stderr: "",
+        exitCode: 0,
+      })),
+    });
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+      undefined,
+      undefined,
+      undefined,
+      auth,
+    );
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    expect(auth.getState()).toEqual({
+      status: "required",
+      message: "Authentication required (code -32000)",
+    });
+
+    const initMsgs = panel.posted.filter(
+      (m): m is { type: "init"; state: ChatState } =>
+        Boolean(m) && typeof m === "object" && (m as { type?: string }).type === "init",
+    );
+    expect(initMsgs.at(-1)?.state.error).toBeUndefined();
+
+    const authMsgs = panel.posted.filter(
+      (m): m is { type: "authState"; auth: { status: string; message?: string } } =>
+        Boolean(m) && typeof m === "object" && (m as { type?: string }).type === "authState",
+    );
+    expect(authMsgs.at(-1)?.auth).toEqual({
+      status: "required",
+      message: "Authentication required (code -32000)",
+    });
+
+    signedIn = true;
+    await auth.checkStatus();
+    await chat.handleAuthRecovered();
+    await flushMicrotasks();
+
+    expect(newSession).toHaveBeenCalledTimes(2);
+    const recoveredInit = panel.posted
+      .filter(
+        (m): m is { type: "init"; state: ChatState } =>
+          Boolean(m) && typeof m === "object" && (m as { type?: string }).type === "init",
+      )
+      .at(-1);
+    expect(recoveredInit?.state.sessionId).toBe("sess-recovered");
+    expect(recoveredInit?.state.error).toBeUndefined();
+
+    // /login slash command re-opens login prompt without calling acp.prompt.
+    panel.emitMessage({ type: "send", text: "/login", attachments: [] });
+    await flushMicrotasks();
+    expect(acp.prompt).not.toHaveBeenCalled();
+    expect(auth.getState().status).toBe("required");
+
+    chat.dispose();
+    auth.dispose();
   });
 });

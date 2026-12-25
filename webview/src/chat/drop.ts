@@ -4,6 +4,7 @@ const MAX_TEXT_BYTES = 512 * 1024;
 const FILE_DRAG_TYPES = new Set([
   "Files",
   "text/uri-list",
+  "application/vnd.code.uri-list",
   "codefiles",
   "application/vnd.code.tree.explorer",
 ]);
@@ -34,6 +35,35 @@ export function hasDraggedFiles(dt: DragTransferLike | null | undefined): boolea
   return false;
 }
 
+export function shouldActivateDropOverlay(
+  dt: DragTransferLike | null | undefined,
+  localDragActive: boolean,
+): boolean {
+  return !localDragActive && hasDraggedFiles(dt);
+}
+
+export function nextDragDepthOnEnter(dragDepth: number): number {
+  return Math.max(0, dragDepth) + 1;
+}
+
+export function nextDragDepthOnOver(dragDepth: number): number {
+  return Math.max(dragDepth, 1);
+}
+
+export function shouldClearDropOnLeave(
+  dragDepth: number,
+  relatedTarget: EventTarget | null | undefined,
+): boolean {
+  return !relatedTarget || dragDepth <= 1;
+}
+
+export function shouldClearDropOnPointerMove(
+  draggingFiles: boolean,
+  buttons: number,
+): boolean {
+  return draggingFiles && buttons === 0;
+}
+
 export function extractDroppedUris(dt: DropDataLike | null | undefined): string[] {
   if (!dt) {
     return [];
@@ -50,8 +80,11 @@ export function extractDroppedUris(dt: DropDataLike | null | undefined): string[
     uris.push(value);
   }
 
-  const uriList = dt.getData("text/uri-list");
-  if (uriList) {
+  for (const format of ["text/uri-list", "application/vnd.code.uri-list"]) {
+    const uriList = dt.getData(format);
+    if (!uriList) {
+      continue;
+    }
     for (const line of uriList.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (trimmed && !trimmed.startsWith("#")) {

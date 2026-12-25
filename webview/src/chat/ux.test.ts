@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { extractDroppedUris, hasDraggedFiles } from "./drop";
+import {
+  extractDroppedUris,
+  hasDraggedFiles,
+  nextDragDepthOnEnter,
+  nextDragDepthOnOver,
+  shouldActivateDropOverlay,
+  shouldClearDropOnLeave,
+  shouldClearDropOnPointerMove,
+} from "./drop";
 import { handleListEnter, handleListTab } from "./lists";
 import { filterSlashCommands, type RankableCommand } from "./slash";
 
@@ -75,6 +83,9 @@ describe("hasDraggedFiles", () => {
   it("detects standard file and VS Code explorer drag types", () => {
     expect(hasDraggedFiles({ types: ["Files"] })).toBe(true);
     expect(hasDraggedFiles({ types: ["text/uri-list"] })).toBe(true);
+    expect(hasDraggedFiles({ types: ["application/vnd.code.uri-list"] })).toBe(
+      true,
+    );
     expect(hasDraggedFiles({ types: ["codefiles"] })).toBe(true);
     expect(
       hasDraggedFiles({ types: ["application/vnd.code.tree.explorer"] }),
@@ -88,6 +99,45 @@ describe("hasDraggedFiles", () => {
     );
     expect(hasDraggedFiles(null)).toBe(false);
     expect(hasDraggedFiles(undefined)).toBe(false);
+  });
+});
+
+describe("drop overlay guards", () => {
+  it("suppresses activation for local drags inside the webview", () => {
+    expect(shouldActivateDropOverlay({ types: ["text/uri-list"] }, true)).toBe(
+      false,
+    );
+    expect(shouldActivateDropOverlay({ types: ["Files"] }, true)).toBe(false);
+    expect(shouldActivateDropOverlay({ types: ["text/uri-list"] }, false)).toBe(
+      true,
+    );
+    expect(shouldActivateDropOverlay({ types: ["text/plain"] }, false)).toBe(
+      false,
+    );
+    expect(shouldActivateDropOverlay(null, false)).toBe(false);
+  });
+
+  it("tracks dragDepth consistently across enter and over events", () => {
+    expect(nextDragDepthOnEnter(0)).toBe(1);
+    expect(nextDragDepthOnEnter(1)).toBe(2);
+    expect(nextDragDepthOnEnter(-1)).toBe(1);
+    expect(nextDragDepthOnOver(0)).toBe(1);
+    expect(nextDragDepthOnOver(2)).toBe(2);
+  });
+
+  it("clears on dragleave when cursor leaves document or depth reaches zero", () => {
+    const insideTarget = {} as EventTarget;
+    expect(shouldClearDropOnLeave(3, null)).toBe(true);
+    expect(shouldClearDropOnLeave(3, undefined)).toBe(true);
+    expect(shouldClearDropOnLeave(1, insideTarget)).toBe(true);
+    expect(shouldClearDropOnLeave(0, insideTarget)).toBe(true);
+    expect(shouldClearDropOnLeave(2, insideTarget)).toBe(false);
+  });
+
+  it("clears stuck overlay on pointer/mouse move when no buttons are held", () => {
+    expect(shouldClearDropOnPointerMove(true, 0)).toBe(true);
+    expect(shouldClearDropOnPointerMove(true, 1)).toBe(false);
+    expect(shouldClearDropOnPointerMove(false, 0)).toBe(false);
   });
 });
 
@@ -134,6 +184,18 @@ describe("extractDroppedUris", () => {
       [],
     );
     expect(extractDroppedUris(null)).toEqual([]);
+  });
+
+  it("parses application/vnd.code.uri-list and deduplicates with text/uri-list", () => {
+    const dt = makeData({
+      "text/uri-list": "file:///Users/alice/a.ts",
+      "application/vnd.code.uri-list":
+        "# vscode\r\nfile:///Users/alice/a.ts\r\nfile:///Users/alice/c.ts",
+    });
+    expect(extractDroppedUris(dt)).toEqual([
+      "file:///Users/alice/a.ts",
+      "file:///Users/alice/c.ts",
+    ]);
   });
 });
 

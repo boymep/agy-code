@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import { AcpClient } from "./acp";
+import { AuthManager } from "./auth";
 import { ChatController, DIFF_SCHEME, DiffContentProvider } from "./chat";
 import { buildAgyEnv, DEFAULT_NO_PROXY, resolveAgyBinary } from "./proxy";
 import { SessionStore, SidebarProvider } from "./sessions";
@@ -52,6 +53,24 @@ export function activate(context: vscode.ExtensionContext): void {
     await sidebar.refresh();
   };
 
+  const auth = new AuthManager({
+    getBinaryPath: () => readConfig().binaryPath,
+    buildEnv: () => {
+      const cfg = readConfig();
+      return buildAgyEnv({
+        useProxy: cfg.useProxy,
+        proxyEnvPath: cfg.proxyEnvPath,
+        noProxy: cfg.noProxy,
+        warn: (message) => output.appendLine(`[warn] ${message}`),
+      });
+    },
+    log: (line) => output.appendLine(`[auth] ${line}`),
+    onAuthenticated: async () => {
+      await restartServer();
+      await chat.handleAuthRecovered();
+    },
+  });
+
   const sidebar = new SidebarProvider(
     context.extensionUri,
     acp,
@@ -61,10 +80,12 @@ export function activate(context: vscode.ExtensionContext): void {
       openSession: (sessionId, title, cwd) =>
         chat.openExistingSession(sessionId, title, cwd),
       restartServer,
+      openLogin: () => chat.openLoginPrompt(),
       onSessionRenamed: (sessionId, title) => chat.renameTab(sessionId, title),
       onSessionDeleted: (sessionId) => chat.closeTab(sessionId),
     },
     output,
+    auth,
   );
 
   chat = new ChatController(
@@ -75,6 +96,7 @@ export function activate(context: vscode.ExtensionContext): void {
     output,
     restartServer,
     context.workspaceState,
+    auth,
   );
 
   const unsubStatus = acp.onStatus((status, message) => {
@@ -83,6 +105,8 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     output,
+    auth,
+    sidebar,
     chat,
     { dispose: unsubStatus },
     { dispose: () => acp.dispose() },
@@ -107,6 +131,9 @@ export function activate(context: vscode.ExtensionContext): void {
       sidebar.refresh(),
     ),
     vscode.commands.registerCommand("agyCode.restartServer", restartServer),
+    vscode.commands.registerCommand("agyCode.signIn", () =>
+      chat.openLoginPrompt(),
+    ),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
       void sidebar.refresh();
     }),

@@ -11,6 +11,7 @@ import {
 } from "./proxy";
 import { maskSensitiveText } from "./redact";
 import type {
+  AuthMethod,
   ConfigChoice,
   ConfigOption,
   ElicitationResult,
@@ -33,6 +34,47 @@ export interface JsonRpcError {
   code: number;
   message: string;
   data?: unknown;
+}
+
+export class AcpRpcError extends Error {
+  readonly code: number;
+  readonly data?: unknown;
+
+  constructor(code: number, message: string, data?: unknown) {
+    super(`${message} (code ${code})`);
+    this.name = "AcpRpcError";
+    this.code = code;
+    this.data = data;
+  }
+}
+
+const AUTH_REQUIRED_RE =
+  /(?:\(code -32000\)|authentication required|not signed in|unauthenticated|agy login)/i;
+
+export function isAuthRequiredError(err: unknown): boolean {
+  if (err instanceof AcpRpcError && err.code === -32000) {
+    return true;
+  }
+  if (
+    err &&
+    typeof err === "object" &&
+    "code" in err &&
+    (err as { code?: unknown }).code === -32000
+  ) {
+    return true;
+  }
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : err &&
+            typeof err === "object" &&
+            "message" in err &&
+            typeof (err as { message?: unknown }).message === "string"
+          ? (err as { message: string }).message
+          : "";
+  return AUTH_REQUIRED_RE.test(message);
 }
 
 export interface JsonRpcMessage {
@@ -294,12 +336,40 @@ function formatElicitationResult(outcome: ElicitationResult): ElicitationResult 
   return { action: outcome.action };
 }
 
+function normalizeAuthMethods(raw: unknown): AuthMethod[] {
+  if (!raw || typeof raw !== "object") {
+    return [];
+  }
+  const list = (raw as Record<string, unknown>).authMethods;
+  if (!Array.isArray(list)) {
+    return [];
+  }
+  const methods: AuthMethod[] = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const obj = entry as Record<string, unknown>;
+    const id = asString(obj.id);
+    if (!id) {
+      continue;
+    }
+    methods.push({
+      id,
+      name: asString(obj.name),
+      description: asString(obj.description),
+    });
+  }
+  return methods;
+}
+
 export class AcpClient {
   private readonly options: AcpClientOptions;
   private readonly timeoutMs: number;
   private transport?: AcpTransport;
   private startPromise?: Promise<void>;
   private status: ServerStatus = "idle";
+  private authMethods: AuthMethod[] = [];
   private nextId = 1;
   private generation = 0;
   private buffer = "";
@@ -318,6 +388,10 @@ export class AcpClient {
 
   getStatus(): ServerStatus {
     return this.status;
+  }
+
+  getAuthMethods(): AuthMethod[] {
+    return [...this.authMethods];
   }
 
   onUpdate(listener: (event: AcpSessionUpdateEvent) => void): () => void {
@@ -530,7 +604,7 @@ export class AcpClient {
     });
 
     try {
-      await this.request("initialize", {
+      const initResult = await this.request("initialize", {
         protocolVersion: 1,
         clientCapabilities: {
           fs: { readTextFile: true, writeTextFile: true },
@@ -542,6 +616,7 @@ export class AcpClient {
         transport.close();
         return;
       }
+      this.authMethods = normalizeAuthMethods(initResult);
       this.setStatus("ready");
     } catch (err) {
       if (this.generation !== gen || this.stopping || this.transport !== transport) {
@@ -712,8 +787,10 @@ export class AcpClient {
       }
       if (message.error) {
         entry.reject(
-          new Error(
-            `${message.error.message} (code ${message.error.code})`,
+          new AcpRpcError(
+            message.error.code,
+            message.error.message,
+            message.error.data,
           ),
         );
       } else {

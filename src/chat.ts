@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -22,6 +23,7 @@ import {
   type AcpSessionUpdateEvent,
   type ContentBlock,
   type PermissionOutcome,
+  type SessionConfigState,
 } from "./acp";
 import type { AuthManager } from "./auth";
 import {
@@ -102,6 +104,71 @@ import type {
   ToolStatus,
   Usage,
 } from "./types";
+
+export interface OpenPathExternallyOptions {
+  platform?: NodeJS.Platform;
+  execFileFn?: (
+    file: string,
+    args: string[],
+    options: {
+      env?: NodeJS.ProcessEnv;
+      timeout?: number;
+      windowsHide?: boolean;
+    },
+    callback: (error: Error | null, stdout?: string, stderr?: string) => void,
+  ) => unknown;
+  openExternalFn?: (uri: vscode.Uri) => Thenable<boolean> | Promise<boolean>;
+}
+
+/**
+ * Open a local file with the OS default application.
+ *
+ * On Windows, `vscode.env.openExternal(vscode.Uri.file(...))` converts the path
+ * into a percent-encoded `file:///c%3A/...` URL for Electron's `shell.openExternal`,
+ * which frequently fails with Win32 `0x2` (file not found) for `.mp4`, `.html`,
+ * Cyrillic, or space-containing paths. Invoking PowerShell `Start-Process` with
+ * the native filesystem path passed via `AGY_OPEN_PATH` avoids both `file:///`
+ * mangling and shell-escaping pitfalls.
+ */
+export async function openPathExternally(
+  fsPath: string,
+  opts?: OpenPathExternallyOptions,
+): Promise<boolean> {
+  const platform = opts?.platform ?? process.platform;
+  if (platform === "win32") {
+    const execFn = opts?.execFileFn ?? execFile;
+    await new Promise<void>((resolvePromise, rejectPromise) => {
+      execFn(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-WindowStyle",
+          "Hidden",
+          "-Command",
+          "Start-Process -FilePath $env:AGY_OPEN_PATH",
+        ],
+        {
+          env: { ...process.env, AGY_OPEN_PATH: fsPath },
+          timeout: 10_000,
+          windowsHide: true,
+        },
+        (error, _stdout, stderr) => {
+          if (error) {
+            const detail = typeof stderr === "string" ? stderr.trim() : "";
+            rejectPromise(new Error(detail || error.message));
+            return;
+          }
+          resolvePromise();
+        },
+      );
+    });
+    return true;
+  }
+  const openExt =
+    opts?.openExternalFn ?? ((uri: vscode.Uri) => vscode.env.openExternal(uri));
+  return Boolean(await openExt(vscode.Uri.file(fsPath)));
+}
 
 export const DIFF_SCHEME = "agy-code-diff";
 const CHAT_VIEW_TYPE = "agyCode.chat";
@@ -1855,7 +1922,10 @@ export class ChatController implements vscode.Disposable {
       ) {
         return;
       }
-      await this.acp.loadSession(tab.state.sessionId, tab.state.cwd);
+      const loaded = await this.acp.loadSession(
+        tab.state.sessionId,
+        tab.state.cwd,
+      );
       if (
         this.shuttingDown ||
         tab.disposed ||
@@ -1867,6 +1937,21 @@ export class ChatController implements vscode.Disposable {
         tab.state.pendingElicitation
       ) {
         return;
+      }
+      if (loaded) {
+        await this.restoreSessionSettings(tab, loaded);
+        if (
+          this.shuttingDown ||
+          tab.disposed ||
+          tab.turnToken !== token ||
+          tab.refreshBuffer !== buffer ||
+          tab.state.running ||
+          tab.remoteTurnActive ||
+          tab.state.pendingPermission ||
+          tab.state.pendingElicitation
+        ) {
+          return;
+        }
       }
       tab.needsReload = false;
       tab.cancelledTurnToken = undefined;
@@ -3151,23 +3236,193 @@ export class ChatController implements vscode.Disposable {
         return;
       }
       tab.needsReload = false;
-      if (loaded.configOptions.length > 0) {
-        tab.state.configOptions = withBypassConfigOptions(
-          loaded.configOptions,
-          tab.state.currentModeId === BYPASS_MODE_ID,
-        );
-      }
-      if (loaded.modes.length > 0) {
-        tab.state.modes = withBypassMode(loaded.modes);
-      }
-      if (loaded.currentModeId && tab.state.currentModeId !== BYPASS_MODE_ID) {
-        tab.state.currentModeId = loaded.currentModeId;
+      if (loaded) {
+        await this.restoreSessionSettings(tab, loaded);
       }
     } finally {
       if (tab.refreshBuffer === buffer) {
         tab.refreshBuffer = prevBuffer;
         tab.refreshAssistantId = prevRefreshAssistant;
       }
+    }
+  }
+
+  /**
+   * Re-apply the tab's active mode (e.g. `auto` or `bypass` -> underlying `auto`)
+   * and non-mode config options (e.g. model / thought level) after `session/close`
+   * + `session/load` or ACP reconnect, because closing/reloading resets in-memory
+   * session mode on the ACP server back to its default.
+   */
+  private async restoreSessionSettings(
+    tab: ChatTab,
+    loaded: SessionConfigState,
+  ): Promise<void> {
+    const prevModeId = tab.state.currentModeId;
+    const prevConfigOptions = tab.state.configOptions;
+    const loadedModes = Array.isArray(loaded.modes) ? loaded.modes : [];
+    const loadedConfigOptions = Array.isArray(loaded.configOptions)
+      ? loaded.configOptions
+      : [];
+
+    if (loadedModes.length > 0) {
+      tab.state.modes = withBypassMode(loadedModes);
+    }
+    if (loadedConfigOptions.length > 0) {
+      tab.state.configOptions = withBypassConfigOptions(
+        loadedConfigOptions,
+        prevModeId === BYPASS_MODE_ID,
+      );
+    }
+
+    const desiredServerMode =
+      prevModeId === BYPASS_MODE_ID
+        ? loadedModes.some((mode) => mode.id === "auto") ||
+          this.hasAutoMode(tab)
+          ? "auto"
+          : undefined
+        : prevModeId || undefined;
+
+    if (desiredServerMode) {
+      const modeSupported =
+        loadedModes.length === 0 ||
+        loadedModes.some((mode) => mode.id === desiredServerMode);
+      if (
+        modeSupported &&
+        loaded.currentModeId !== desiredServerMode &&
+        typeof this.acp.setMode === "function"
+      ) {
+        try {
+          await this.acp.setMode(tab.state.sessionId, desiredServerMode);
+          if (tab.disposed) {
+            return;
+          }
+          tab.state.currentModeId = prevModeId;
+          if (tab.state.configOptions.length > 0) {
+            tab.state.configOptions = setModeConfigValue(
+              tab.state.configOptions,
+              prevModeId,
+            );
+          }
+        } catch {
+          if (tab.disposed) {
+            return;
+          }
+          if (loaded.currentModeId && prevModeId !== BYPASS_MODE_ID) {
+            tab.state.currentModeId = loaded.currentModeId;
+          }
+        }
+      } else {
+        tab.state.currentModeId =
+          prevModeId === BYPASS_MODE_ID || modeSupported
+            ? prevModeId
+            : loaded.currentModeId || prevModeId;
+        if (tab.state.configOptions.length > 0 && tab.state.currentModeId) {
+          tab.state.configOptions = setModeConfigValue(
+            tab.state.configOptions,
+            tab.state.currentModeId,
+          );
+        }
+      }
+    } else if (loaded.currentModeId) {
+      tab.state.currentModeId = loaded.currentModeId;
+    }
+
+    if (
+      loadedConfigOptions.length > 0 &&
+      prevConfigOptions.length > 0 &&
+      typeof this.acp.setConfigOption === "function"
+    ) {
+      for (const prevOpt of prevConfigOptions) {
+        if (tab.disposed) {
+          return;
+        }
+        if (isModeConfigOption(prevOpt) || !prevOpt.currentValue) {
+          continue;
+        }
+        const loadedOpt = loadedConfigOptions.find(
+          (opt) => opt.id === prevOpt.id,
+        );
+        if (
+          !loadedOpt ||
+          loadedOpt.currentValue === prevOpt.currentValue ||
+          !loadedOpt.options.some(
+            (choice) => choice.value === prevOpt.currentValue,
+          )
+        ) {
+          continue;
+        }
+        try {
+          const updated = await this.acp.setConfigOption(
+            tab.state.sessionId,
+            prevOpt.id,
+            prevOpt.currentValue,
+          );
+          if (tab.disposed) {
+            return;
+          }
+          if (Array.isArray(updated) && updated.length > 0) {
+            tab.state.configOptions = withBypassConfigOptions(
+              updated,
+              tab.state.currentModeId === BYPASS_MODE_ID,
+            );
+            if (tab.state.currentModeId) {
+              tab.state.configOptions = setModeConfigValue(
+                tab.state.configOptions,
+                tab.state.currentModeId,
+              );
+            }
+          }
+        } catch {
+          this.output?.appendLine(
+            `[warn] Failed to restore config option ${prevOpt.id} after session reload`,
+          );
+        }
+      }
+    }
+  }
+
+  /**
+   * Record the server's own `updatedAt` after a local turn completes so the next
+   * remote poll does not mistake our own local turn for an external edit and
+   * trigger an unnecessary `session/close` + `session/load`.
+   */
+  private async syncLocalTurnBaseline(
+    tab: ChatTab,
+    token: number,
+  ): Promise<void> {
+    if (
+      this.shuttingDown ||
+      !this.remoteControlActive ||
+      tab.disposed ||
+      tab.turnToken !== token ||
+      tab.state.running ||
+      tab.state.sessionId.startsWith("pending-")
+    ) {
+      return;
+    }
+    try {
+      const sessions = await this.acp.listSessions(tab.state.cwd);
+      if (
+        this.shuttingDown ||
+        tab.disposed ||
+        tab.turnToken !== token ||
+        tab.state.running ||
+        tab.remoteTurnActive
+      ) {
+        return;
+      }
+      const remote = sessions.find(
+        (session) => session.sessionId === tab.state.sessionId,
+      );
+      if (
+        remote?.updatedAt &&
+        (!tab.lastSyncedUpdatedAt ||
+          shouldSyncSession(remote.updatedAt, tab.lastSyncedUpdatedAt))
+      ) {
+        tab.lastSyncedUpdatedAt = remote.updatedAt;
+      }
+    } catch {
+      return;
     }
   }
 
@@ -3516,6 +3771,7 @@ export class ChatController implements vscode.Disposable {
       }
       void this.drainQueue(tab);
       this.syncTabIcon(tab);
+      void this.syncLocalTurnBaseline(tab, token);
     } catch (err) {
       if (tab.disposed || tab.turnToken !== token) {
         return;
@@ -4375,7 +4631,7 @@ export class ChatController implements vscode.Disposable {
       return;
     }
     try {
-      const opened = await vscode.env.openExternal(uri);
+      const opened = await openPathExternally(uri.fsPath);
       if (!opened) {
         this.post(tab, {
           type: "fileError",
@@ -4389,6 +4645,8 @@ export class ChatController implements vscode.Disposable {
       this.post(tab, {
         type: "fileError",
         ...formatOpenFileError(uri.fsPath, err, true),
+        canOpenExternal: false,
+        canReveal: true,
         path: uri.fsPath,
       });
     }

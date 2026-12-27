@@ -478,6 +478,7 @@ import {
   formatSlashNotice,
   formatTokens,
   getRevealLabel,
+  openPathExternally,
   messagesDigest,
   parseDroppedUri,
   parseSlashCommand,
@@ -6698,5 +6699,301 @@ describe("ChatController host-windowed history and loadOlderMessages", () => {
     expect(page2.totalMessages).toBe(260);
 
     chat.dispose();
+  });
+
+  it("restores Auto mode and config options after session/close + session/load in quiet refresh", async () => {
+    mocks.getRemoteControlStatus.mockResolvedValue({
+      running: true,
+      statusText: "running",
+      dashboardUrl: "https://antigravity.google.com",
+    });
+
+    let updateListener: ((event: AcpSessionUpdateEvent) => void) | undefined;
+    let loadCount = 0;
+    const setMode = vi.fn(async () => undefined);
+    const setConfigOption = vi.fn(async () => [
+      {
+        id: "thought_level",
+        name: "Thinking Level",
+        category: "thought_level",
+        currentValue: "high",
+        options: [
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ]);
+    const closeSession = vi.fn(async () => undefined);
+
+    const acp = {
+      onUpdate: (cb: (event: AcpSessionUpdateEvent) => void) => {
+        updateListener = cb;
+        return () => {
+          updateListener = undefined;
+        };
+      },
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      onStatus: () => () => undefined,
+      newSession: vi.fn(),
+      closeSession,
+      loadSession: vi.fn(async () => {
+        loadCount += 1;
+        updateListener?.({
+          sessionId: "sess-mode-restore",
+          update: {
+            sessionUpdate: "user_message_chunk",
+            content: loadCount === 1 ? "Initial" : "From phone",
+          },
+        });
+        return {
+          sessionId: "sess-mode-restore",
+          modes: [
+            { id: "default", name: "Default" },
+            { id: "auto", name: "Auto" },
+          ],
+          currentModeId: "default",
+          configOptions: [
+            {
+              id: "thought_level",
+              name: "Thinking Level",
+              category: "thought_level",
+              currentValue: loadCount === 1 ? "high" : "medium",
+              options: [
+                { value: "medium", name: "Medium" },
+                { value: "high", name: "High" },
+              ],
+            },
+          ],
+        };
+      }),
+      listSessions: vi.fn(async () => [
+        {
+          sessionId: "sess-mode-restore",
+          title: "Mode restore",
+          cwd: "/repo",
+          updatedAt:
+            loadCount <= 1
+              ? "2026-12-27T10:00:00.000Z"
+              : "2026-12-27T10:05:00.000Z",
+        },
+      ]),
+      prompt: vi.fn(async () => ({ stopReason: "end_turn" })),
+      setMode,
+      setConfigOption,
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      setTabStatus: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => "2026-12-27T10:00:00.000Z"),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+
+    await chat.openExistingSession("sess-mode-restore", "Mode restore", "/repo");
+    await flushMicrotasks();
+
+    // Opening applied defaultMode = "auto"
+    expect(setMode).toHaveBeenCalledWith("sess-mode-restore", "auto");
+    setMode.mockClear();
+    setConfigOption.mockClear();
+
+    // Simulate a newer remote updatedAt and trigger quiet refresh
+    (acp.listSessions as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
+      {
+        sessionId: "sess-mode-restore",
+        title: "Mode restore",
+        cwd: "/repo",
+        updatedAt: "2026-12-27T10:05:00.000Z",
+      },
+    ]);
+    await (chat as unknown as { syncRemoteTabs: () => Promise<void> }).syncRemoteTabs();
+    await flushMicrotasks();
+
+    expect(closeSession).toHaveBeenCalledWith("sess-mode-restore");
+    expect(setMode).toHaveBeenCalledWith("sess-mode-restore", "auto");
+    expect(setConfigOption).toHaveBeenCalledWith(
+      "sess-mode-restore",
+      "thought_level",
+      "high",
+    );
+
+    chat.dispose();
+  });
+
+  it("updates lastSyncedUpdatedAt from server after a local turn so next poll does not redundantly reload", async () => {
+    mocks.getRemoteControlStatus.mockResolvedValue({
+      running: true,
+      statusText: "running",
+      dashboardUrl: "https://antigravity.google.com",
+    });
+
+    let updateListener: ((event: AcpSessionUpdateEvent) => void) | undefined;
+    let serverUpdatedAt = "2026-12-27T10:00:00.000Z";
+    const closeSession = vi.fn(async () => undefined);
+    const loadSession = vi.fn(async () => {
+      updateListener?.({
+        sessionId: "sess-baseline",
+        update: { sessionUpdate: "user_message_chunk", content: "Initial" },
+      });
+      return {
+        sessionId: "sess-baseline",
+        modes: [
+          { id: "default", name: "Default" },
+          { id: "auto", name: "Auto" },
+        ],
+        currentModeId: "auto",
+        configOptions: [],
+      };
+    });
+
+    const acp = {
+      onUpdate: (cb: (event: AcpSessionUpdateEvent) => void) => {
+        updateListener = cb;
+        return () => {
+          updateListener = undefined;
+        };
+      },
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      onStatus: () => () => undefined,
+      newSession: vi.fn(),
+      closeSession,
+      loadSession,
+      listSessions: vi.fn(async () => [
+        {
+          sessionId: "sess-baseline",
+          title: "Baseline",
+          cwd: "/repo",
+          updatedAt: serverUpdatedAt,
+        },
+      ]),
+      prompt: vi.fn(async () => {
+        serverUpdatedAt = "2026-12-27T10:01:00.000Z";
+        updateListener?.({
+          sessionId: "sess-baseline",
+          update: { sessionUpdate: "agent_message_chunk", content: "Done" },
+        });
+        return { stopReason: "end_turn" };
+      }),
+      setMode: vi.fn(async () => undefined),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      setTabStatus: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => "2026-12-27T10:00:00.000Z"),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+
+    await chat.openExistingSession("sess-baseline", "Baseline", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+    loadSession.mockClear();
+    closeSession.mockClear();
+
+    // Send a local message in VS Code; server bumps updatedAt to 10:01
+    panel.emitMessage({ type: "send", text: "Hello locally", attachments: [] });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // Next remote poll sees 10:01 — already recorded as baseline, so NO close/load!
+    await (chat as unknown as { syncRemoteTabs: () => Promise<void> }).syncRemoteTabs();
+    await flushMicrotasks();
+    expect(closeSession).not.toHaveBeenCalled();
+    expect(loadSession).not.toHaveBeenCalled();
+
+    // A later message from phone bumps updatedAt to 10:02 — SHOULD trigger refresh!
+    serverUpdatedAt = "2026-12-27T10:02:00.000Z";
+    await (chat as unknown as { syncRemoteTabs: () => Promise<void> }).syncRemoteTabs();
+    await flushMicrotasks();
+    expect(closeSession).toHaveBeenCalledWith("sess-baseline");
+    expect(loadSession).toHaveBeenCalledTimes(1);
+
+    chat.dispose();
+  });
+
+  it("openPathExternally uses PowerShell Start-Process via env var on win32 and vscode.env.openExternal elsewhere", async () => {
+    const winPath = "C:\\Users\\panov\\Видео и отчёты\\test (1) & demo.mp4";
+    const execFileFn = vi.fn(
+      (
+        _file: string,
+        _args: string[],
+        _opts: { env?: NodeJS.ProcessEnv; timeout?: number; windowsHide?: boolean },
+        cb: (err: Error | null, stdout?: string, stderr?: string) => void,
+      ) => {
+        cb(null, "", "");
+      },
+    );
+
+    const winOpened = await openPathExternally(winPath, {
+      platform: "win32",
+      execFileFn,
+    });
+    expect(winOpened).toBe(true);
+    expect(execFileFn).toHaveBeenCalledTimes(1);
+    const [file, args, opts] = execFileFn.mock.calls[0];
+    expect(file).toBe("powershell.exe");
+    expect(args).toContain("Start-Process -FilePath $env:AGY_OPEN_PATH");
+    expect(opts.env?.AGY_OPEN_PATH).toBe(winPath);
+    expect(opts.windowsHide).toBe(true);
+
+    // Windows error propagation surfaces stderr cleanly
+    const failingExec = vi.fn(
+      (
+        _file: string,
+        _args: string[],
+        _opts: { env?: NodeJS.ProcessEnv; timeout?: number; windowsHide?: boolean },
+        cb: (err: Error | null, stdout?: string, stderr?: string) => void,
+      ) => {
+        cb(new Error("exit 1"), "", "No application associated\n");
+      },
+    );
+    await expect(
+      openPathExternally(winPath, { platform: "win32", execFileFn: failingExec }),
+    ).rejects.toThrow("No application associated");
+
+    // Non-Windows delegates to vscode.env.openExternal(vscode.Uri.file(...))
+    const openExternalFn = vi.fn(async (_uri: vscode.Uri) => true);
+    const macOpened = await openPathExternally("/Users/alice/demo.mp4", {
+      platform: "darwin",
+      openExternalFn,
+    });
+    expect(macOpened).toBe(true);
+    expect(openExternalFn).toHaveBeenCalledTimes(1);
+    expect(openExternalFn.mock.calls[0][0].fsPath).toBe(
+      "/Users/alice/demo.mp4",
+    );
   });
 });

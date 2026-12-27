@@ -2,6 +2,10 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.28
+- Fix `Auto` mode (and session config options) silently resetting to server default after quiet remote refresh (`session/close` + `session/load`) or ACP reconnect, and record the server's `updatedAt` after local turns so the 12s remote poll no longer triggers redundant reloads.
+- Fix Windows `Open externally` failing with `0x2` on `.mp4`, `.html`, Cyrillic, or space-containing paths by launching the native filesystem path via PowerShell `Start-Process -FilePath $env:AGY_OPEN_PATH` instead of `vscode.env.openExternal(file://...)`.
+
 ## 0.1.27
 - Focus VS Code and reveal the matching chat tab when clicking OS notifications: register a `vscode://boymep.agy-code/focus` URI handler, add protocol launch activation and verified VS Code `AppUserModelID` on Windows toasts, and use `terminal-notifier` when available on macOS.
 - Harden Remote Control & ACP reliability: stop auto-cancelling permissions/elicitations or dropping live chunks during active remote turns, call `session/close` before quiet refresh to evict stale in-memory cache, prevent `session_info_update` and clock skew from suppressing sync, preempt in-flight refresh on send, fix rapid double-send race in interrupt mode, re-probe remote status & sync hidden tabs on focus, recover stuck turns on ACP transport errors/disconnects, guard `stopRemoteControl` against stopping local servers, and add a **Restart remote server** action + split-process sync note in `/remote`.

@@ -1,31 +1,33 @@
 <script lang="ts">
-  import type {
-    ArtifactEntry,
-    Attachment,
-    AuthLoginMode,
-    AuthUiState,
-    BuiltinModalKind,
-    ChatMessage,
-    ChatState,
-    ChatToHostMessage,
-    ElicitationAction,
-    ExtensionSettingKey,
-    ExtensionSettings,
-    HostToChatMessage,
-    LoadableModalKind,
-    McpServer,
-    MessagePart,
-    ModalErrorAction,
-    NoticeAction,
-    PermissionOption,
-    PermissionRuleBucket,
-    PermissionsConfig,
-    PersistedWebviewState,
-    PluginEntry,
-    QueuedPrompt,
-    QuotaGroup,
-    RemoteControlStatus,
-    ToolDiff,
+  import { tick } from "svelte";
+  import {
+    reconcileChatState,
+    type ArtifactEntry,
+    type Attachment,
+    type AuthLoginMode,
+    type AuthUiState,
+    type BuiltinModalKind,
+    type ChatMessage,
+    type ChatState,
+    type ChatToHostMessage,
+    type ElicitationAction,
+    type ExtensionSettingKey,
+    type ExtensionSettings,
+    type HostToChatMessage,
+    type LoadableModalKind,
+    type McpServer,
+    type MessagePart,
+    type ModalErrorAction,
+    type NoticeAction,
+    type PermissionOption,
+    type PermissionRuleBucket,
+    type PermissionsConfig,
+    type PersistedWebviewState,
+    type PluginEntry,
+    type QueuedPrompt,
+    type QuotaGroup,
+    type RemoteControlStatus,
+    type ToolDiff,
   } from "../../../src/types";
   import { getVsCodeApi } from "../vscode";
   import { imageToPngDataUrl } from "./clipboard";
@@ -42,6 +44,7 @@
     shouldClearDropOnPointerMove,
   } from "./drop";
   import ElicitationCard from "./ElicitationCard.svelte";
+  import { extractMessageImageRefs } from "./markdown";
   import Message from "./Message.svelte";
   import Modal from "./Modal.svelte";
 
@@ -126,6 +129,9 @@
     draggingFiles = false;
   }
   let userScrolledUp = $state(false);
+  let loadingOlder = $state(false);
+  let hasScrolledAwayFromTop = false;
+  let olderRequestSessionId: string | null = null;
   let streamEl = $state<HTMLElement | null>(null);
   let activeModal = $state<BuiltinModalKind | null>(null);
   let modalLoading = $state(false);
@@ -162,6 +168,109 @@
   let imageCopiedTimer: number | null = null;
   let clientSeq = 0;
   const revealLabel = $derived(chat.revealLabel ?? "Reveal in folder");
+  const remainingOlderCount = $derived(
+    Math.max(
+      0,
+      (chat.totalMessages ?? chat.messages.length) - chat.messages.length,
+    ),
+  );
+
+  interface PendingDelta {
+    kind: "text" | "thought";
+    messageId: string;
+    delta: string;
+  }
+
+  let pendingDeltas: PendingDelta[] = [];
+  let deltaRafId: number | null = null;
+  let scrollRafId: number | null = null;
+
+  function clearPendingDeltas(): void {
+    if (deltaRafId !== null) {
+      cancelAnimationFrame(deltaRafId);
+      deltaRafId = null;
+    }
+    pendingDeltas = [];
+  }
+
+  function flushPendingDeltas(): void {
+    if (deltaRafId !== null) {
+      cancelAnimationFrame(deltaRafId);
+      deltaRafId = null;
+    }
+    if (pendingDeltas.length === 0) {
+      return;
+    }
+    const batch = pendingDeltas;
+    pendingDeltas = [];
+    for (const entry of batch) {
+      const target = ensureAssistantMessage(entry.messageId);
+      if (entry.kind === "text") {
+        appendPartText(target, "text", entry.delta);
+        target.text += entry.delta;
+      } else {
+        appendPartText(target, "thought", entry.delta);
+        target.thoughts = (target.thoughts ?? "") + entry.delta;
+      }
+      target.streaming = true;
+    }
+    chat.running = true;
+  }
+
+  function enqueueDelta(
+    kind: "text" | "thought",
+    messageId: string,
+    delta: string,
+  ): void {
+    if (!delta) {
+      return;
+    }
+    const last = pendingDeltas[pendingDeltas.length - 1];
+    if (last && last.kind === kind && last.messageId === messageId) {
+      last.delta += delta;
+    } else {
+      pendingDeltas.push({ kind, messageId, delta });
+    }
+    if (deltaRafId === null) {
+      deltaRafId = requestAnimationFrame(() => {
+        deltaRafId = null;
+        flushPendingDeltas();
+      });
+    }
+  }
+
+  function collectMountedImageSrcs(): Set<string> {
+    const active = new Set<string>();
+    for (const msg of chat.messages) {
+      if (msg.role !== "assistant") {
+        continue;
+      }
+      let refs;
+      if (msg.parts && msg.parts.length > 0) {
+        const texts: string[] = [];
+        for (const p of msg.parts) {
+          if (p.type === "text" && p.text) {
+            texts.push(p.text);
+          }
+        }
+        refs = extractMessageImageRefs(texts);
+      } else if (msg.text) {
+        refs = extractMessageImageRefs([msg.text]);
+      } else {
+        continue;
+      }
+      for (const src of refs.embedded) {
+        active.add(src);
+      }
+      for (const src of refs.linked) {
+        active.add(src);
+      }
+    }
+    if (previewImage?.localSrc) {
+      active.add(previewImage.localSrc);
+    }
+    return active;
+  }
 
   function nextClientId(): string {
     clientSeq += 1;
@@ -247,40 +356,85 @@
     }
     switch (msg.type) {
       case "init":
-      case "state":
+      case "state": {
+        const isSessionChange = msg.state.sessionId !== chat.sessionId;
         if (msg.type === "init") {
+          clearPendingDeltas();
+          loadingOlder = false;
+          olderRequestSessionId = null;
+          hasScrolledAwayFromTop = false;
           imageCacheEpoch += 1;
           resolvedImages = {};
           inFlightImages.clear();
           pendingRevalidate.clear();
-          if (msg.state.sessionId !== chat.sessionId) {
+          if (isSessionChange) {
+            userScrolledUp = false;
             fileBanner = null;
             contextMenu = null;
             pendingPaste = null;
             artifactsData = null;
           }
+        } else {
+          flushPendingDeltas();
+          if (isSessionChange) {
+            loadingOlder = false;
+            olderRequestSessionId = null;
+            userScrolledUp = false;
+            hasScrolledAwayFromTop = false;
+          }
         }
-        chat = msg.state;
+        reconcileChatState(chat, msg.state);
         initialized = true;
         errorBanner = msg.state.error ?? null;
         break;
+      }
+      case "olderMessages": {
+        flushPendingDeltas();
+        if (olderRequestSessionId && olderRequestSessionId !== chat.sessionId) {
+          loadingOlder = false;
+          olderRequestSessionId = null;
+          break;
+        }
+        olderRequestSessionId = null;
+        const container = streamEl;
+        const prevScrollHeight = container?.scrollHeight ?? 0;
+        const prevScrollTop = container?.scrollTop ?? 0;
+
+        const existingIds = new Set(chat.messages.map((m) => m.id));
+        const uniqueOlder = msg.messages.filter((m) => !existingIds.has(m.id));
+        userScrolledUp = true;
+        cancelScheduledScroll();
+        if (uniqueOlder.length > 0) {
+          chat.messages = [...uniqueOlder, ...chat.messages];
+        }
+        chat.hasOlderMessages = msg.hasOlderMessages;
+        chat.totalMessages = msg.totalMessages;
+        loadingOlder = false;
+
+        if (container && uniqueOlder.length > 0) {
+          void tick().then(() => {
+            if (streamEl !== container) {
+              return;
+            }
+            const delta = container.scrollHeight - prevScrollHeight;
+            container.scrollTop = Math.max(0, prevScrollTop + delta);
+            if (container.scrollTop > 0) {
+              hasScrolledAwayFromTop = true;
+            }
+          });
+        }
+        break;
+      }
       case "streamDelta": {
-        const target = ensureAssistantMessage(msg.messageId);
-        appendPartText(target, "text", msg.delta);
-        target.text += msg.delta;
-        target.streaming = true;
-        chat.running = true;
+        enqueueDelta("text", msg.messageId, msg.delta);
         break;
       }
       case "thoughtDelta": {
-        const target = ensureAssistantMessage(msg.messageId);
-        appendPartText(target, "thought", msg.delta);
-        target.thoughts = (target.thoughts ?? "") + msg.delta;
-        target.streaming = true;
-        chat.running = true;
+        enqueueDelta("thought", msg.messageId, msg.delta);
         break;
       }
       case "toolUpdate": {
+        flushPendingDeltas();
         const target = ensureAssistantMessage(msg.messageId);
         appendPartTool(target, msg.tool.id);
         const tools = target.tools ? [...target.tools] : [];
@@ -349,20 +503,25 @@
           canReveal: msg.canReveal,
         };
         break;
-      case "turnDone":
+      case "turnDone": {
+        flushPendingDeltas();
         chat.running = false;
         for (const m of chat.messages) {
           if (m.streaming) {
             m.streaming = false;
           }
         }
+        const mountedSrcs = collectMountedImageSrcs();
         for (const src of new Set([
           ...Object.keys(resolvedImages),
           ...inFlightImages,
         ])) {
-          handleResolveImage(src, true);
+          if (mountedSrcs.has(src)) {
+            handleResolveImage(src, true);
+          }
         }
         break;
+      }
       case "modalData": {
         const data = msg.data;
         switch (data.kind) {
@@ -455,7 +614,11 @@
   $effect(() => {
     window.addEventListener("message", handleHostMessage);
     vscode.postMessage({ type: "ready" });
-    return () => window.removeEventListener("message", handleHostMessage);
+    return () => {
+      window.removeEventListener("message", handleHostMessage);
+      clearPendingDeltas();
+      cancelScheduledScroll();
+    };
   });
 
   $effect(() => {
@@ -671,11 +834,33 @@
     };
   });
 
-  function scrollToBottom(): void {
+  function cancelScheduledScroll(): void {
+    if (scrollRafId !== null) {
+      cancelAnimationFrame(scrollRafId);
+      scrollRafId = null;
+    }
+  }
+
+  function scrollToBottomNow(): void {
     if (!streamEl) {
       return;
     }
     streamEl.scrollTop = streamEl.scrollHeight;
+    if (streamEl.scrollTop > 0) {
+      hasScrolledAwayFromTop = true;
+    }
+  }
+
+  function scheduleScrollToBottom(): void {
+    if (scrollRafId !== null) {
+      return;
+    }
+    scrollRafId = requestAnimationFrame(() => {
+      scrollRafId = null;
+      if (!userScrolledUp) {
+        scrollToBottomNow();
+      }
+    });
   }
 
   const scrollTrigger = $derived.by(() => {
@@ -696,9 +881,22 @@
   $effect(() => {
     scrollTrigger;
     if (!userScrolledUp) {
-      queueMicrotask(scrollToBottom);
+      scheduleScrollToBottom();
     }
   });
+
+  function requestOlderMessages(): void {
+    if (!chat.hasOlderMessages || loadingOlder) {
+      return;
+    }
+    loadingOlder = true;
+    olderRequestSessionId = chat.sessionId;
+    vscode.postMessage({
+      type: "loadOlderMessages",
+      beforeId: chat.messages[0]?.id,
+      limit: 40,
+    });
+  }
 
   function handleScroll(): void {
     if (!streamEl) {
@@ -707,9 +905,22 @@
     const distance =
       streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight;
     userScrolledUp = distance > 40;
+    if (streamEl.scrollTop > 120) {
+      hasScrolledAwayFromTop = true;
+    }
+    if (
+      streamEl.scrollTop <= 120 &&
+      hasScrolledAwayFromTop &&
+      userScrolledUp &&
+      chat.hasOlderMessages &&
+      !loadingOlder
+    ) {
+      requestOlderMessages();
+    }
   }
 
   function handleSend(text: string): void {
+    flushPendingDeltas();
     const sentAttachments = [...attachments];
     const sentSelection = chat.selection;
     const clientId = nextClientId();
@@ -1238,6 +1449,12 @@
     vscode.postMessage({ type: "startRemote", name, sessionOnly });
   }
 
+  function handleRestartRemote(): void {
+    modalLoading = true;
+    clearModalError();
+    vscode.postMessage({ type: "restartRemote" });
+  }
+
   function handleStopRemote(): void {
     modalLoading = true;
     clearModalError();
@@ -1412,6 +1629,26 @@
     <div class="stream-wrap">
       <main class="stream" bind:this={streamEl} onscroll={handleScroll}>
         <div class="stream-inner">
+          {#if chat.hasOlderMessages}
+            <div class="older-messages-bar">
+              <button
+                type="button"
+                class="older-messages-btn"
+                disabled={loadingOlder}
+                aria-busy={loadingOlder}
+                onclick={requestOlderMessages}
+              >
+                {#if loadingOlder}
+                  <span class="loading-spinner" aria-hidden="true"></span>
+                  <span>Loading earlier messages...</span>
+                {:else if remainingOlderCount > 0}
+                  <span>Show earlier messages ({remainingOlderCount})</span>
+                {:else}
+                  <span>Show earlier messages</span>
+                {/if}
+              </button>
+            </div>
+          {/if}
           {#each chat.messages as msg (msg.id)}
             <Message
               message={msg}
@@ -1438,7 +1675,8 @@
           aria-label="Scroll to bottom"
           onclick={() => {
             userScrolledUp = false;
-            scrollToBottom();
+            cancelScheduledScroll();
+            scrollToBottomNow();
           }}
         >
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
@@ -1758,6 +1996,7 @@
       onReloadWindow={handleReloadWindow}
       onRestartServer={handleRestartServer}
       onStartRemote={handleStartRemote}
+      onRestartRemote={handleRestartRemote}
       onStopRemote={handleStopRemote}
       onOpenUrl={handleOpenUrl}
       onCopy={handleCopy}
@@ -2273,6 +2512,39 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+
+  .older-messages-bar {
+    display: flex;
+    justify-content: center;
+    padding: 2px 0 4px;
+  }
+
+  .older-messages-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--agy-border);
+    background: var(--agy-surface, var(--agy-surface-1));
+    color: var(--agy-fg-muted);
+    font-size: 12px;
+    line-height: 1.3;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .older-messages-btn:hover:not(:disabled) {
+    background: var(--agy-surface-2);
+    border-color: var(--agy-border-strong);
+    color: var(--agy-fg);
+  }
+
+  .older-messages-btn:disabled {
+    cursor: default;
+    opacity: 0.75;
   }
 
   .scroll-bottom {

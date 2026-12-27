@@ -1,4 +1,7 @@
 import { EventEmitter } from "node:events";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const spawnMock = vi.hoisted(() => vi.fn());
@@ -10,9 +13,168 @@ vi.mock("node:child_process", () => ({
 import {
   MAX_NOTIFY_BODY_LENGTH,
   MAX_NOTIFY_TITLE_LENGTH,
+  WINDOWS_FALLBACK_AUMID,
+  buildNotificationUri,
   buildNotifyCommand,
+  clearNotificationCaches,
+  findTerminalNotifier,
+  readEditorNotificationMeta,
   sendNativeNotification,
 } from "../notify";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-notify-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  clearNotificationCaches();
+  vi.unstubAllEnvs();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("buildNotificationUri", () => {
+  it("builds a focus URI without session query when sessionId is omitted or blank", () => {
+    expect(buildNotificationUri("vscode", "boymep.agy-code")).toBe(
+      "vscode://boymep.agy-code/focus",
+    );
+    expect(buildNotificationUri("vscode", "boymep.agy-code", undefined)).toBe(
+      "vscode://boymep.agy-code/focus",
+    );
+    expect(buildNotificationUri("vscode", "boymep.agy-code", "")).toBe(
+      "vscode://boymep.agy-code/focus",
+    );
+    expect(buildNotificationUri("vscode", "boymep.agy-code", "   ")).toBe(
+      "vscode://boymep.agy-code/focus",
+    );
+  });
+
+  it("appends URL-encoded session query parameter and supports custom URI schemes", () => {
+    expect(buildNotificationUri("vscode", "boymep.agy-code", "sess-42")).toBe(
+      "vscode://boymep.agy-code/focus?session=sess-42",
+    );
+    expect(
+      buildNotificationUri(
+        "vscode-insiders",
+        "boymep.agy-code",
+        "a/b?c=1&d=2 #3",
+      ),
+    ).toBe(
+      "vscode-insiders://boymep.agy-code/focus?session=a%2Fb%3Fc%3D1%26d%3D2%20%233",
+    );
+    expect(buildNotificationUri(" cursor ", " boymep.agy-code ", "сессия 1")).toBe(
+      "cursor://boymep.agy-code/focus?session=%D1%81%D0%B5%D1%81%D1%81%D0%B8%D1%8F%201",
+    );
+  });
+});
+
+describe("readEditorNotificationMeta", () => {
+  it("returns an empty object when appRoot is missing or empty", () => {
+    expect(readEditorNotificationMeta()).toEqual({});
+    expect(readEditorNotificationMeta("")).toEqual({});
+    expect(readEditorNotificationMeta("   ")).toEqual({});
+  });
+
+  it("reads win32AppUserModelId and darwinBundleIdentifier from product.json and caches per appRoot", () => {
+    const dir = makeTempDir();
+    const productPath = path.join(dir, "product.json");
+    fs.writeFileSync(
+      productPath,
+      JSON.stringify({
+        win32AppUserModelId: "Microsoft.VisualStudioCode",
+        darwinBundleIdentifier: "com.microsoft.VSCode",
+      }),
+      "utf8",
+    );
+
+    const first = readEditorNotificationMeta(dir);
+    expect(first).toEqual({
+      win32AppUserModelId: "Microsoft.VisualStudioCode",
+      darwinBundleId: "com.microsoft.VSCode",
+    });
+
+    // Mutating returned object does not mutate cache, and cache avoids re-reading disk.
+    first.win32AppUserModelId = "Mutated";
+    fs.rmSync(productPath);
+    const second = readEditorNotificationMeta(dir);
+    expect(second).toEqual({
+      win32AppUserModelId: "Microsoft.VisualStudioCode",
+      darwinBundleId: "com.microsoft.VSCode",
+    });
+
+    clearNotificationCaches();
+    expect(readEditorNotificationMeta(dir)).toEqual({});
+  });
+
+  it("returns an empty object safely on missing files, malformed JSON, or non-string fields", () => {
+    const missingDir = path.join(makeTempDir(), "does-not-exist");
+    expect(readEditorNotificationMeta(missingDir)).toEqual({});
+
+    const badJsonDir = makeTempDir();
+    fs.writeFileSync(path.join(badJsonDir, "product.json"), "{not-json", "utf8");
+    expect(readEditorNotificationMeta(badJsonDir)).toEqual({});
+
+    const nonObjectDir = makeTempDir();
+    fs.writeFileSync(path.join(nonObjectDir, "product.json"), "[]", "utf8");
+    expect(readEditorNotificationMeta(nonObjectDir)).toEqual({});
+
+    const emptyFieldsDir = makeTempDir();
+    fs.writeFileSync(
+      path.join(emptyFieldsDir, "product.json"),
+      JSON.stringify({
+        win32AppUserModelId: "   ",
+        darwinBundleIdentifier: 123,
+      }),
+      "utf8",
+    );
+    expect(readEditorNotificationMeta(emptyFieldsDir)).toEqual({});
+  });
+});
+
+describe("findTerminalNotifier", () => {
+  it("returns null when PATH is empty or binary is absent", () => {
+    expect(findTerminalNotifier({})).toBeNull();
+    expect(findTerminalNotifier({ PATH: "" })).toBeNull();
+    expect(
+      findTerminalNotifier({ PATH: makeTempDir() }),
+    ).toBeNull();
+  });
+
+  it("locates an executable terminal-notifier on PATH and skips directories", () => {
+    const dirWithSubdir = makeTempDir();
+    fs.mkdirSync(path.join(dirWithSubdir, "terminal-notifier"));
+
+    const binDir = makeTempDir();
+    const binPath = path.join(binDir, "terminal-notifier");
+    fs.writeFileSync(binPath, "#!/bin/sh\n", "utf8");
+    try {
+      fs.chmodSync(binPath, 0o755);
+    } catch {}
+
+    const found = findTerminalNotifier({
+      PATH: [dirWithSubdir, binDir].join(path.delimiter),
+    });
+    expect(found).toBe(binPath);
+  });
+
+  it("supports an injectable executable check for unit testing", () => {
+    const envPath = ["/usr/bin", "/opt/homebrew/bin"].join(path.delimiter);
+    const expected = path.join("/opt/homebrew/bin", "terminal-notifier");
+    const found = findTerminalNotifier(
+      { PATH: envPath },
+      (candidate) => candidate === expected,
+    );
+    expect(found).toBe(expected);
+  });
+});
 
 describe("buildNotifyCommand", () => {
   it("builds a silent osascript command passing UTF-8 title and body via positional argv on darwin", () => {
@@ -54,12 +216,85 @@ describe("buildNotifyCommand", () => {
     ]);
   });
 
-  it("builds a silent WinRT Toast PowerShell command reading string-cast env vars on win32", () => {
+  it("uses terminal-notifier with -open when launchUri is provided on darwin", () => {
+    const spec = buildNotifyCommand(
+      "Agy Code — Done",
+      "Build finished",
+      "darwin",
+      { PATH: "/opt/homebrew/bin" },
+      {
+        terminalNotifierPath: "/opt/homebrew/bin/terminal-notifier",
+        launchUri: "vscode://boymep.agy-code/focus?session=abc",
+        darwinBundleId: "com.microsoft.VSCode",
+      },
+    );
+
+    expect(spec).not.toBeNull();
+    expect(spec!.command).toBe("/opt/homebrew/bin/terminal-notifier");
+    expect(spec!.args).toEqual([
+      "-title",
+      "Agy Code — Done",
+      "-message",
+      "Build finished",
+      "-open",
+      "vscode://boymep.agy-code/focus?session=abc",
+    ]);
+    expect(spec!.args).not.toContain("-activate");
+    expect(spec!.args).not.toContain("-sound");
+  });
+
+  it("uses terminal-notifier with -activate when darwinBundleId is provided without launchUri on darwin", () => {
+    const spec = buildNotifyCommand(
+      "Agy Code — Done",
+      "Build finished",
+      "darwin",
+      {},
+      {
+        terminalNotifierPath: "/usr/local/bin/terminal-notifier",
+        darwinBundleId: "com.microsoft.VSCode",
+      },
+    );
+
+    expect(spec).not.toBeNull();
+    expect(spec!.command).toBe("/usr/local/bin/terminal-notifier");
+    expect(spec!.args).toEqual([
+      "-title",
+      "Agy Code — Done",
+      "-message",
+      "Build finished",
+      "-activate",
+      "com.microsoft.VSCode",
+    ]);
+    expect(spec!.args).not.toContain("-open");
+  });
+
+  it("falls back to osascript on darwin when terminalNotifierPath is null", () => {
+    const spec = buildNotifyCommand(
+      "Agy Code — Done",
+      "Build finished",
+      "darwin",
+      {},
+      {
+        terminalNotifierPath: null,
+        launchUri: "vscode://boymep.agy-code/focus",
+        darwinBundleId: "com.microsoft.VSCode",
+      },
+    );
+
+    expect(spec).not.toBeNull();
+    expect(spec!.command).toBe("osascript");
+  });
+
+  it("builds a silent WinRT Toast PowerShell command with protocol launch attributes and AUMID fallback on win32", () => {
     const spec = buildNotifyCommand(
       "Agy Code — Approval needed",
       "Run npm test",
       "win32",
-      { PATH: "C:\\Windows\\System32" },
+      {
+        PATH: "C:\\Windows\\System32",
+        AGY_NOTIFY_LAUNCH: "stale://should-be-cleared",
+        AGY_NOTIFY_AUMID: "Stale.Aumid",
+      },
     );
 
     expect(spec).not.toBeNull();
@@ -70,6 +305,8 @@ describe("buildNotifyCommand", () => {
       "-Command",
     ]);
     const script = spec!.args[3];
+    // No unescaped double quotes inside -Command script (PowerShell CLI strips them).
+    expect(script).not.toContain('"');
     expect(script).toContain("ToastNotificationManager");
     expect(script).toContain("ToastText02");
     expect(script).toContain(
@@ -78,15 +315,51 @@ describe("buildNotifyCommand", () => {
     expect(script).toContain(
       "$xml.CreateTextNode([string]$env:AGY_NOTIFY_BODY)",
     );
+    expect(script).toContain("if ($env:AGY_NOTIFY_LAUNCH)");
+    expect(script).toContain(
+      "$xml.DocumentElement.SetAttribute('activationType', 'protocol')",
+    );
+    expect(script).toContain(
+      "$xml.DocumentElement.SetAttribute('launch', [string]$env:AGY_NOTIFY_LAUNCH)",
+    );
     expect(script).toContain("CreateElement('audio')");
     expect(script).toContain("SetAttribute('silent', 'true')");
     expect(script).toContain("$xml.DocumentElement.AppendChild($audio)");
+    expect(script).toContain(`$fallbackAumid = '${WINDOWS_FALLBACK_AUMID}'`);
+    expect(script).toContain("if ($env:AGY_NOTIFY_AUMID)");
+    expect(script).toContain("HKCU:\\Software\\Classes\\AppUserModelId\\");
+    expect(script).toContain("HKLM:\\Software\\Classes\\AppUserModelId\\");
+    expect(script).toContain("Get-StartApps");
+    expect(script).toContain("CreateToastNotifier($aumid).Show($toast)");
     expect(script).toContain(
-      "CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)",
+      "CreateToastNotifier($fallbackAumid).Show($toast)",
     );
     expect(spec!.env.PATH).toBe("C:\\Windows\\System32");
     expect(spec!.env.AGY_NOTIFY_TITLE).toBe("Agy Code — Approval needed");
     expect(spec!.env.AGY_NOTIFY_BODY).toBe("Run npm test");
+    expect(spec!.env.AGY_NOTIFY_LAUNCH).toBeUndefined();
+    expect(spec!.env.AGY_NOTIFY_AUMID).toBeUndefined();
+  });
+
+  it("passes AGY_NOTIFY_LAUNCH and AGY_NOTIFY_AUMID via env vars on win32", () => {
+    const spec = buildNotifyCommand(
+      "Agy Code — Done",
+      "Task finished",
+      "win32",
+      { PATH: "C:\\Windows\\System32" },
+      {
+        launchUri: "vscode://boymep.agy-code/focus?session=s1\r\n",
+        appUserModelId: "Microsoft.VisualStudioCode\n",
+      },
+    );
+
+    expect(spec).not.toBeNull();
+    expect(spec!.env.AGY_NOTIFY_LAUNCH).toBe(
+      "vscode://boymep.agy-code/focus?session=s1",
+    );
+    expect(spec!.env.AGY_NOTIFY_AUMID).toBe("Microsoft.VisualStudioCode");
+    expect(spec!.args[3]).not.toContain("Microsoft.VisualStudioCode");
+    expect(spec!.args[3]).not.toContain("vscode://boymep.agy-code");
   });
 
   it("returns null on unsupported platforms", () => {
@@ -118,7 +391,7 @@ describe("buildNotifyCommand", () => {
     expect(win!.env.AGY_NOTIFY_BODY).toBe(darwinBody);
   });
 
-  it("never interpolates untrusted text into script code", () => {
+  it("never interpolates untrusted text or options into script code", () => {
     const payload = `"; do shell script "rm -rf /"; <text>$(calc)</text> '`;
 
     const darwin = buildNotifyCommand(payload, payload, "darwin", {});
@@ -131,12 +404,19 @@ describe("buildNotifyCommand", () => {
       payload,
     ]);
 
-    const win = buildNotifyCommand(payload, payload, "win32", {});
+    const win = buildNotifyCommand(payload, payload, "win32", {}, {
+      launchUri: `vscode://boymep.agy-code/focus?x=${payload}`,
+      appUserModelId: payload,
+    });
     expect(win).not.toBeNull();
     expect(win!.args.join(" ")).not.toContain("rm -rf");
     expect(win!.args.join(" ")).not.toContain("$(calc)");
     expect(win!.env.AGY_NOTIFY_TITLE).toBe(payload);
     expect(win!.env.AGY_NOTIFY_BODY).toBe(payload);
+    expect(win!.env.AGY_NOTIFY_LAUNCH).toBe(
+      `vscode://boymep.agy-code/focus?x=${payload}`,
+    );
+    expect(win!.env.AGY_NOTIFY_AUMID).toBe(payload);
   });
 });
 
@@ -150,6 +430,7 @@ describe("sendNativeNotification", () => {
   it("spawns fire-and-forget process with windowsHide and stdio ignore and clears timeout on exit", () => {
     vi.useFakeTimers();
     vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    vi.stubEnv("PATH", "");
 
     const child = Object.assign(new EventEmitter(), {
       kill: vi.fn(),
@@ -170,10 +451,79 @@ describe("sendNativeNotification", () => {
     expect(child.kill).not.toHaveBeenCalled();
   });
 
+  it("auto-detects terminal-notifier on PATH once on darwin and caches the result", () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const binDir = makeTempDir();
+    const binPath = path.join(binDir, "terminal-notifier");
+    fs.writeFileSync(binPath, "#!/bin/sh\n", "utf8");
+    try {
+      fs.chmodSync(binPath, 0o755);
+    } catch {}
+    vi.stubEnv("PATH", binDir);
+
+    const firstChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    const secondChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    spawnMock.mockReturnValueOnce(firstChild).mockReturnValueOnce(secondChild);
+
+    sendNativeNotification("Agy Code — Done", "First", {
+      launchUri: "vscode://boymep.agy-code/focus?session=s1",
+    });
+
+    // Removing the binary does not affect the second call because PATH lookup is cached.
+    fs.rmSync(binPath);
+    sendNativeNotification("Agy Code — Done", "Second", {
+      darwinBundleId: "com.microsoft.VSCode",
+    });
+
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(spawnMock.mock.calls[0][0]).toBe(binPath);
+    expect(spawnMock.mock.calls[0][1]).toEqual([
+      "-title",
+      "Agy Code — Done",
+      "-message",
+      "First",
+      "-open",
+      "vscode://boymep.agy-code/focus?session=s1",
+    ]);
+    expect(spawnMock.mock.calls[1][0]).toBe(binPath);
+    expect(spawnMock.mock.calls[1][1]).toEqual([
+      "-title",
+      "Agy Code — Done",
+      "-message",
+      "Second",
+      "-activate",
+      "com.microsoft.VSCode",
+    ]);
+
+    firstChild.emit("exit", 0, null);
+    secondChild.emit("exit", 0, null);
+  });
+
+  it("forwards launchUri and appUserModelId env vars on win32", () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    const winChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    spawnMock.mockReturnValueOnce(winChild);
+
+    sendNativeNotification("Agy Code — Done", "Finished", {
+      launchUri: "vscode://boymep.agy-code/focus?session=abc",
+      appUserModelId: "Microsoft.VisualStudioCode",
+    });
+
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    const [command, , opts] = spawnMock.mock.calls[0];
+    expect(command).toBe("powershell.exe");
+    expect(opts.env.AGY_NOTIFY_LAUNCH).toBe(
+      "vscode://boymep.agy-code/focus?session=abc",
+    );
+    expect(opts.env.AGY_NOTIFY_AUMID).toBe("Microsoft.VisualStudioCode");
+    winChild.emit("exit", 0, null);
+  });
+
   it("uses a 5s timeout on darwin and a 15s timeout on win32, and swallows spawn errors", () => {
     vi.useFakeTimers();
 
     vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    vi.stubEnv("PATH", "");
     const macChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
     spawnMock.mockReturnValueOnce(macChild);
     sendNativeNotification("Agy Code — Error", "Mac timeout");

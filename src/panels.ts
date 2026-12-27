@@ -333,6 +333,16 @@ async function runAgy(
     if (stderr) {
       throw new Error(stderr);
     }
+    const stdout =
+      err &&
+      typeof err === "object" &&
+      "stdout" in err &&
+      typeof err.stdout === "string"
+        ? err.stdout.trim()
+        : "";
+    if (stdout) {
+      throw new Error(stdout);
+    }
     throw new Error(formatSpawnError(err, binaryPath));
   }
 }
@@ -459,12 +469,14 @@ const NEGATIVE_STATUS_RE =
 const POSITIVE_STATUS_RE =
   /\b(running|active|started|online|connected|live)\b|выполняется|работает|wird ausgeführt|en cours|en ejecución|正在运行|実行中/i;
 const PID_VALUE_RE = /^\s*(?:daemon\s+)?pid\s*[:=]\s*([1-9]\d*)\b/im;
-const REMOTE_MODE_RE = /^\s*mode\s*[:=]\s*remote-control\b/im;
+const REMOTE_MODE_RE = /^\s*mode\s*[:=]\s*remote-control(?:\s|$)/im;
 const DAEMON_STARTED_RE = /\bremote-control daemon started\b/i;
 const ACTIVE_COUNT_RE = /^\s*active count\s*=\s*[1-9]\d*\b/im;
 const ZERO_ACTIVE_COUNT_RE = /^\s*active count\s*=\s*0\b/im;
 const INSTANCE_NAME_RE = /^\s*instance name\s*[:=]\s*(.+)$/im;
 const TRAILING_URL_HINT_RE = /\s*\((?:find it at\s+)?https?:\/\/[^)]+\)\s*$/i;
+const RESTART_REFUSED_RE =
+  /(?:active turns?|cannot restart|refus(?:ed|ing)|--force)/i;
 const START_RETRY_DELAYS_MS = [700, 1200, 1800, 2500] as const;
 
 function wait(ms: number): Promise<void> {
@@ -613,21 +625,47 @@ async function runRemoteAgy(
   }
 }
 
+interface RemoteControlStatusCheck {
+  status: RemoteControlStatus;
+  serverRemoteRunning: boolean;
+  checkedServerStatus: boolean;
+}
+
+async function readRemoteControlStatus(
+  output?: vscode.OutputChannel,
+  fallbackUrl?: string,
+): Promise<RemoteControlStatusCheck> {
+  const stdout = await runRemoteAgy(["status"], output);
+  const parsed = parseRemoteControlOutput(stdout, fallbackUrl);
+  if (parsed.running) {
+    return {
+      status: parsed,
+      serverRemoteRunning: false,
+      checkedServerStatus: false,
+    };
+  }
+  try {
+    const serverStdout = await runAgy(["server", "status"], output);
+    const server = parseServerRemoteStatus(serverStdout);
+    return {
+      status: mergeServerRemoteStatus(parsed, serverStdout),
+      serverRemoteRunning: server.running,
+      checkedServerStatus: true,
+    };
+  } catch {
+    return {
+      status: parsed,
+      serverRemoteRunning: false,
+      checkedServerStatus: true,
+    };
+  }
+}
+
 export async function getRemoteControlStatus(
   output?: vscode.OutputChannel,
   fallbackUrl?: string,
 ): Promise<RemoteControlStatus> {
-  const stdout = await runRemoteAgy(["status"], output);
-  const parsed = parseRemoteControlOutput(stdout, fallbackUrl);
-  if (parsed.running) {
-    return parsed;
-  }
-  try {
-    const serverStdout = await runAgy(["server", "status"], output);
-    return mergeServerRemoteStatus(parsed, serverStdout);
-  } catch {
-    return parsed;
-  }
+  return (await readRemoteControlStatus(output, fallbackUrl)).status;
 }
 
 export async function startRemoteControl(
@@ -670,12 +708,102 @@ export async function stopRemoteControl(
   output?: vscode.OutputChannel,
 ): Promise<RemoteControlStatus> {
   await runRemoteAgy(["stop"], output);
-  let status = await getRemoteControlStatus(output);
-  if (status.running) {
+  let check = await readRemoteControlStatus(output);
+  if (check.status.running) {
+    let shouldStopServer = check.serverRemoteRunning;
+    if (!check.checkedServerStatus) {
+      try {
+        const serverStdout = await runAgy(["server", "status"], output);
+        shouldStopServer = parseServerRemoteStatus(serverStdout).running;
+      } catch {
+        shouldStopServer = false;
+      }
+    }
+    if (shouldStopServer) {
+      try {
+        await runAgy(["server", "stop"], output);
+      } catch {}
+      check = await readRemoteControlStatus(output);
+    }
+  }
+  return check.status;
+}
+
+export async function restartRemoteControl(
+  output?: vscode.OutputChannel,
+): Promise<RemoteControlStatus> {
+  let serverStdout = "";
+  try {
+    serverStdout = await runAgy(["server", "status"], output);
+  } catch {
+    serverStdout = "";
+  }
+
+  const server = parseServerRemoteStatus(serverStdout);
+  const readCurrentStatus = async (
+    fallbackUrl?: string,
+  ): Promise<RemoteControlStatus> => {
     try {
-      await runAgy(["server", "stop"], output);
-    } catch {}
-    status = await getRemoteControlStatus(output);
+      return await getRemoteControlStatus(output, fallbackUrl);
+    } catch {
+      return {
+        running: server.running,
+        statusText: server.statusText ?? "not running",
+        dashboardUrl: fallbackUrl ?? REMOTE_DASHBOARD_URL,
+        ...(server.rawOutput ? { rawOutput: server.rawOutput } : {}),
+      };
+    }
+  };
+
+  if (!server.running) {
+    const status = await readCurrentStatus();
+    return {
+      ...status,
+      error: "Remote Control server is not running in remote-control mode.",
+    };
+  }
+
+  let restartStdout = "";
+  try {
+    restartStdout = (await runAgy(["server", "restart"], output)).trim();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const status = await readCurrentStatus();
+    return {
+      ...status,
+      error: message,
+    };
+  }
+
+  if (restartStdout && RESTART_REFUSED_RE.test(restartStdout)) {
+    const status = await readCurrentStatus();
+    return {
+      ...status,
+      error: restartStdout,
+    };
+  }
+
+  const restartUrl = extractHttpsUrl(restartStdout);
+  let status = await getRemoteControlStatus(output, restartUrl);
+  for (const delayMs of START_RETRY_DELAYS_MS) {
+    if (status.running) {
+      break;
+    }
+    await wait(delayMs);
+    status = await getRemoteControlStatus(output, restartUrl);
+  }
+  if (!status.running) {
+    return {
+      ...status,
+      ...(restartStdout
+        ? {
+            rawOutput: [restartStdout, status.rawOutput]
+              .filter(Boolean)
+              .join("\n\n"),
+          }
+        : {}),
+      error: "Remote Control server did not come back up after restart.",
+    };
   }
   return status;
 }

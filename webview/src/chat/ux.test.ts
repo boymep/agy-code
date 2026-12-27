@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  areMessagesEquivalent,
+  reconcileChatState,
+  reconcileMessages,
+  type ChatMessage,
+  type ChatState,
+} from "../../../src/types";
+import {
   extractDroppedUris,
   hasDraggedFiles,
   nextDragDepthOnEnter,
@@ -427,5 +434,178 @@ describe("handleListTab", () => {
     expect(handleListTab("2026. Year", 10, 10)).toBeNull();
     expect(handleListTab("- Item", 2, 5)).toBeNull();
     expect(handleListTab("1. Item", 0, 3)).toBeNull();
+  });
+});
+
+describe("chat state reconciliation", () => {
+  function makeMsg(overrides: Partial<ChatMessage> & { id: string }): ChatMessage {
+    return {
+      role: "assistant",
+      text: "Hello",
+      timestamp: 1000,
+      ...overrides,
+    };
+  }
+
+  function makeState(
+    sessionId: string,
+    messages: ChatMessage[],
+    overrides: Partial<ChatState> = {},
+  ): ChatState {
+    return {
+      sessionId,
+      title: "Test",
+      cwd: "/repo",
+      messages,
+      queued: [],
+      running: false,
+      configOptions: [],
+      modes: [],
+      currentModeId: "auto",
+      commands: [],
+      ...overrides,
+    };
+  }
+
+  it("preserves exact object references for unchanged messages and replaces modified ones", () => {
+    const m1 = makeMsg({
+      id: "m-1",
+      role: "user",
+      text: "Question",
+      attachments: [
+        { id: "a-1", name: "spec.md", mimeType: "text/markdown", kind: "file" },
+      ],
+    });
+    const m2 = makeMsg({
+      id: "m-2",
+      text: "Initial answer",
+      thoughts: "Thinking",
+      parts: [
+        { type: "thought", text: "Thinking" },
+        { type: "tool", toolCallId: "t-1" },
+        { type: "text", text: "Initial answer" },
+      ],
+      tools: [
+        {
+          id: "t-1",
+          title: "Read file",
+          status: "in_progress",
+          output: "partial",
+        },
+      ],
+      streaming: true,
+    });
+    const m3 = makeMsg({
+      id: "m-3",
+      role: "notice",
+      tone: "success",
+      text: "Interrupted",
+      action: { id: "continue", label: "Continue" },
+    });
+
+    const current = [m1, m2, m3];
+
+    // Identical clone keeps the exact array & item references
+    const sameClone = structuredClone(current);
+    const sameResult = reconcileMessages(current, sameClone);
+    expect(sameResult).toBe(current);
+    expect(sameResult[0]).toBe(m1);
+    expect(sameResult[1]).toBe(m2);
+    expect(sameResult[2]).toBe(m3);
+
+    // Update m2 tool output & streaming, clear m3 action, append m4; m1 stays identical
+    const incoming: ChatMessage[] = [
+      structuredClone(m1),
+      {
+        ...structuredClone(m2),
+        streaming: false,
+        tools: [
+          {
+            id: "t-1",
+            title: "Read file",
+            status: "completed",
+            output: "partial + done",
+          },
+        ],
+      },
+      { ...structuredClone(m3), action: undefined },
+      makeMsg({ id: "m-4", role: "user", text: "Next" }),
+    ];
+
+    const next = reconcileMessages(current, incoming);
+    expect(next).not.toBe(current);
+    expect(next).toHaveLength(4);
+    expect(next[0]).toBe(m1);
+    expect(next[1]).toBe(incoming[1]);
+    expect(next[1]).not.toBe(m2);
+    expect(next[2]).toBe(incoming[2]);
+    expect(next[2]).not.toBe(m3);
+    expect(next[3]).toBe(incoming[3]);
+  });
+
+  it("detects changes across parts, images, and attachments", () => {
+    const base = makeMsg({
+      id: "m-1",
+      text: "Same text",
+      parts: [{ type: "text", text: "Same text" }],
+      images: [{ id: "img-1", mimeType: "image/png", data: "AAAA" }],
+    });
+    expect(areMessagesEquivalent(base, structuredClone(base))).toBe(true);
+    expect(
+      areMessagesEquivalent(base, {
+        ...structuredClone(base),
+        parts: [{ type: "text", text: "Changed part" }],
+      }),
+    ).toBe(false);
+    expect(
+      areMessagesEquivalent(base, {
+        ...structuredClone(base),
+        images: [
+          { id: "img-1", mimeType: "image/png", data: "AAAA" },
+          { id: "img-2", mimeType: "image/png", data: "BBBB" },
+        ],
+      }),
+    ).toBe(false);
+  });
+
+  it("reconcileChatState updates fields in place and replaces messages on session switch", () => {
+    const m1 = makeMsg({ id: "m-1", text: "Keep me" });
+    const m2 = makeMsg({ id: "m-2", text: "Streaming...", streaming: true });
+    const target = makeState("sess-1", [m1, m2], {
+      running: true,
+      hasOlderMessages: true,
+      totalMessages: 50,
+    });
+
+    reconcileChatState(
+      target,
+      makeState(
+        "sess-1",
+        [
+          structuredClone(m1),
+          { ...structuredClone(m2), text: "Done!", streaming: false },
+        ],
+        {
+          running: false,
+          hasOlderMessages: true,
+          totalMessages: 50,
+        },
+      ),
+    );
+
+    expect(target.running).toBe(false);
+    expect(target.hasOlderMessages).toBe(true);
+    expect(target.totalMessages).toBe(50);
+    expect(target.messages[0]).toBe(m1);
+    expect(target.messages[1].text).toBe("Done!");
+    expect(target.messages[1]).not.toBe(m2);
+
+    // Switching sessions never reuses references even if message IDs collide
+    const otherM1 = makeMsg({ id: "m-1", text: "Keep me" });
+    reconcileChatState(target, makeState("sess-2", [otherM1]));
+    expect(target.sessionId).toBe("sess-2");
+    expect(target.messages).toHaveLength(1);
+    expect(target.messages[0]).toBe(otherM1);
+    expect(target.messages[0]).not.toBe(m1);
   });
 });

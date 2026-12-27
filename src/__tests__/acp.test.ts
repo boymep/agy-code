@@ -823,4 +823,353 @@ describe("AcpClient", () => {
     expect(updates).toHaveLength(1);
     client.dispose();
   });
+
+  it("handles synchronous stdin write errors without leaving pending requests hung or throwing on cancel", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const statuses: Array<{ status: ServerStatus; message?: string }> = [];
+    const client = new AcpClient({ createTransport: () => server.transport });
+    client.onStatus((status, message) => statuses.push({ status, message }));
+
+    await client.ensureStarted();
+    expect(client.isAlive()).toBe(true);
+
+    server.transport.output.write = (() => {
+      throw new Error("write EPIPE");
+    }) as typeof server.transport.output.write;
+
+    await expect(
+      client.prompt("sess-1", [{ type: "text", text: "hello" }]),
+    ).rejects.toThrow(/EPIPE|stdin/i);
+    expect(client.getStatus()).toBe("error");
+    expect(client.isAlive()).toBe(false);
+    expect(statuses.at(-1)?.status).toBe("error");
+    expect(() => client.cancel("sess-1")).not.toThrow();
+    client.dispose();
+  });
+
+  it("rejects in-flight prompt cleanly on async stdin error and prevents uncaught error events", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const statuses: ServerStatus[] = [];
+    const client = new AcpClient({ createTransport: () => server.transport });
+    client.onStatus((s) => statuses.push(s));
+
+    await client.ensureStarted();
+    const promptPromise = client.prompt("sess-1", [
+      { type: "text", text: "long turn" },
+    ]);
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    server.transport.output.emit("error", new Error("broken pipe"));
+
+    await expect(promptPromise).rejects.toThrow(/broken pipe/i);
+    expect(client.getStatus()).toBe("error");
+    expect(client.isAlive()).toBe(false);
+    expect(statuses).toEqual(["starting", "ready", "error"]);
+    client.dispose();
+  });
+
+  it("rejects pending prompt, listSessions, and loadSession cleanly on unexpected exit or stdout close without masking crash in loadSession", async () => {
+    let exitCb:
+      | ((code: number | null, signal: NodeJS.Signals | null) => void)
+      | undefined;
+    const server1 = createMockServer();
+    server1.transport.onExit = (cb) => {
+      exitCb = cb;
+    };
+    server1.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server1.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const server2 = createMockServer();
+    server2.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server2.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else if (msg.method === "session/list") {
+        server2.sendToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { sessions: [] },
+        });
+      }
+    });
+
+    const servers = [server1, server2];
+    let idx = 0;
+    const client = new AcpClient({
+      createTransport: () => servers[idx++].transport,
+    });
+
+    await client.ensureStarted();
+
+    const promptPromise = client.prompt("sess-1", [
+      { type: "text", text: "working" },
+    ]);
+    const listPromise = client.listSessions("/repo");
+    const loadPromise = client.loadSession("sess-1", "/repo");
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    exitCb?.(1, null);
+
+    await expect(promptPromise).rejects.toThrow(/exited \(code=1/i);
+    await expect(listPromise).rejects.toThrow(/exited \(code=1/i);
+    await expect(loadPromise).rejects.toThrow(/exited \(code=1/i);
+    expect(
+      server1.received.filter((m) => m.method === "session/resume"),
+    ).toHaveLength(0);
+    expect(client.getStatus()).toBe("error");
+    expect(client.isAlive()).toBe(false);
+
+    // Recovers cleanly with a fresh transport on next call
+    expect(await client.listSessions("/repo")).toEqual([]);
+    expect(client.isAlive()).toBe(true);
+
+    // Unexpected stdout EOF without onExit also rejects in-flight prompt
+    const prompt2 = client.prompt("sess-1", [{ type: "text", text: "again" }]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    (server2.transport.input as PassThrough).end();
+    await expect(prompt2).rejects.toThrow(/stdout.*closed/i);
+    expect(client.getStatus()).toBe("error");
+    client.dispose();
+  });
+
+  it("rejects without throwing when stdin is already ended or destroyed before cancel or write", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const client = new AcpClient({ createTransport: () => server.transport });
+    await client.ensureStarted();
+
+    server.transport.output.destroy();
+    expect(() => client.cancel("sess-1")).not.toThrow();
+    expect(client.getStatus()).toBe("error");
+    client.dispose();
+  });
+
+  it("preserves mcpServers across newSession, loadSession, and session/resume fallback", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else if (msg.method === "session/new") {
+        server.sendToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { sessionId: "sess-mcp" },
+        });
+      } else if (msg.method === "session/load") {
+        const params = msg.params as { sessionId?: string };
+        if (params.sessionId === "sess-resume-mcp") {
+          server.sendToClient({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32601, message: "not supported" },
+          });
+        } else {
+          server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+        }
+      } else if (msg.method === "session/resume") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const configuredServers = [
+      { name: "git", command: "git-mcp", args: [] },
+    ];
+    const overrideServers = [
+      { name: "custom", url: "https://mcp.example.test" },
+    ];
+
+    const client = new AcpClient({
+      createTransport: () => server.transport,
+      getMcpServers: () => configuredServers,
+    });
+
+    await client.newSession("/repo");
+    await client.loadSession("sess-mcp", "/repo");
+    await client.loadSession("sess-resume-mcp", "/repo", {
+      mcpServers: overrideServers,
+    });
+
+    const newMsg = server.received.find((m) => m.method === "session/new");
+    expect(newMsg?.params).toEqual({
+      cwd: "/repo",
+      mcpServers: configuredServers,
+    });
+
+    const loadMsgs = server.received.filter((m) => m.method === "session/load");
+    expect(loadMsgs[0]?.params).toEqual({
+      sessionId: "sess-mcp",
+      cwd: "/repo",
+      mcpServers: configuredServers,
+    });
+    expect(loadMsgs[1]?.params).toEqual({
+      sessionId: "sess-resume-mcp",
+      cwd: "/repo",
+      mcpServers: overrideServers,
+    });
+
+    const resumeMsg = server.received.find(
+      (m) => m.method === "session/resume",
+    );
+    expect(resumeMsg?.params).toEqual({
+      sessionId: "sess-resume-mcp",
+      cwd: "/repo",
+      mcpServers: overrideServers,
+    });
+    client.dispose();
+  });
+
+  it("remembers mcpServers passed to newSession when reloading that session after restart", async () => {
+    const server1 = createMockServer();
+    const server2 = createMockServer();
+    for (const server of [server1, server2]) {
+      server.onClientMessage((msg) => {
+        if (msg.method === "initialize") {
+          server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+        } else if (msg.method === "session/new") {
+          server.sendToClient({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { sessionId: "sess-sticky" },
+          });
+        } else if (msg.method === "session/load") {
+          server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+        }
+      });
+    }
+
+    const servers = [server1, server2];
+    let idx = 0;
+    const client = new AcpClient({
+      createTransport: () => servers[idx++].transport,
+    });
+
+    const sessionServers = [{ name: "docs", command: "docs-mcp" }];
+    await client.newSession("/repo", { mcpServers: sessionServers });
+    await client.restart();
+    await client.loadSession("sess-sticky", "/repo");
+
+    const loadMsg = server2.received.find((m) => m.method === "session/load");
+    expect(loadMsg?.params).toEqual({
+      sessionId: "sess-sticky",
+      cwd: "/repo",
+      mcpServers: sessionServers,
+    });
+    client.dispose();
+  });
+
+  it("rejects in-flight prompt when stdin write callback reports an async error", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const client = new AcpClient({ createTransport: () => server.transport });
+    await client.ensureStarted();
+
+    server.transport.output.write = ((
+      _chunk: unknown,
+      cb?: (err?: Error | null) => void,
+    ) => {
+      setTimeout(() => cb?.(new Error("async EPIPE")), 5);
+      return true;
+    }) as typeof server.transport.output.write;
+
+    await expect(
+      client.prompt("sess-1", [{ type: "text", text: "hi" }]),
+    ).rejects.toThrow(/async EPIPE/i);
+    expect(client.getStatus()).toBe("error");
+    expect(client.isAlive()).toBe(false);
+    client.dispose();
+  });
+
+  it("sends session/close when advertised by initialize and swallows RPC errors cleanly", async () => {
+    const server = createMockServer();
+    let closeCalls = 0;
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentCapabilities: {
+              sessionCapabilities: { close: {} },
+            },
+          },
+        });
+      } else if (msg.method === "session/close") {
+        closeCalls += 1;
+        if (closeCalls === 1) {
+          server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+        } else {
+          server.sendToClient({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32602, message: "session not open" },
+          });
+        }
+      }
+    });
+
+    const client = new AcpClient({ createTransport: () => server.transport });
+    await client.ensureStarted();
+
+    await client.closeSession("sess-close-1");
+    await expect(client.closeSession("sess-close-2")).resolves.toBeUndefined();
+
+    const closeMsgs = server.received.filter((m) => m.method === "session/close");
+    expect(closeMsgs.map((m) => m.params)).toEqual([
+      { sessionId: "sess-close-1" },
+      { sessionId: "sess-close-2" },
+    ]);
+    client.dispose();
+  });
+
+  it("no-ops closeSession when initialize does not advertise close capability", async () => {
+    const server = createMockServer();
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentCapabilities: {
+              sessionCapabilities: { list: {} },
+            },
+          },
+        });
+      }
+    });
+
+    const client = new AcpClient({ createTransport: () => server.transport });
+    await client.ensureStarted();
+
+    await client.closeSession("sess-noop");
+    expect(server.received.filter((m) => m.method === "session/close")).toEqual(
+      [],
+    );
+    client.dispose();
+  });
 });

@@ -13,6 +13,7 @@ import type * as vscode from "vscode";
 
 const mocks = vi.hoisted(() => {
   const windowState = { focused: true };
+  const envState = { uriScheme: "vscode", appRoot: "" };
   let windowStateListeners: Array<(state: { focused: boolean }) => void> = [];
   let configListeners: Array<
     (event: { affectsConfiguration: (section: string) => boolean }) => void
@@ -39,7 +40,7 @@ const mocks = vi.hoisted(() => {
     };
     emitMessage: (msg: unknown) => void;
     emitViewState: (next: { active?: boolean; visible?: boolean }) => void;
-    reveal: () => void;
+    reveal: ReturnType<typeof vi.fn>;
     dispose: () => void;
     onDidChangeViewState: (cb: (e: { webviewPanel: MockPanel }) => void) => {
       dispose: () => void;
@@ -84,7 +85,7 @@ const mocks = vi.hoisted(() => {
         }
         viewListener?.({ webviewPanel: panel });
       },
-      reveal: () => undefined,
+      reveal: vi.fn(),
       dispose: () => {
         disposeListener?.();
       },
@@ -111,6 +112,20 @@ const mocks = vi.hoisted(() => {
     statusText: "Running",
     dashboardUrl: "https://antigravity.google",
   }));
+  const restartRemoteControl = vi.fn(
+    async (): Promise<{
+      running: boolean;
+      statusText: string;
+      dashboardUrl: string;
+      instanceName?: string;
+      rawOutput?: string;
+      error?: string;
+    }> => ({
+      running: true,
+      statusText: "Running",
+      dashboardUrl: "https://antigravity.google",
+    }),
+  );
   const stopRemoteControl = vi.fn(async () => ({
     running: false,
     statusText: "Stopped",
@@ -178,6 +193,9 @@ const mocks = vi.hoisted(() => {
         : "agy",
   }));
   const sendNativeNotification = vi.fn();
+  const readEditorNotificationMeta = vi.fn(
+    (): { win32AppUserModelId?: string; darwinBundleId?: string } => ({}),
+  );
   const readFilePaths: string[] = [];
   const defaultUpdateExtensionSetting = async (
     key: string,
@@ -190,6 +208,7 @@ const mocks = vi.hoisted(() => {
 
   return {
     windowState,
+    envState,
     get panels() {
       return panels;
     },
@@ -241,6 +260,8 @@ const mocks = vi.hoisted(() => {
     createPanel,
     reset() {
       windowState.focused = true;
+      envState.uriScheme = "vscode";
+      envState.appRoot = "";
       windowStateListeners = [];
       configListeners = [];
       workspaceFolders = [{ uri: { fsPath: "/repo" } }];
@@ -252,6 +273,11 @@ const mocks = vi.hoisted(() => {
         dashboardUrl: "https://antigravity.google",
       });
       startRemoteControl.mockReset().mockResolvedValue({
+        running: true,
+        statusText: "Running",
+        dashboardUrl: "https://antigravity.google",
+      });
+      restartRemoteControl.mockReset().mockResolvedValue({
         running: true,
         statusText: "Running",
         dashboardUrl: "https://antigravity.google",
@@ -294,6 +320,7 @@ const mocks = vi.hoisted(() => {
       );
       readExtensionSettings.mockClear();
       sendNativeNotification.mockClear();
+      readEditorNotificationMeta.mockReset().mockReturnValue({});
       readFilePaths.length = 0;
       updateExtensionSetting
         .mockReset()
@@ -306,12 +333,14 @@ const mocks = vi.hoisted(() => {
     resolveBrainDir,
     getRemoteControlStatus,
     startRemoteControl,
+    restartRemoteControl,
     stopRemoteControl,
     addPermissionRule,
     readPermissionsConfig,
     readExtensionSettings,
     readQueueBehavior,
     sendNativeNotification,
+    readEditorNotificationMeta,
     updateExtensionSetting,
     get readFilePaths() {
       return readFilePaths;
@@ -324,6 +353,14 @@ const mocks = vi.hoisted(() => {
 
 vi.mock("vscode", () => ({
   ViewColumn: { Active: 1 },
+  env: {
+    get uriScheme() {
+      return mocks.envState.uriScheme;
+    },
+    get appRoot() {
+      return mocks.envState.appRoot;
+    },
+  },
   Uri: {
     joinPath: (base: { fsPath?: string }, ...parts: string[]) => ({
       fsPath: [base?.fsPath ?? "", ...parts].join("/"),
@@ -382,6 +419,7 @@ vi.mock("../panels", async () => {
     removeMcpServer: vi.fn(),
     removePermissionRule: vi.fn(),
     resolveBrainDir: mocks.resolveBrainDir,
+    restartRemoteControl: mocks.restartRemoteControl,
     setPermissionFlag: vi.fn(),
     startRemoteControl: mocks.startRemoteControl,
     stopRemoteControl: mocks.stopRemoteControl,
@@ -403,9 +441,15 @@ vi.mock("node:fs/promises", async () => {
   };
 });
 
-vi.mock("../notify", () => ({
-  sendNativeNotification: mocks.sendNativeNotification,
-}));
+vi.mock("../notify", async () => {
+  const actual =
+    await vi.importActual<typeof import("../notify")>("../notify");
+  return {
+    ...actual,
+    readEditorNotificationMeta: mocks.readEditorNotificationMeta,
+    sendNativeNotification: mocks.sendNativeNotification,
+  };
+});
 
 import {
   AcpRpcError,
@@ -420,11 +464,14 @@ import { AuthManager } from "../auth";
 import {
   ChatController,
   DiffContentProvider,
+  INITIAL_MESSAGE_WINDOW,
+  OLDER_MESSAGES_PAGE_SIZE,
   OpenTabStore,
   RecoveryStore,
   appendTextPart,
   appendThoughtPart,
   appendToolPart,
+  buildWindowedState,
   canQuietRefreshTab,
   findChatWebviewTabs,
   formatOpenFileError,
@@ -440,6 +487,7 @@ import {
   type ChatSidebarBridge,
   type OpenTabRecord,
 } from "../chat";
+import { handleExtensionUri } from "../extension";
 import { SessionStore, SidebarProvider } from "../sessions";
 import type {
   ChatMessage,
@@ -1186,6 +1234,16 @@ describe("canQuietRefreshTab", () => {
         },
       }),
     ).toBe(false);
+    expect(
+      canQuietRefreshTab({
+        disposed: false,
+        visible: true,
+        replayMode: false,
+        refreshing: false,
+        remoteTurnActive: true,
+        state: baseState,
+      }),
+    ).toBe(false);
   });
 });
 
@@ -1560,7 +1618,7 @@ describe("ChatController remote control auto-sync", () => {
     chat.dispose();
   });
 
-  it("queues prompts sent during quiet refresh and drains them after refresh completes without mixing replay", async () => {
+  it("preempts an in-flight quiet refresh when the user sends a prompt without mixing stale replay", async () => {
     mocks.getRemoteControlStatus.mockResolvedValue({
       running: true,
       statusText: "Running",
@@ -1592,13 +1650,6 @@ describe("ChatController remote control auto-sync", () => {
             update: { sessionUpdate: "user_message_chunk", content: "Old" },
           });
           resolveQuietLoad = () => {
-            updateListener?.({
-              sessionId: "sess-1",
-              update: {
-                sessionUpdate: "agent_message_chunk",
-                content: "Synced reply",
-              },
-            });
             resolve({ configOptions: [], modes: [], currentModeId: "" });
           };
         }),
@@ -1627,18 +1678,11 @@ describe("ChatController remote control auto-sync", () => {
     panel.emitMessage({ type: "send", text: "Live prompt", attachments: [] });
     await flushMicrotasks();
 
-    expect(promptMock).not.toHaveBeenCalled();
-    const queuedState = panel.posted.filter(
-      (m) => (m as { type: string }).type === "state",
-    ) as Array<{ state: ChatState }>;
-    expect(queuedState.at(-1)?.state.queued.map((q) => q.text)).toEqual([
-      "Live prompt",
-    ]);
+    expect(promptMock).toHaveBeenCalledTimes(1);
 
     resolveQuietLoad();
     await flushMicrotasks();
 
-    expect(promptMock).toHaveBeenCalledTimes(1);
     updateListener?.({
       sessionId: "sess-1",
       update: { sessionUpdate: "agent_message_chunk", content: "Live reply" },
@@ -1658,7 +1702,6 @@ describe("ChatController remote control auto-sync", () => {
     expect(lastState?.queued).toEqual([]);
     expect(lastState?.messages.map((m) => m.text)).toEqual([
       "Old",
-      "Synced reply",
       "Live prompt",
       "Live reply",
     ]);
@@ -4238,6 +4281,11 @@ describe("ChatController native notifications", () => {
     expect(mocks.sendNativeNotification).toHaveBeenCalledWith(
       "Agy Code — Done",
       "Focused turn",
+      {
+        launchUri: "vscode://boymep.agy-code/focus?session=sess-notify",
+        appUserModelId: undefined,
+        darwinBundleId: undefined,
+      },
     );
 
     mocks.sendNativeNotification.mockClear();
@@ -4275,6 +4323,11 @@ describe("ChatController native notifications", () => {
     expect(mocks.sendNativeNotification).toHaveBeenCalledWith(
       "Agy Code — Error",
       "Rate limit exceeded",
+      {
+        launchUri: "vscode://boymep.agy-code/focus?session=sess-notify",
+        appUserModelId: undefined,
+        darwinBundleId: undefined,
+      },
     );
 
     mocks.sendNativeNotification.mockClear();
@@ -4365,6 +4418,11 @@ describe("ChatController native notifications", () => {
     expect(mocks.sendNativeNotification).toHaveBeenCalledWith(
       "Agy Code — Approval needed",
       "Execute git push",
+      {
+        launchUri: "vscode://boymep.agy-code/focus?session=sess-notify",
+        appUserModelId: undefined,
+        darwinBundleId: undefined,
+      },
     );
 
     mocks.sendNativeNotification.mockClear();
@@ -4420,6 +4478,11 @@ describe("ChatController native notifications", () => {
     expect(mocks.sendNativeNotification).toHaveBeenCalledWith(
       "Agy Code — Input needed",
       "Select target environment",
+      {
+        launchUri: "vscode://boymep.agy-code/focus?session=sess-notify",
+        appUserModelId: undefined,
+        darwinBundleId: undefined,
+      },
     );
 
     mocks.sendNativeNotification.mockClear();
@@ -4469,6 +4532,11 @@ describe("ChatController native notifications", () => {
     expect(mocks.sendNativeNotification).toHaveBeenLastCalledWith(
       "Agy Code — Approval needed",
       "Deploy service",
+      {
+        launchUri: "vscode://boymep.agy-code/focus?session=sess-notify",
+        appUserModelId: undefined,
+        darwinBundleId: undefined,
+      },
     );
 
     emitElicitation({
@@ -4483,6 +4551,11 @@ describe("ChatController native notifications", () => {
     expect(mocks.sendNativeNotification).toHaveBeenLastCalledWith(
       "Agy Code — Input needed",
       "Deploy service",
+      {
+        launchUri: "vscode://boymep.agy-code/focus?session=sess-notify",
+        appUserModelId: undefined,
+        darwinBundleId: undefined,
+      },
     );
 
     prompts[0].reject(new Error("   \n "));
@@ -4490,6 +4563,11 @@ describe("ChatController native notifications", () => {
     expect(mocks.sendNativeNotification).toHaveBeenLastCalledWith(
       "Agy Code — Error",
       "Deploy service",
+      {
+        launchUri: "vscode://boymep.agy-code/focus?session=sess-notify",
+        appUserModelId: undefined,
+        darwinBundleId: undefined,
+      },
     );
 
     expect(mocks.readExtensionSettings).not.toHaveBeenCalled();
@@ -5473,5 +5551,1152 @@ describe("ChatController auth integration", () => {
 
     chat.dispose();
     auth.dispose();
+  });
+});
+
+describe("ChatController click-to-focus URI handling and remote/send reliability", () => {
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  interface DeferredPrompt {
+    sessionId: string;
+    blocks: ContentBlock[];
+    resolve: (res: { stopReason?: string }) => void;
+    reject: (err: Error) => void;
+  }
+
+  const makeHarness = (opts?: {
+    initialUpdatedAt?: string;
+    newSessionIds?: string[];
+  }) => {
+    let updateListener: ((event: AcpSessionUpdateEvent) => void) | undefined;
+    let permissionListener: ((req: AcpPermissionRequest) => void) | undefined;
+    let elicitationListener: ((req: AcpElicitationRequest) => void) | undefined;
+    let statusListener: ((status: string, message?: string) => void) | undefined;
+    const prompts: DeferredPrompt[] = [];
+    const sessionIds = opts?.newSessionIds ?? ["sess-1", "sess-2", "sess-3"];
+    let newCounter = 0;
+
+    const listSessionsMock = vi.fn(async (): Promise<SessionSummary[]> => []);
+    const loadSessionMock = vi.fn(async () => ({
+      configOptions: [],
+      modes: [],
+      currentModeId: "",
+    }));
+    const promptMock = vi.fn(
+      (sessionId: string, blocks: ContentBlock[]) =>
+        new Promise<{ stopReason?: string }>((resolve, reject) => {
+          prompts.push({ sessionId, blocks, resolve, reject });
+        }),
+    );
+    const cancelMock = vi.fn();
+
+    const acp = {
+      onUpdate: (cb: (event: AcpSessionUpdateEvent) => void) => {
+        updateListener = cb;
+        return () => {
+          updateListener = undefined;
+        };
+      },
+      onPermission: (cb: (req: AcpPermissionRequest) => void) => {
+        permissionListener = cb;
+        return () => {
+          permissionListener = undefined;
+        };
+      },
+      onElicitation: (cb: (req: AcpElicitationRequest) => void) => {
+        elicitationListener = cb;
+        return () => {
+          elicitationListener = undefined;
+        };
+      },
+      onStatus: (cb: (status: string, message?: string) => void) => {
+        statusListener = cb;
+        return () => {
+          statusListener = undefined;
+        };
+      },
+      newSession: vi.fn(async () => ({
+        sessionId: sessionIds[newCounter++] ?? `sess-${newCounter}`,
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      })),
+      loadSession: loadSessionMock,
+      listSessions: listSessionsMock,
+      prompt: promptMock,
+      setMode: vi.fn(async () => undefined),
+      cancel: cancelMock,
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge & {
+      applyServerSessions: ReturnType<typeof vi.fn>;
+      setActiveSession: ReturnType<typeof vi.fn>;
+      setTabStatus: ReturnType<typeof vi.fn>;
+    } = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      setTabStatus: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => opts?.initialUpdatedAt),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+
+    return {
+      chat,
+      acp,
+      sidebar,
+      prompts,
+      listSessionsMock,
+      loadSessionMock,
+      promptMock,
+      cancelMock,
+      emitUpdate: (sessionId: string, update: Record<string, unknown>) =>
+        updateListener?.({ sessionId, update }),
+      emitPermission: (req: AcpPermissionRequest) => permissionListener?.(req),
+      emitElicitation: (req: AcpElicitationRequest) =>
+        elicitationListener?.(req),
+      emitStatus: (status: string, message?: string) =>
+        statusListener?.(status, message),
+    };
+  };
+
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("handles /focus URIs via focusSession and passes editor metadata + launchUri to sendNativeNotification", async () => {
+    mocks.envState.uriScheme = "vscode-insiders";
+    mocks.envState.appRoot = "/Applications/VSCode.app/Contents/Resources/app";
+    mocks.readEditorNotificationMeta.mockReturnValue({
+      win32AppUserModelId: "Microsoft.VisualStudioCodeInsiders",
+      darwinBundleId: "com.microsoft.VSCodeInsiders",
+    });
+
+    const { chat, prompts, sidebar } = makeHarness();
+    expect(chat.focusSession("missing")).toBe(false);
+
+    await chat.openExistingSession("sess-a", "Alpha", "/repo");
+    await chat.openExistingSession("sess-b", "Beta", "/repo");
+    const panelA = mocks.panels[0];
+    const panelB = mocks.panels[1];
+    panelA.viewColumn = 1;
+    panelB.viewColumn = 2;
+    panelA.active = false;
+    panelB.active = true;
+    panelA.emitMessage({ type: "ready" });
+    panelB.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    // Unfocused turn completion passes custom uriScheme + session + editorMeta
+    mocks.windowState.focused = false;
+    panelA.emitMessage({ type: "send", text: "Ping", attachments: [] });
+    await flushMicrotasks();
+    prompts[0].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+
+    expect(mocks.readEditorNotificationMeta).toHaveBeenCalledWith(
+      "/Applications/VSCode.app/Contents/Resources/app",
+    );
+    expect(mocks.sendNativeNotification).toHaveBeenCalledWith(
+      "Agy Code — Done",
+      "Alpha",
+      {
+        launchUri: "vscode-insiders://boymep.agy-code/focus?session=sess-a",
+        appUserModelId: "Microsoft.VisualStudioCodeInsiders",
+        darwinBundleId: "com.microsoft.VSCodeInsiders",
+      },
+    );
+
+    // URI handler focuses matching session tab and clears unread
+    panelA.reveal.mockClear();
+    panelB.reveal.mockClear();
+    expect(
+      handleExtensionUri({ path: "/focus", query: "session=sess-a" }, chat),
+    ).toBe(true);
+    expect(panelA.reveal).toHaveBeenCalledWith(1, false);
+    expect(sidebar.setActiveSession).toHaveBeenLastCalledWith("sess-a");
+    expect(panelA.posted.at(-1)).toEqual({ type: "focusComposer" });
+
+    // Missing/unknown session falls back to active/open tab
+    expect(
+      handleExtensionUri({ path: "/focus", query: "session=unknown" }, chat),
+    ).toBe(true);
+    expect(panelB.reveal).toHaveBeenCalledWith(2, false);
+
+    // Unrelated URI path is ignored
+    panelA.reveal.mockClear();
+    panelB.reveal.mockClear();
+    expect(handleExtensionUri({ path: "/other", query: "" }, chat)).toBe(false);
+    expect(panelA.reveal).not.toHaveBeenCalled();
+    expect(panelB.reveal).not.toHaveBeenCalled();
+
+    chat.dispose();
+  });
+
+  it("streams live remote turns, allows permissions/elicitations during remote turns, and respects cancelled turns until a live user chunk", async () => {
+    vi.useFakeTimers();
+    const {
+      chat,
+      prompts,
+      emitUpdate,
+      emitPermission,
+      emitElicitation,
+      sidebar,
+    } = makeHarness();
+
+    await chat.openExistingSession("sess-1", "Remote chat", "/repo");
+    const panel = mocks.panels[0];
+    panel.active = false;
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+    panel.posted.length = 0;
+
+    // Live remote chunks arrive while tab.state.running is false
+    emitUpdate("sess-1", {
+      sessionUpdate: "user_message_chunk",
+      content: "From phone",
+    });
+    emitUpdate("sess-1", {
+      sessionUpdate: "agent_thought_chunk",
+      content: "Thinking...",
+    });
+    emitUpdate("sess-1", {
+      sessionUpdate: "tool_call",
+      toolCallId: "t-remote",
+      title: "Read file",
+      status: "in_progress",
+    });
+    emitUpdate("sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "Working on it",
+    });
+
+    expect(
+      panel.posted.some((m) => (m as { type: string }).type === "streamDelta"),
+    ).toBe(true);
+    expect(
+      panel.posted.some((m) => (m as { type: string }).type === "thoughtDelta"),
+    ).toBe(true);
+    expect(
+      panel.posted.some((m) => (m as { type: string }).type === "toolUpdate"),
+    ).toBe(true);
+    expect(sidebar.setTabStatus).toHaveBeenLastCalledWith("sess-1", "running");
+
+    // Permission & elicitation are NOT auto-cancelled during an active remote turn
+    const permResolve = vi.fn<(outcome: PermissionOutcome) => void>();
+    emitPermission({
+      requestId: "perm-remote",
+      sessionId: "sess-1",
+      title: "Run tests",
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      resolve: permResolve,
+    });
+    await flushMicrotasks();
+    expect(permResolve).not.toHaveBeenCalled();
+
+    const elicitResolve = vi.fn<(result: ElicitationResult) => void>();
+    emitElicitation({
+      requestId: "elicit-remote",
+      sessionId: "sess-1",
+      mode: "form",
+      message: "Confirm?",
+      requestedSchema: { type: "object", properties: {} },
+      resolve: elicitResolve,
+    });
+    await flushMicrotasks();
+    expect(elicitResolve).not.toHaveBeenCalled();
+
+    // Idle timer does not settle while waiting for permission/elicitation
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(
+      panel.posted.some((m) => (m as { type: string }).type === "turnDone"),
+    ).toBe(false);
+
+    // Resolving permission + elicitation re-arms idle timer and settles cleanly after 5s
+    panel.emitMessage({
+      type: "resolvePermission",
+      requestId: "perm-remote",
+      optionId: "allow",
+    });
+    panel.emitMessage({
+      type: "resolveElicitation",
+      requestId: "elicit-remote",
+      action: "decline",
+    });
+    await flushMicrotasks();
+    expect(permResolve).toHaveBeenCalledWith({
+      outcome: "selected",
+      optionId: "allow",
+    });
+    expect(elicitResolve).toHaveBeenCalledWith({ action: "decline" });
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+    expect(
+      panel.posted.some((m) => (m as { type: string }).type === "turnDone"),
+    ).toBe(true);
+    expect(sidebar.setTabStatus).toHaveBeenLastCalledWith("sess-1", "unread");
+    const settledState = (
+      panel.posted.filter((m) => (m as { type: string }).type === "state") as Array<{
+        state: ChatState;
+      }>
+    ).at(-1)?.state;
+    expect(settledState?.messages.at(-1)?.streaming).toBe(false);
+    expect(settledState?.messages.at(-1)?.text).toBe("Working on it");
+
+    // Locally cancelled turn still drops late chunks & auto-cancels permissions
+    panel.emitMessage({ type: "send", text: "Local turn", attachments: [] });
+    await flushMicrotasks();
+    panel.emitMessage({ type: "cancel" });
+    prompts[0].resolve({ stopReason: "cancelled" });
+    await flushMicrotasks();
+    panel.posted.length = 0;
+
+    emitUpdate("sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "LATE_CANCELLED_CHUNK",
+    });
+    expect(panel.posted).toEqual([]);
+
+    const stalePermResolve = vi.fn<(outcome: PermissionOutcome) => void>();
+    emitPermission({
+      requestId: "perm-stale",
+      sessionId: "sess-1",
+      title: "Stale",
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      resolve: stalePermResolve,
+    });
+    await flushMicrotasks();
+    expect(stalePermResolve).toHaveBeenCalledWith({ outcome: "cancelled" });
+
+    // A brand-new live user_message_chunk clears cancelledTurnToken
+    emitUpdate("sess-1", {
+      sessionUpdate: "user_message_chunk",
+      content: "Fresh remote prompt",
+    });
+    emitUpdate("sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "Fresh remote reply",
+    });
+    expect(
+      panel.posted.some(
+        (m) =>
+          (m as { type: string; delta?: string }).type === "streamDelta" &&
+          (m as { delta?: string }).delta === "Fresh remote reply",
+      ),
+    ).toBe(true);
+
+    chat.dispose();
+  });
+
+  it("does not drop or leave ghost user bubbles on rapid concurrent sends in interrupt mode", async () => {
+    mocks.setConfigValue("queueBehavior", "interrupt");
+    const { chat, prompts, promptMock } = makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    // Create a real temp file so Send 1 awaits fs.stat/readFile in buildPromptBlocks
+    const dir = await mkdtemp(join(tmpdir(), "agy-rapid-send-"));
+    const filePath = join(dir, "note.txt");
+    await writeFile(filePath, "hello attachment", "utf8");
+
+    try {
+      // Send 1 (async attachment read) and Send 2 fired immediately back-to-back
+      panel.emitMessage({
+        type: "send",
+        text: "First rapid",
+        attachments: [{ kind: "file", name: "note.txt", path: filePath }],
+      });
+      panel.emitMessage({
+        type: "send",
+        text: "Second rapid",
+        attachments: [],
+      });
+
+      // Wait for real fs I/O + dispatch lock to flush
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await flushMicrotasks();
+
+      expect(promptMock).toHaveBeenCalledTimes(2);
+      expect(prompts[0].blocks.some((b) => b.type === "text" && b.text === "First rapid")).toBe(
+        true,
+      );
+      expect(prompts[1].blocks).toEqual([{ type: "text", text: "Second rapid" }]);
+
+      prompts[0].resolve({ stopReason: "end_turn" });
+      prompts[1].resolve({ stopReason: "end_turn" });
+      await flushMicrotasks();
+
+      const lastState = (
+        panel.posted.filter((m) => (m as { type: string }).type === "state") as Array<{
+          state: ChatState;
+        }>
+      ).at(-1)?.state;
+      expect(
+        lastState?.messages.filter((m) => m.role === "user").map((m) => m.text),
+      ).toEqual(["First rapid", "Second rapid"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      chat.dispose();
+    }
+  });
+
+  it("does not let session_info_update suppress subsequent syncRemoteTabs", async () => {
+    vi.useFakeTimers();
+    mocks.getRemoteControlStatus.mockResolvedValue({
+      running: true,
+      statusText: "Running",
+      dashboardUrl: "https://antigravity.google",
+    });
+
+    const { chat, emitUpdate, listSessionsMock, loadSessionMock } = makeHarness({
+      initialUpdatedAt: "2026-05-01T10:00:00Z",
+    });
+    await flushMicrotasks();
+
+    await chat.openExistingSession("sess-1", "Chat", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+    expect(loadSessionMock).toHaveBeenCalledTimes(1);
+
+    // session_info_update arrives with newer timestamp while messages were not synced
+    emitUpdate("sess-1", {
+      sessionUpdate: "session_info_update",
+      updatedAt: "2026-05-01T10:05:00Z",
+      title: "Updated title",
+    });
+
+    listSessionsMock.mockResolvedValueOnce([
+      {
+        sessionId: "sess-1",
+        cwd: "/repo",
+        title: "Updated title",
+        updatedAt: "2026-05-01T10:05:00Z",
+      },
+    ]);
+    loadSessionMock.mockImplementationOnce(async () => {
+      emitUpdate("sess-1", {
+        sessionUpdate: "user_message_chunk",
+        content: "Missed phone msg",
+      });
+      return { configOptions: [], modes: [], currentModeId: "" };
+    });
+
+    mocks.emitWindowFocus(true);
+    await flushMicrotasks();
+
+    expect(loadSessionMock).toHaveBeenCalledTimes(2);
+    const lastState = (
+      panel.posted.filter((m) => (m as { type: string }).type === "state") as Array<{
+        state: ChatState;
+      }>
+    ).at(-1)?.state;
+    expect(lastState?.messages.map((m) => m.text)).toEqual(["Missed phone msg"]);
+
+    chat.dispose();
+  });
+
+  it("skips quiet refresh during an active remote turn and avoids local-clock skew skipping server updates", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-05-01T10:10:00.900Z"));
+    mocks.getRemoteControlStatus.mockResolvedValue({
+      running: true,
+      statusText: "Running",
+      dashboardUrl: "https://antigravity.google",
+    });
+
+    const { chat, prompts, emitUpdate, listSessionsMock, loadSessionMock } =
+      makeHarness({
+        initialUpdatedAt: "2026-05-01T10:00:00Z",
+      });
+    await flushMicrotasks();
+
+    await chat.openExistingSession("sess-1", "Chat", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+    expect(loadSessionMock).toHaveBeenCalledTimes(1);
+
+    // Complete a local turn at 10:10:00.900Z (local clock ahead of server's 10:05:00Z)
+    panel.emitMessage({ type: "send", text: "Local prompt", attachments: [] });
+    await flushMicrotasks();
+    prompts[0].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+
+    // Server reports updatedAt behind local clock (10:05:00Z > last synced 10:00:00Z)
+    listSessionsMock.mockResolvedValueOnce([
+      {
+        sessionId: "sess-1",
+        cwd: "/repo",
+        title: "Chat",
+        updatedAt: "2026-05-01T10:05:00Z",
+      },
+    ]);
+    loadSessionMock.mockImplementationOnce(async () => {
+      emitUpdate("sess-1", {
+        sessionUpdate: "user_message_chunk",
+        content: "Local prompt",
+      });
+      emitUpdate("sess-1", {
+        sessionUpdate: "user_message_chunk",
+        content: "Same-second remote msg",
+      });
+      return { configOptions: [], modes: [], currentModeId: "" };
+    });
+
+    mocks.emitWindowFocus(true);
+    await flushMicrotasks();
+    expect(loadSessionMock).toHaveBeenCalledTimes(2);
+
+    // While a remote turn is active, syncRemoteTabs skips quiet refresh
+    emitUpdate("sess-1", {
+      sessionUpdate: "agent_message_chunk",
+      content: "Streaming remotely",
+    });
+    listSessionsMock.mockResolvedValueOnce([
+      {
+        sessionId: "sess-1",
+        cwd: "/repo",
+        title: "Chat",
+        updatedAt: "2026-05-01T10:06:00Z",
+      },
+    ]);
+    mocks.emitWindowFocus(true);
+    await flushMicrotasks();
+    expect(loadSessionMock).toHaveBeenCalledTimes(2);
+
+    chat.dispose();
+  });
+
+  it("re-probes remote control after launch and triggers sync when a hidden tab becomes visible", async () => {
+    vi.useFakeTimers();
+    const { chat, emitUpdate, listSessionsMock, loadSessionMock } = makeHarness({
+      initialUpdatedAt: "2026-05-01T10:00:00Z",
+    });
+    await flushMicrotasks();
+
+    await chat.openExistingSession("sess-1", "Chat", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    panel.emitViewState({ visible: false, active: false });
+    await flushMicrotasks();
+    expect(listSessionsMock).not.toHaveBeenCalled();
+
+    // User starts remote control later; 30s re-probe detects it automatically
+    mocks.getRemoteControlStatus.mockResolvedValue({
+      running: true,
+      statusText: "Running",
+      dashboardUrl: "https://antigravity.google",
+    });
+    listSessionsMock.mockResolvedValue([
+      {
+        sessionId: "sess-1",
+        cwd: "/repo",
+        title: "Chat",
+        updatedAt: "2026-05-01T10:05:00Z",
+      },
+    ]);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flushMicrotasks();
+    // Tab is hidden so loadSession has not refreshed it yet
+    expect(loadSessionMock).toHaveBeenCalledTimes(1);
+
+    // Switching to the previously hidden tab triggers sync immediately
+    loadSessionMock.mockImplementationOnce(async () => {
+      emitUpdate("sess-1", {
+        sessionUpdate: "user_message_chunk",
+        content: "Arrived while hidden",
+      });
+      return { configOptions: [], modes: [], currentModeId: "" };
+    });
+    panel.emitViewState({ visible: true, active: true });
+    await flushMicrotasks();
+
+    expect(loadSessionMock).toHaveBeenCalledTimes(2);
+    const lastState = (
+      panel.posted.filter((m) => (m as { type: string }).type === "state") as Array<{
+        state: ChatState;
+      }>
+    ).at(-1)?.state;
+    expect(lastState?.messages.map((m) => m.text)).toEqual([
+      "Arrived while hidden",
+    ]);
+
+    chat.dispose();
+  });
+
+  it("calls acp.closeSession before loadSession during quiet refresh and handles restartRemote modal messages", async () => {
+    vi.useFakeTimers();
+    mocks.getRemoteControlStatus.mockResolvedValue({
+      running: true,
+      statusText: "Running",
+      dashboardUrl: "https://antigravity.google",
+    });
+
+    const callOrder: string[] = [];
+    let updateListener: ((event: AcpSessionUpdateEvent) => void) | undefined;
+    const closeSessionMock = vi.fn(async (sessionId: string) => {
+      callOrder.push(`close:${sessionId}`);
+    });
+    const loadSessionMock = vi.fn(async (sessionId: string) => {
+      callOrder.push(`load:${sessionId}`);
+      if (callOrder.filter((c) => c.startsWith("load:")).length === 2) {
+        updateListener?.({
+          sessionId,
+          update: {
+            sessionUpdate: "user_message_chunk",
+            content: "Fresh turn from disk",
+          },
+        });
+      }
+      return { configOptions: [], modes: [], currentModeId: "" };
+    });
+    const listSessionsMock = vi.fn(async () => [
+      {
+        sessionId: "sess-close",
+        cwd: "/repo",
+        title: "Chat",
+        updatedAt: "2026-05-01T10:05:00Z",
+      },
+    ]);
+
+    const acp = {
+      onUpdate: (cb: (event: AcpSessionUpdateEvent) => void) => {
+        updateListener = cb;
+        return () => {
+          updateListener = undefined;
+        };
+      },
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      onStatus: () => () => undefined,
+      newSession: vi.fn(async () => ({
+        sessionId: "sess-close",
+        configOptions: [],
+        modes: [],
+        currentModeId: "",
+      })),
+      listSessions: listSessionsMock,
+      loadSession: loadSessionMock,
+      closeSession: closeSessionMock,
+      prompt: vi.fn(async () => ({ stopReason: "end_turn" })),
+      setMode: vi.fn(async () => undefined),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      setTabStatus: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => "2026-05-01T10:00:00Z"),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+    await flushMicrotasks();
+
+    await chat.openExistingSession("sess-close", "Chat", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    callOrder.length = 0;
+    mocks.emitWindowFocus(true);
+    await flushMicrotasks();
+
+    expect(callOrder).toEqual(["close:sess-close", "load:sess-close"]);
+    expect(closeSessionMock).toHaveBeenCalledTimes(1);
+
+    // restartRemote posts modalData and modalError when status.error is present
+    mocks.restartRemoteControl.mockResolvedValueOnce({
+      running: true,
+      statusText: "running (PID 4188)",
+      dashboardUrl: "https://antigravity.google",
+      error: "Cannot restart: 1 active turn running.",
+    });
+    panel.posted.length = 0;
+    panel.emitMessage({ type: "restartRemote" });
+    await flushMicrotasks();
+
+    expect(mocks.restartRemoteControl).toHaveBeenCalledTimes(1);
+    expect(panel.posted).toEqual([
+      {
+        type: "modalData",
+        data: {
+          kind: "remote",
+          data: {
+            running: true,
+            statusText: "running (PID 4188)",
+            dashboardUrl: "https://antigravity.google",
+            error: "Cannot restart: 1 active turn running.",
+          },
+        },
+      },
+      {
+        type: "modalError",
+        kind: "remote",
+        message: "Cannot restart: 1 active turn running.",
+      },
+    ]);
+
+    chat.dispose();
+  });
+
+  it("recovers stuck running tabs on ACP error/disconnect and reloads session before next prompt", async () => {
+    const {
+      chat,
+      prompts,
+      loadSessionMock,
+      promptMock,
+      emitUpdate,
+      emitPermission,
+      emitStatus,
+    } = makeHarness();
+
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.emitMessage({ type: "send", text: "Long task", attachments: [] });
+    await flushMicrotasks();
+
+    emitUpdate("sess-1", {
+      sessionUpdate: "tool_call",
+      toolCallId: "t-stuck",
+      title: "Build",
+      status: "in_progress",
+    });
+    const permResolve = vi.fn<(outcome: PermissionOutcome) => void>();
+    emitPermission({
+      requestId: "perm-stuck",
+      sessionId: "sess-1",
+      title: "Approve build",
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      resolve: permResolve,
+    });
+    await flushMicrotasks();
+
+    // ACP crashes while prompt is still unresolved
+    emitStatus("error", "ACP process exited unexpectedly");
+    await flushMicrotasks();
+
+    expect(permResolve).toHaveBeenCalledWith({ outcome: "cancelled" });
+    const afterCrashState = (
+      panel.posted.filter((m) => (m as { type: string }).type === "state") as Array<{
+        state: ChatState;
+      }>
+    ).at(-1)?.state;
+    expect(afterCrashState?.running).toBe(false);
+    expect(afterCrashState?.error).toBe("ACP process exited unexpectedly");
+    expect(afterCrashState?.messages.at(-1)?.tools?.[0].status).toBe("failed");
+    expect(
+      panel.posted.some((m) => (m as { type: string }).type === "turnDone"),
+    ).toBe(true);
+
+    // Next send reloads the session via loadSession before prompting, without duplicating replay
+    loadSessionMock.mockImplementationOnce(async () => {
+      emitUpdate("sess-1", {
+        sessionUpdate: "user_message_chunk",
+        content: "Long task",
+      });
+      return { configOptions: [], modes: [], currentModeId: "" };
+    });
+
+    panel.emitMessage({ type: "send", text: "Retry after crash", attachments: [] });
+    await flushMicrotasks();
+
+    expect(loadSessionMock).toHaveBeenCalledTimes(1);
+    expect(loadSessionMock).toHaveBeenCalledWith("sess-1", "/repo");
+    expect(promptMock).toHaveBeenCalledTimes(2);
+    expect(prompts[1].blocks).toEqual([
+      { type: "text", text: "Retry after crash" },
+    ]);
+
+    prompts[1].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+
+    const recoveredState = (
+      panel.posted.filter((m) => (m as { type: string }).type === "state") as Array<{
+        state: ChatState;
+      }>
+    ).at(-1)?.state;
+    // Existing user message was NOT duplicated by loadSession replay
+    expect(
+      recoveredState?.messages
+        .filter((m) => m.role === "user")
+        .map((m) => m.text),
+    ).toEqual(["Long task", "Retry after crash"]);
+
+    chat.dispose();
+  });
+});
+
+describe("ChatController host-windowed history and loadOlderMessages", () => {
+  beforeEach(() => {
+    mocks.reset();
+  });
+
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  function makeStateWithMessages(count: number): ChatState {
+    const messages: ChatMessage[] = Array.from({ length: count }, (_, i) => ({
+      id: `m-${i}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `Message #${i}`,
+      timestamp: 1_000 + i,
+    }));
+    return {
+      sessionId: "sess-win",
+      title: "Windowed session",
+      cwd: "/repo",
+      messages,
+      queued: [],
+      running: false,
+      configOptions: [],
+      modes: [],
+      currentModeId: "auto",
+      commands: [],
+    };
+  }
+
+  it("buildWindowedState slices trailing messages without mutating input state", () => {
+    expect(INITIAL_MESSAGE_WINDOW).toBe(40);
+    expect(OLDER_MESSAGES_PAGE_SIZE).toBe(40);
+
+    const short = makeStateWithMessages(12);
+    const windowedShort = buildWindowedState(short, INITIAL_MESSAGE_WINDOW);
+    expect(windowedShort.messages).toHaveLength(12);
+    expect(windowedShort.totalMessages).toBe(12);
+    expect(windowedShort.hasOlderMessages).toBe(false);
+
+    const long = makeStateWithMessages(95);
+    const windowedLong = buildWindowedState(long, INITIAL_MESSAGE_WINDOW);
+    expect(long.messages).toHaveLength(95);
+    expect(windowedLong.messages).toHaveLength(40);
+    expect(windowedLong.messages[0].id).toBe("m-55");
+    expect(windowedLong.messages[39].id).toBe("m-94");
+    expect(windowedLong.totalMessages).toBe(95);
+    expect(windowedLong.hasOlderMessages).toBe(true);
+  });
+
+  it("windows init to 40 messages, paginates in reverse order, and preserves expanded window across subsequent state updates", async () => {
+    let updateListener: ((event: AcpSessionUpdateEvent) => void) | undefined;
+    const prompts: Array<{
+      resolve: (res: { stopReason?: string }) => void;
+    }> = [];
+
+    const loadSessionMock = vi.fn(async () => {
+      for (let i = 0; i < 95; i += 1) {
+        updateListener?.({
+          sessionId: "sess-long",
+          update: {
+            sessionUpdate:
+              i % 2 === 0 ? "user_message_chunk" : "agent_message_chunk",
+            content: `History message ${i}`,
+          },
+        });
+      }
+      return { configOptions: [], modes: [], currentModeId: "auto" };
+    });
+
+    const acp = {
+      onUpdate: (cb: (event: AcpSessionUpdateEvent) => void) => {
+        updateListener = cb;
+        return () => {
+          updateListener = undefined;
+        };
+      },
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      onStatus: () => () => undefined,
+      newSession: vi.fn(async () => ({
+        sessionId: "sess-new",
+        configOptions: [],
+        modes: [],
+        currentModeId: "auto",
+      })),
+      loadSession: loadSessionMock,
+      listSessions: vi.fn(async () => []),
+      prompt: vi.fn(
+        () =>
+          new Promise<{ stopReason?: string }>((resolve) => {
+            prompts.push({ resolve });
+          }),
+      ),
+      setMode: vi.fn(async () => undefined),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      setTabStatus: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+
+    await chat.openExistingSession("sess-long", "Long history", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    const initMsg = panel.posted.find(
+      (m) => (m as { type: string }).type === "init",
+    ) as { type: "init"; state: ChatState } | undefined;
+    expect(initMsg).toBeDefined();
+    expect(initMsg!.state.messages).toHaveLength(40);
+    expect(initMsg!.state.totalMessages).toBe(95);
+    expect(initMsg!.state.hasOlderMessages).toBe(true);
+    expect(initMsg!.state.messages[0].text).toBe("History message 55");
+    expect(initMsg!.state.messages[39].text).toBe("History message 94");
+
+    // First older page (40 messages: 15..54)
+    panel.posted.length = 0;
+    panel.emitMessage({
+      type: "loadOlderMessages",
+      beforeId: initMsg!.state.messages[0].id,
+      limit: 40,
+    });
+    await flushMicrotasks();
+
+    const page1 = panel.posted.find(
+      (m) => (m as { type: string }).type === "olderMessages",
+    ) as
+      | {
+          type: "olderMessages";
+          messages: ChatMessage[];
+          hasOlderMessages: boolean;
+          totalMessages: number;
+        }
+      | undefined;
+    expect(page1).toBeDefined();
+    expect(page1!.messages).toHaveLength(40);
+    expect(page1!.messages[0].text).toBe("History message 15");
+    expect(page1!.messages[39].text).toBe("History message 54");
+    expect(page1!.hasOlderMessages).toBe(true);
+    expect(page1!.totalMessages).toBe(95);
+
+    // Second older page (remaining 15 messages: 0..14)
+    panel.posted.length = 0;
+    panel.emitMessage({
+      type: "loadOlderMessages",
+      beforeId: page1!.messages[0].id,
+    });
+    await flushMicrotasks();
+
+    const page2 = panel.posted.find(
+      (m) => (m as { type: string }).type === "olderMessages",
+    ) as
+      | {
+          type: "olderMessages";
+          messages: ChatMessage[];
+          hasOlderMessages: boolean;
+          totalMessages: number;
+        }
+      | undefined;
+    expect(page2).toBeDefined();
+    expect(page2!.messages).toHaveLength(15);
+    expect(page2!.messages[0].text).toBe("History message 0");
+    expect(page2!.messages[14].text).toBe("History message 14");
+    expect(page2!.hasOlderMessages).toBe(false);
+    expect(page2!.totalMessages).toBe(95);
+
+    // Subsequent send + turn completion preserves expanded window (all 97 messages)
+    panel.posted.length = 0;
+    panel.emitMessage({
+      type: "send",
+      text: "Follow-up after expanding",
+      attachments: [],
+    });
+    await flushMicrotasks();
+
+    updateListener?.({
+      sessionId: "sess-long",
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: "Expanded reply",
+      },
+    });
+    prompts[0].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+
+    const lastState = (
+      panel.posted.filter(
+        (m) => (m as { type: string }).type === "state",
+      ) as Array<{ state: ChatState }>
+    ).at(-1)?.state;
+    expect(lastState).toBeDefined();
+    expect(lastState!.messages).toHaveLength(97);
+    expect(lastState!.totalMessages).toBe(97);
+    expect(lastState!.hasOlderMessages).toBe(false);
+    expect(lastState!.messages[0].text).toBe("History message 0");
+    expect(lastState!.messages[95].text).toBe("Follow-up after expanding");
+    expect(lastState!.messages[96].text).toBe("Expanded reply");
+
+    chat.dispose();
+  });
+
+  it("falls back to visibleMessageWindow offset when beforeId is missing or regenerated and clamps limit", async () => {
+    let updateListener: ((event: AcpSessionUpdateEvent) => void) | undefined;
+
+    const acp = {
+      onUpdate: (cb: (event: AcpSessionUpdateEvent) => void) => {
+        updateListener = cb;
+        return () => {
+          updateListener = undefined;
+        };
+      },
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      onStatus: () => () => undefined,
+      newSession: vi.fn(async () => ({
+        sessionId: "sess-new",
+        configOptions: [],
+        modes: [],
+        currentModeId: "auto",
+      })),
+      loadSession: vi.fn(async () => {
+        for (let i = 0; i < 260; i += 1) {
+          updateListener?.({
+            sessionId: "sess-fallback",
+            update: {
+              sessionUpdate:
+                i % 2 === 0 ? "user_message_chunk" : "agent_message_chunk",
+              content: `Item ${i}`,
+            },
+          });
+        }
+        return { configOptions: [], modes: [], currentModeId: "auto" };
+      }),
+      listSessions: vi.fn(async () => []),
+      prompt: vi.fn(async () => ({ stopReason: "end_turn" })),
+      setMode: vi.fn(async () => undefined),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      setTabStatus: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+
+    await chat.openExistingSession("sess-fallback", "Fallback", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+    panel.posted.length = 0;
+
+    // Missing/unknown beforeId falls back to total - visibleMessageWindow (260 - 40 = 220)
+    // and clamps limit=999 to 200 -> slice [20, 220)
+    panel.emitMessage({
+      type: "loadOlderMessages",
+      beforeId: "stale-uuid-after-refresh",
+      limit: 999,
+    });
+    await flushMicrotasks();
+
+    const page1 = panel.posted.find(
+      (m) => (m as { type: string }).type === "olderMessages",
+    ) as {
+      type: "olderMessages";
+      messages: ChatMessage[];
+      hasOlderMessages: boolean;
+      totalMessages: number;
+    };
+    expect(page1.messages).toHaveLength(200);
+    expect(page1.messages[0].text).toBe("Item 20");
+    expect(page1.messages[199].text).toBe("Item 219");
+    expect(page1.hasOlderMessages).toBe(true);
+    expect(page1.totalMessages).toBe(260);
+
+    // Next fallback request without beforeId slices remaining [0, 20)
+    panel.posted.length = 0;
+    panel.emitMessage({ type: "loadOlderMessages" });
+    await flushMicrotasks();
+
+    const page2 = panel.posted.find(
+      (m) => (m as { type: string }).type === "olderMessages",
+    ) as {
+      type: "olderMessages";
+      messages: ChatMessage[];
+      hasOlderMessages: boolean;
+      totalMessages: number;
+    };
+    expect(page2.messages).toHaveLength(20);
+    expect(page2.messages[0].text).toBe("Item 0");
+    expect(page2.messages[19].text).toBe("Item 19");
+    expect(page2.hasOlderMessages).toBe(false);
+    expect(page2.totalMessages).toBe(260);
+
+    chat.dispose();
   });
 });

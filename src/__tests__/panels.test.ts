@@ -56,6 +56,7 @@ import {
   readQueueBehavior,
   removePermissionRule,
   resolveBrainDir,
+  restartRemoteControl,
   setPermissionFlag,
   startRemoteControl,
   stopRemoteControl,
@@ -856,6 +857,261 @@ describe("remote control CLI helpers", () => {
       ["remote-control", "status"],
       ["server", "status"],
     ]);
+  });
+
+  it("getRemoteControlStatus preserves Dani instanceName and dashboardUrl when Windows daemon is not registered but server runs in remote-control mode", async () => {
+    configStore.values.binaryPath = "agy";
+    const winRemoteOut = [
+      "Daemon status: not registered",
+      "Instance name: Dani (find it at https://antigravity.google.com)",
+    ].join("\n");
+    const minimalServerOut = [
+      "Status: running",
+      "Mode: remote-control",
+    ].join("\n");
+
+    execFileMock.mockImplementation(async (_file, args) => {
+      const cmd = args.join(" ");
+      if (cmd === "remote-control status") {
+        return { stdout: winRemoteOut, stderr: "" };
+      }
+      if (cmd === "server status") {
+        return { stdout: minimalServerOut, stderr: "" };
+      }
+      throw new Error(`Unexpected args: ${cmd}`);
+    });
+
+    const status = await getRemoteControlStatus();
+
+    expect(status).toEqual({
+      running: true,
+      statusText: "running",
+      instanceName: "Dani",
+      dashboardUrl: "https://antigravity.google.com",
+      rawOutput: `${winRemoteOut}\n\n${minimalServerOut}`,
+    });
+  });
+
+  it("stopRemoteControl does not call agy server stop when running server is not in remote-control mode", async () => {
+    configStore.values.binaryPath = "agy";
+    const daemonRunningOut = [
+      "Daemon status: running",
+      "Instance name: Dani (find it at https://antigravity.google.com)",
+    ].join("\n");
+    const localServerOut = [
+      "Status: running",
+      "PID: 9912",
+      "Mode: local",
+      "Active turns: 2",
+    ].join("\n");
+
+    execFileMock.mockImplementation(async (_file, args) => {
+      const cmd = args.join(" ");
+      if (cmd === "remote-control stop") {
+        return { stdout: "", stderr: "" };
+      }
+      if (cmd === "remote-control status") {
+        return { stdout: daemonRunningOut, stderr: "" };
+      }
+      if (cmd === "server status") {
+        return { stdout: localServerOut, stderr: "" };
+      }
+      throw new Error(`Unexpected args: ${cmd}`);
+    });
+
+    const status = await stopRemoteControl();
+
+    expect(status.running).toBe(true);
+    expect(status.instanceName).toBe("Dani");
+    expect(execFileMock.mock.calls.map(([, args]) => args)).toEqual([
+      ["remote-control", "stop"],
+      ["remote-control", "status"],
+      ["server", "status"],
+    ]);
+  });
+
+  it("stopRemoteControl stops server when daemon still reports running and server status confirms remote-control mode", async () => {
+    configStore.values.binaryPath = "agy";
+    let running = true;
+
+    execFileMock.mockImplementation(async (_file, args) => {
+      const cmd = args.join(" ");
+      if (cmd === "remote-control stop") {
+        return { stdout: "", stderr: "" };
+      }
+      if (cmd === "remote-control status") {
+        return {
+          stdout: running
+            ? "Daemon status: running\nInstance name: Dani (find it at https://antigravity.google.com)"
+            : "Daemon status: not running\nInstance name: Dani (find it at https://antigravity.google.com)",
+          stderr: "",
+        };
+      }
+      if (cmd === "server status") {
+        return {
+          stdout: running ? runningServerOut : "Status: inactive\n",
+          stderr: "",
+        };
+      }
+      if (cmd === "server stop") {
+        running = false;
+        return { stdout: "Server stopped.\n", stderr: "" };
+      }
+      throw new Error(`Unexpected args: ${cmd}`);
+    });
+
+    const status = await stopRemoteControl();
+
+    expect(status.running).toBe(false);
+    expect(status.instanceName).toBe("Dani");
+    expect(execFileMock.mock.calls.map(([, args]) => args)).toEqual([
+      ["remote-control", "stop"],
+      ["remote-control", "status"],
+      ["server", "status"],
+      ["server", "stop"],
+      ["remote-control", "status"],
+      ["server", "status"],
+    ]);
+  });
+
+  it("stopRemoteControl skips agy server stop when daemon is not registered and server runs in local mode", async () => {
+    configStore.values.binaryPath = "agy";
+    execFileMock.mockImplementation(async (_file, args) => {
+      const cmd = args.join(" ");
+      if (cmd === "remote-control stop") {
+        return { stdout: "", stderr: "" };
+      }
+      if (cmd === "remote-control status") {
+        return { stdout: notRegisteredOut, stderr: "" };
+      }
+      if (cmd === "server status") {
+        return {
+          stdout: "Status: running\nPID: 5120\nMode: local\nActive turns: 1\n",
+          stderr: "",
+        };
+      }
+      throw new Error(`Unexpected args: ${cmd}`);
+    });
+
+    const status = await stopRemoteControl();
+
+    expect(status.running).toBe(false);
+    expect(status.instanceName).toBe("WorkPC");
+    expect(execFileMock.mock.calls.map(([, args]) => args)).toEqual([
+      ["remote-control", "stop"],
+      ["remote-control", "status"],
+      ["server", "status"],
+    ]);
+  });
+
+  it("restartRemoteControl runs agy server restart without --force when Mode: remote-control is confirmed and polls until running", async () => {
+    vi.useFakeTimers();
+    configStore.values.binaryPath = "agy";
+    let statusChecks = 0;
+    const restartedServerOut = [
+      "Status: running",
+      "PID: 5999",
+      "Address: http://127.0.0.1:55400",
+      "Mode: remote-control",
+      "Version: 1.6.4",
+      "Active turns: 0",
+    ].join("\n");
+
+    execFileMock.mockImplementation(async (_file, args) => {
+      const cmd = args.join(" ");
+      if (cmd === "server status") {
+        statusChecks += 1;
+        if (statusChecks === 1) {
+          return { stdout: runningServerOut, stderr: "" };
+        }
+        return {
+          stdout: statusChecks < 3 ? "Status: inactive\n" : restartedServerOut,
+          stderr: "",
+        };
+      }
+      if (cmd === "server restart") {
+        return { stdout: "Server restarted.\n", stderr: "" };
+      }
+      if (cmd === "remote-control status") {
+        return { stdout: notRegisteredOut, stderr: "" };
+      }
+      throw new Error(`Unexpected args: ${cmd}`);
+    });
+
+    const promise = restartRemoteControl();
+    await vi.runAllTimersAsync();
+    const status = await promise;
+
+    expect(status).toEqual({
+      running: true,
+      statusText: "running (PID 5999)",
+      instanceName: "WorkPC",
+      dashboardUrl: "https://antigravity.google.com",
+      rawOutput: `${notRegisteredOut}\n\n${restartedServerOut}`,
+    });
+    expect(
+      execFileMock.mock.calls.some(([, args]) => args.includes("--force")),
+    ).toBe(false);
+    expect(
+      execFileMock.mock.calls.filter(([, args]) => args.join(" ") === "server restart"),
+    ).toHaveLength(1);
+  });
+
+  it("restartRemoteControl refuses without calling agy server restart when server is not in remote-control mode", async () => {
+    configStore.values.binaryPath = "agy";
+    const localServerOut = [
+      "Status: running",
+      "PID: 5120",
+      "Mode: local",
+      "Active turns: 0",
+    ].join("\n");
+
+    execFileMock.mockImplementation(async (_file, args) => {
+      const cmd = args.join(" ");
+      if (cmd === "server status") {
+        return { stdout: localServerOut, stderr: "" };
+      }
+      if (cmd === "remote-control status") {
+        return { stdout: notRegisteredOut, stderr: "" };
+      }
+      throw new Error(`Unexpected args: ${cmd}`);
+    });
+
+    const status = await restartRemoteControl();
+
+    expect(status.running).toBe(false);
+    expect(status.error).toMatch(/remote-control mode/i);
+    expect(
+      execFileMock.mock.calls.some(([, args]) => args.join(" ") === "server restart"),
+    ).toBe(false);
+  });
+
+  it("restartRemoteControl surfaces active-turn refusal in status.error without passing --force", async () => {
+    configStore.values.binaryPath = "agy";
+    const activeTurnWarning =
+      "Cannot restart server: 1 active turn in progress. Use --force to restart anyway.";
+
+    execFileMock.mockImplementation(async (_file, args) => {
+      const cmd = args.join(" ");
+      if (cmd === "server status") {
+        return { stdout: runningServerOut, stderr: "" };
+      }
+      if (cmd === "server restart") {
+        throw Object.assign(new Error("exit 1"), { stderr: activeTurnWarning });
+      }
+      if (cmd === "remote-control status") {
+        return { stdout: notRegisteredOut, stderr: "" };
+      }
+      throw new Error(`Unexpected args: ${cmd}`);
+    });
+
+    const status = await restartRemoteControl();
+
+    expect(status.running).toBe(true);
+    expect(status.error).toBe(activeTurnWarning);
+    expect(
+      execFileMock.mock.calls.some(([, args]) => args.includes("--force")),
+    ).toBe(false);
   });
 });
 

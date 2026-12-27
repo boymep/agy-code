@@ -229,6 +229,8 @@ export interface ChatState {
   pendingPermission?: PermissionPrompt;
   pendingElicitation?: ElicitationPrompt;
   error?: string;
+  totalMessages?: number;
+  hasOlderMessages?: boolean;
 }
 
 export interface PersistedWebviewState {
@@ -257,6 +259,12 @@ export interface AuthMethod {
 export type HostToChatMessage =
   | { type: "init"; state: ChatState }
   | { type: "state"; state: ChatState }
+  | {
+      type: "olderMessages";
+      messages: ChatMessage[];
+      hasOlderMessages: boolean;
+      totalMessages: number;
+    }
   | { type: "streamDelta"; messageId: string; delta: string }
   | { type: "thoughtDelta"; messageId: string; delta: string }
   | { type: "toolUpdate"; messageId: string; tool: ToolCall }
@@ -368,6 +376,7 @@ export interface RemoteControlStatus {
   instanceName?: string;
   dashboardUrl: string;
   rawOutput?: string;
+  error?: string;
 }
 
 export interface ArtifactEntry {
@@ -462,13 +471,15 @@ export type ChatToHostMessage =
   | { type: "restartServer" }
   | { type: "resolveImage"; src: string; version?: string; epoch?: number }
   | { type: "startRemote"; name?: string; sessionOnly?: boolean }
+  | { type: "restartRemote" }
   | { type: "stopRemote" }
   | { type: "openUrl"; url: string }
   | { type: "openArtifact"; path: string; mode: "preview" | "source" }
   | { type: "startLogin"; mode: AuthLoginMode }
   | { type: "submitAuthCode"; code: string }
   | { type: "cancelLogin" }
-  | { type: "checkAuthStatus" };
+  | { type: "checkAuthStatus" }
+  | { type: "loadOlderMessages"; beforeId?: string; limit?: number };
 
 export interface QuotaBucket {
   id: string;
@@ -503,3 +514,301 @@ export type SidebarToHostMessage =
   | { type: "startLogin"; mode?: AuthLoginMode }
   | { type: "openLogin" }
   | { type: "cancelLogin" };
+
+function arePartsEquivalent(
+  a: MessagePart[] | undefined,
+  b: MessagePart[] | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB || Boolean(a) !== Boolean(b)) {
+    return false;
+  }
+  if (!a || !b) {
+    return true;
+  }
+  for (let i = 0; i < lenA; i++) {
+    const pa = a[i];
+    const pb = b[i];
+    if (pa.type !== pb.type) {
+      return false;
+    }
+    if (pa.type === "tool" && pb.type === "tool") {
+      if (pa.toolCallId !== pb.toolCallId) {
+        return false;
+      }
+    } else if (pa.type !== "tool" && pb.type !== "tool") {
+      if (pa.text !== pb.text) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function areToolsEquivalent(
+  a: ToolCall[] | undefined,
+  b: ToolCall[] | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) {
+    return false;
+  }
+  if (!a || !b) {
+    return true;
+  }
+  for (let i = 0; i < lenA; i++) {
+    const ta = a[i];
+    const tb = b[i];
+    if (ta === tb) {
+      continue;
+    }
+    if (
+      ta.id !== tb.id ||
+      ta.title !== tb.title ||
+      ta.kind !== tb.kind ||
+      ta.status !== tb.status ||
+      ta.input !== tb.input ||
+      ta.output !== tb.output ||
+      (ta.locations?.length ?? 0) !== (tb.locations?.length ?? 0) ||
+      (ta.images?.length ?? 0) !== (tb.images?.length ?? 0) ||
+      ta.diff?.path !== tb.diff?.path ||
+      ta.diff?.oldText !== tb.diff?.oldText ||
+      ta.diff?.newText !== tb.diff?.newText
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areImagesEquivalent(
+  a: InlineImage[] | undefined,
+  b: InlineImage[] | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) {
+    return false;
+  }
+  if (!a || !b) {
+    return true;
+  }
+  for (let i = 0; i < lenA; i++) {
+    const ia = a[i];
+    const ib = b[i];
+    if (
+      ia.id !== ib.id ||
+      ia.mimeType !== ib.mimeType ||
+      ia.data.length !== ib.data.length ||
+      ia.name !== ib.name
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areAttachmentsEquivalent(
+  a: Attachment[] | undefined,
+  b: Attachment[] | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) {
+    return false;
+  }
+  if (!a || !b) {
+    return true;
+  }
+  for (let i = 0; i < lenA; i++) {
+    const aa = a[i];
+    const ab = b[i];
+    if (
+      aa.id !== ab.id ||
+      aa.name !== ab.name ||
+      aa.path !== ab.path ||
+      aa.mimeType !== ab.mimeType ||
+      aa.kind !== ab.kind ||
+      aa.size !== ab.size
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areAnswersEquivalent(
+  a: ElicitationAnswer[] | undefined,
+  b: ElicitationAnswer[] | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) {
+    return false;
+  }
+  if (!a || !b) {
+    return true;
+  }
+  for (let i = 0; i < lenA; i++) {
+    if (a[i].question !== b[i].question || a[i].answer !== b[i].answer) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areStringArraysEquivalent(
+  a: string[] | undefined,
+  b: string[] | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) {
+    return false;
+  }
+  if (!a || !b) {
+    return true;
+  }
+  for (let i = 0; i < lenA; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function areMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (
+    a.id !== b.id ||
+    a.role !== b.role ||
+    a.tone !== b.tone ||
+    a.text !== b.text ||
+    a.thoughts !== b.thoughts ||
+    Boolean(a.streaming) !== Boolean(b.streaming) ||
+    a.timestamp !== b.timestamp ||
+    a.action?.id !== b.action?.id ||
+    a.action?.label !== b.action?.label ||
+    a.selection?.filePath !== b.selection?.filePath ||
+    a.selection?.startLine !== b.selection?.startLine ||
+    a.selection?.endLine !== b.selection?.endLine ||
+    a.selection?.text !== b.selection?.text
+  ) {
+    return false;
+  }
+  return (
+    arePartsEquivalent(a.parts, b.parts) &&
+    areToolsEquivalent(a.tools, b.tools) &&
+    areImagesEquivalent(a.images, b.images) &&
+    areAttachmentsEquivalent(a.attachments, b.attachments) &&
+    areStringArraysEquivalent(a.masked, b.masked) &&
+    areAnswersEquivalent(a.answers, b.answers)
+  );
+}
+
+export function reconcileMessages(
+  current: ChatMessage[],
+  incoming: ChatMessage[],
+): ChatMessage[] {
+  if (current.length === 0) {
+    return incoming.length === 0 ? current : [...incoming];
+  }
+  const byId = new Map<string, ChatMessage>();
+  for (const msg of current) {
+    byId.set(msg.id, msg);
+  }
+  let allSameOrderAndRef = current.length === incoming.length;
+  const next: ChatMessage[] = new Array(incoming.length);
+  for (let i = 0; i < incoming.length; i++) {
+    const inc = incoming[i];
+    const prev = byId.get(inc.id);
+    const chosen = prev && areMessagesEquivalent(prev, inc) ? prev : inc;
+    next[i] = chosen;
+    if (allSameOrderAndRef && chosen !== current[i]) {
+      allSameOrderAndRef = false;
+    }
+  }
+  return allSameOrderAndRef ? current : next;
+}
+
+export function reconcileChatState(
+  target: ChatState,
+  incoming: ChatState,
+): void {
+  const sameSession =
+    Boolean(target.sessionId) && target.sessionId === incoming.sessionId;
+
+  if (target.sessionId !== incoming.sessionId) {
+    target.sessionId = incoming.sessionId;
+  }
+  if (target.title !== incoming.title) {
+    target.title = incoming.title;
+  }
+  if (target.cwd !== incoming.cwd) {
+    target.cwd = incoming.cwd;
+  }
+  if (target.queueBehavior !== incoming.queueBehavior) {
+    target.queueBehavior = incoming.queueBehavior;
+  }
+  if (target.running !== incoming.running) {
+    target.running = incoming.running;
+  }
+  if (target.loading !== incoming.loading) {
+    target.loading = incoming.loading;
+  }
+  if (target.revealLabel !== incoming.revealLabel) {
+    target.revealLabel = incoming.revealLabel;
+  }
+  if (target.currentModeId !== incoming.currentModeId) {
+    target.currentModeId = incoming.currentModeId;
+  }
+  if (target.error !== incoming.error) {
+    target.error = incoming.error;
+  }
+  if (target.totalMessages !== incoming.totalMessages) {
+    target.totalMessages = incoming.totalMessages;
+  }
+  if (target.hasOlderMessages !== incoming.hasOlderMessages) {
+    target.hasOlderMessages = incoming.hasOlderMessages;
+  }
+
+  target.queued = incoming.queued;
+  target.configOptions = incoming.configOptions;
+  target.modes = incoming.modes;
+  target.commands = incoming.commands;
+  target.usage = incoming.usage;
+  target.selection = incoming.selection;
+  target.pendingPermission = incoming.pendingPermission;
+  target.pendingElicitation = incoming.pendingElicitation;
+
+  if (!sameSession) {
+    target.messages = [...incoming.messages];
+  } else {
+    const nextMessages = reconcileMessages(target.messages, incoming.messages);
+    if (nextMessages !== target.messages) {
+      target.messages = nextMessages;
+    }
+  }
+}

@@ -130,10 +130,17 @@ export interface AcpTransport {
   close: () => void;
 }
 
+export type AcpMcpServer = Record<string, unknown>;
+
+export interface SessionStartOptions {
+  mcpServers?: readonly AcpMcpServer[];
+}
+
 export interface AcpClientOptions {
   binaryPath?: string;
   getBinaryPath?: () => string;
   getEnv?: () => NodeJS.ProcessEnv;
+  getMcpServers?: () => readonly AcpMcpServer[];
   createTransport?: () => AcpTransport;
   log?: (line: string) => void;
   requestTimeoutMs?: number;
@@ -148,6 +155,7 @@ interface PendingRequest {
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const LOAD_TIMEOUT_MS = 60_000;
+const CLOSE_TIMEOUT_MS = 5_000;
 const MAX_DROPPED_LINE_LOG = 200;
 
 export function parseJsonRpcLine(line: string): JsonRpcMessage | null {
@@ -363,6 +371,32 @@ function normalizeAuthMethods(raw: unknown): AuthMethod[] {
   return methods;
 }
 
+function hasCloseSessionCapability(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object") {
+    return false;
+  }
+  const obj = raw as Record<string, unknown>;
+  const candidates = [obj.agentCapabilities, obj.agent_capabilities, obj];
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== "object") {
+      continue;
+    }
+    const caps = candidate as Record<string, unknown>;
+    const sessionCaps =
+      (caps.sessionCapabilities && typeof caps.sessionCapabilities === "object"
+        ? (caps.sessionCapabilities as Record<string, unknown>)
+        : undefined) ??
+      (caps.session_capabilities &&
+      typeof caps.session_capabilities === "object"
+        ? (caps.session_capabilities as Record<string, unknown>)
+        : undefined);
+    if (sessionCaps?.close) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export class AcpClient {
   private readonly options: AcpClientOptions;
   private readonly timeoutMs: number;
@@ -370,6 +404,7 @@ export class AcpClient {
   private startPromise?: Promise<void>;
   private status: ServerStatus = "idle";
   private authMethods: AuthMethod[] = [];
+  private supportsCloseSession = false;
   private nextId = 1;
   private generation = 0;
   private buffer = "";
@@ -380,6 +415,8 @@ export class AcpClient {
   private readonly elicitationListeners = new Set<(req: AcpElicitationRequest) => void>();
   private readonly statusListeners = new Set<(status: ServerStatus, message?: string) => void>();
   private readonly pendingServerCancels = new Set<() => void>();
+  private readonly sessionMcpServers = new Map<string, AcpMcpServer[]>();
+  private lastMcpServers?: AcpMcpServer[];
 
   constructor(options: AcpClientOptions = {}) {
     this.options = options;
@@ -388,6 +425,10 @@ export class AcpClient {
 
   getStatus(): ServerStatus {
     return this.status;
+  }
+
+  isAlive(): boolean {
+    return this.status === "ready" && this.isTransportAlive(this.transport);
   }
 
   getAuthMethods(): AuthMethod[] {
@@ -415,8 +456,14 @@ export class AcpClient {
   }
 
   async ensureStarted(): Promise<void> {
-    if (this.transport && this.status === "ready") {
+    if (this.status === "ready" && this.isTransportAlive(this.transport)) {
       return;
+    }
+    if (this.transport && !this.isTransportAlive(this.transport)) {
+      this.handleTransportFailure(
+        this.transport,
+        "ACP transport stream is no longer writable",
+      );
     }
     if (this.startPromise) {
       return this.startPromise;
@@ -468,22 +515,52 @@ export class AcpClient {
     return sessions;
   }
 
-  async newSession(cwd: string): Promise<SessionConfigState> {
+  async newSession(
+    cwd: string,
+    options?: SessionStartOptions,
+  ): Promise<SessionConfigState> {
     await this.ensureStarted();
-    const res = await this.request("session/new", { cwd, mcpServers: [] });
-    return normalizeSessionResponse("", res);
+    const mcpServers = this.resolveMcpServers(undefined, options?.mcpServers);
+    if (options?.mcpServers !== undefined) {
+      this.lastMcpServers = [...options.mcpServers];
+    }
+    const res = await this.request("session/new", { cwd, mcpServers });
+    const state = normalizeSessionResponse("", res);
+    if (
+      state.sessionId &&
+      (options?.mcpServers !== undefined || mcpServers.length > 0)
+    ) {
+      this.sessionMcpServers.set(state.sessionId, [...mcpServers]);
+    }
+    return state;
   }
 
-  async loadSession(sessionId: string, cwd: string): Promise<SessionConfigState> {
+  async loadSession(
+    sessionId: string,
+    cwd: string,
+    options?: SessionStartOptions,
+  ): Promise<SessionConfigState> {
     await this.ensureStarted();
+    const mcpServers = this.resolveMcpServers(sessionId, options?.mcpServers);
+    if (options?.mcpServers !== undefined) {
+      this.sessionMcpServers.set(sessionId, [...options.mcpServers]);
+      this.lastMcpServers = [...options.mcpServers];
+    }
     try {
       const res = await this.request(
         "session/load",
-        { sessionId, cwd, mcpServers: [] },
+        { sessionId, cwd, mcpServers },
         LOAD_TIMEOUT_MS,
       );
       return normalizeSessionResponse(sessionId, res);
     } catch (loadErr) {
+      if (
+        !this.transport ||
+        this.status !== "ready" ||
+        isAuthRequiredError(loadErr)
+      ) {
+        throw loadErr;
+      }
       this.options.log?.(
         `session/load failed for ${sessionId}, trying session/resume: ${
           loadErr instanceof Error ? loadErr.message : String(loadErr)
@@ -491,10 +568,25 @@ export class AcpClient {
       );
       const res = await this.request(
         "session/resume",
-        { sessionId, cwd, mcpServers: [] },
+        { sessionId, cwd, mcpServers },
         LOAD_TIMEOUT_MS,
       );
       return normalizeSessionResponse(sessionId, res);
+    }
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    if (!sessionId || !this.supportsCloseSession || !this.isAlive()) {
+      return;
+    }
+    try {
+      await this.request("session/close", { sessionId }, CLOSE_TIMEOUT_MS);
+    } catch (err) {
+      this.options.log?.(
+        `session/close failed for ${sessionId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
     }
   }
 
@@ -579,6 +671,37 @@ export class AcpClient {
       }
       this.onData(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
     });
+    transport.input.on("error", (err: Error) => {
+      this.handleTransportFailure(
+        transport,
+        `ACP stdout error: ${err.message}`,
+      );
+    });
+    transport.input.on("end", () => {
+      this.handleTransportFailure(
+        transport,
+        "ACP stdout stream closed unexpectedly",
+      );
+    });
+    transport.input.on("close", () => {
+      this.handleTransportFailure(
+        transport,
+        "ACP stdout stream closed unexpectedly",
+      );
+    });
+
+    transport.output.on("error", (err: Error) => {
+      this.handleTransportFailure(
+        transport,
+        `ACP stdin error: ${err.message}`,
+      );
+    });
+    transport.output.on("close", () => {
+      this.handleTransportFailure(
+        transport,
+        "ACP stdin stream closed unexpectedly",
+      );
+    });
 
     transport.stderr?.setEncoding("utf8");
     transport.stderr?.on("data", (chunk: string | Buffer) => {
@@ -589,18 +712,16 @@ export class AcpClient {
         }
       }
     });
+    transport.stderr?.on("error", (err: Error) => {
+      this.options.log?.(`[stderr] stream error: ${err.message}`);
+    });
 
     transport.onExit?.((code, signal) => {
-      if (this.transport !== transport) {
-        return;
-      }
-      const wasStopping = this.stopping;
-      const reason = `ACP process exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
-      this.options.log?.(reason);
-      this.cleanupTransport(new Error(reason));
-      if (!wasStopping) {
-        this.setStatus("error", reason);
-      }
+      this.handleTransportFailure(
+        transport,
+        `ACP process exited (code=${code ?? "null"}, signal=${signal ?? "null"})`,
+        false,
+      );
     });
 
     try {
@@ -617,6 +738,7 @@ export class AcpClient {
         return;
       }
       this.authMethods = normalizeAuthMethods(initResult);
+      this.supportsCloseSession = hasCloseSessionCapability(initResult);
       this.setStatus("ready");
     } catch (err) {
       if (this.generation !== gen || this.stopping || this.transport !== transport) {
@@ -652,7 +774,9 @@ export class AcpClient {
       },
       close: () => {
         if (!child.killed) {
-          child.kill();
+          try {
+            child.kill();
+          } catch {}
         }
       },
     };
@@ -678,13 +802,79 @@ export class AcpClient {
     this.startPromise = undefined;
     const transport = this.transport;
     this.cleanupTransport(new Error(errorMessage ?? "ACP client stopped"));
-    transport?.close();
+    try {
+      transport?.close();
+    } catch {}
     this.setStatus(isError ? "error" : "idle", errorMessage);
+  }
+
+  private resolveMcpServers(
+    sessionId?: string,
+    explicit?: readonly AcpMcpServer[],
+  ): AcpMcpServer[] {
+    if (explicit !== undefined) {
+      return [...explicit];
+    }
+    if (sessionId) {
+      const remembered = this.sessionMcpServers.get(sessionId);
+      if (remembered) {
+        return [...remembered];
+      }
+    }
+    const configured = this.options.getMcpServers?.();
+    if (configured) {
+      return [...configured];
+    }
+    if (this.lastMcpServers) {
+      return [...this.lastMcpServers];
+    }
+    return [];
+  }
+
+  private isTransportAlive(transport: AcpTransport | undefined): boolean {
+    if (!transport) {
+      return false;
+    }
+    const { input, output } = transport;
+    if (
+      output.destroyed ||
+      output.writableEnded ||
+      output.writableFinished ||
+      output.writable === false
+    ) {
+      return false;
+    }
+    if (input.destroyed || input.readableEnded) {
+      return false;
+    }
+    return true;
+  }
+
+  private handleTransportFailure(
+    transport: AcpTransport,
+    reason: string,
+    closeTransport = true,
+  ): void {
+    if (this.transport !== transport) {
+      return;
+    }
+    const wasStopping = this.stopping;
+    this.options.log?.(reason);
+    this.cleanupTransport(new Error(reason));
+    if (closeTransport) {
+      try {
+        transport.close();
+      } catch {}
+    }
+    if (!wasStopping) {
+      this.setStatus("error", reason);
+    }
   }
 
   private cleanupTransport(err: Error): void {
     this.transport = undefined;
     this.buffer = "";
+    this.supportsCloseSession = false;
     for (const [, entry] of this.pending) {
       if (entry.timer) {
         clearTimeout(entry.timer);
@@ -711,7 +901,11 @@ export class AcpClient {
     params: unknown,
     timeoutMs: number = this.timeoutMs,
   ): Promise<unknown> {
-    if (!this.transport) {
+    const transport = this.transport;
+    if (!transport || !this.isTransportAlive(transport)) {
+      if (transport) {
+        this.handleTransportFailure(transport, "ACP transport is not connected");
+      }
       return Promise.reject(new Error("ACP transport is not connected"));
     }
     const id = this.nextId++;
@@ -724,22 +918,69 @@ export class AcpClient {
         }, timeoutMs);
       }
       this.pending.set(id, entry);
-      this.writeMessage({ jsonrpc: "2.0", id, method, params });
+      const written = this.writeMessageTo(transport, {
+        jsonrpc: "2.0",
+        id,
+        method,
+        params,
+      });
+      if (!written && this.pending.has(id)) {
+        this.pending.delete(id);
+        if (entry.timer) {
+          clearTimeout(entry.timer);
+        }
+        reject(new Error(`Failed to write ACP request: ${method}`));
+      }
     });
   }
 
-  private writeMessage(message: JsonRpcMessage): void {
-    this.writeMessageTo(this.transport, message);
+  private writeMessage(message: JsonRpcMessage): boolean {
+    return this.writeMessageTo(this.transport, message);
   }
 
   private writeMessageTo(
     transport: AcpTransport | undefined,
     message: JsonRpcMessage,
-  ): void {
+  ): boolean {
     if (!transport || this.transport !== transport) {
-      return;
+      return false;
     }
-    transport.output.write(`${JSON.stringify(message)}\n`);
+    const out = transport.output;
+    if (
+      out.destroyed ||
+      out.writableEnded ||
+      out.writableFinished ||
+      out.writable === false
+    ) {
+      this.handleTransportFailure(transport, "ACP stdin stream is closed");
+      return false;
+    }
+    let payload: string;
+    try {
+      payload = `${JSON.stringify(message)}\n`;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.options.log?.(`Failed to serialize ACP message: ${reason}`);
+      return false;
+    }
+    try {
+      out.write(payload, (err) => {
+        if (err) {
+          this.handleTransportFailure(
+            transport,
+            `ACP stdin write failed: ${err.message}`,
+          );
+        }
+      });
+      return true;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.handleTransportFailure(
+        transport,
+        `ACP stdin write failed: ${reason}`,
+      );
+      return false;
+    }
   }
 
   private onData(chunk: string): void {

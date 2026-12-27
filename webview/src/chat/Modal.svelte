@@ -53,6 +53,7 @@
     onReloadWindow: () => void;
     onRestartServer: () => void;
     onStartRemote: (name?: string, sessionOnly?: boolean) => void;
+    onRestartRemote: () => void;
     onStopRemote: () => void;
     onOpenUrl: (url: string) => void;
     onCopy: (text: string) => void;
@@ -149,6 +150,7 @@
     onReloadWindow,
     onRestartServer,
     onStartRemote,
+    onRestartRemote,
     onStopRemote,
     onOpenUrl,
     onCopy,
@@ -178,6 +180,7 @@
   let remoteName = $state("");
   let remoteNameDirty = $state(false);
   let remoteSessionOnly = $state(false);
+  let remoteAction = $state<"start" | "restart" | "stop" | null>(null);
   let copiedUrl = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -252,7 +255,14 @@
     remoteName = "";
     remoteNameDirty = false;
     remoteSessionOnly = false;
+    remoteAction = null;
     copiedUrl = false;
+  });
+
+  $effect(() => {
+    if (!loading) {
+      remoteAction = null;
+    }
   });
 
   $effect(() => {
@@ -368,8 +378,25 @@
     if (loading) {
       return;
     }
+    remoteAction = "start";
     const trimmed = remoteName.trim();
     onStartRemote(trimmed || undefined, remoteSessionOnly);
+  }
+
+  function triggerRestartRemote(): void {
+    if (loading) {
+      return;
+    }
+    remoteAction = "restart";
+    onRestartRemote();
+  }
+
+  function triggerStopRemote(): void {
+    if (loading) {
+      return;
+    }
+    remoteAction = "stop";
+    onStopRemote();
   }
 
   function copyRemoteUrl(url: string): void {
@@ -1187,7 +1214,7 @@
                     type="button"
                     class="btn"
                     disabled={loading}
-                    onclick={onStopRemote}
+                    onclick={triggerStopRemote}
                   >
                     Stop
                   </button>
@@ -1197,19 +1224,30 @@
                   class="btn btn-primary"
                   disabled={loading}
                 >
-                  {loading ? "Starting…" : "Start remote control"}
+                  {loading && remoteAction === "start" ? "Starting…" : "Start remote control"}
                 </button>
               </div>
             </form>
           {:else}
+            <p class="remote-note">
+              VS Code and Remote Control run in separate agy processes. If web or mobile shows an outdated chat after messaging here, restart the remote server to reload history from disk.
+            </p>
             <div class="remote-actions">
+              <button
+                type="button"
+                class="btn"
+                disabled={loading}
+                onclick={triggerRestartRemote}
+              >
+                {loading && remoteAction === "restart" ? "Restarting…" : "Restart remote server"}
+              </button>
               <button
                 type="button"
                 class="btn btn-danger"
                 disabled={loading}
-                onclick={onStopRemote}
+                onclick={triggerStopRemote}
               >
-                {loading ? "Stopping…" : "Stop remote control"}
+                {loading && remoteAction === "stop" ? "Stopping…" : "Stop remote control"}
               </button>
             </div>
           {/if}
@@ -2153,10 +2191,22 @@
     line-height: 1.35;
   }
 
+  .remote-note {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: var(--agy-r-md);
+    background: var(--agy-surface-1);
+    border: 1px solid var(--agy-border);
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--agy-fg-muted);
+  }
+
   .remote-actions {
     display: flex;
     align-items: center;
     justify-content: flex-end;
+    flex-wrap: wrap;
     gap: 6px;
   }
 

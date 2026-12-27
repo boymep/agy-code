@@ -3261,4 +3261,163 @@ test.describe("Chat webview", () => {
 
     errors.assertClean();
   });
+
+  test("windowed history loads earlier messages on scroll and click with exact scroll preservation", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+
+    const makeHistoryMessages = (start: number, count: number) =>
+      Array.from({ length: count }, (_, offset) => {
+        const idx = start + offset;
+        return {
+          id: `hist-${idx}`,
+          role: (idx % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+          text: `History entry #${idx} — line 1\nHistory entry #${idx} — line 2`,
+          timestamp: 10_000 + idx,
+        };
+      });
+
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        messages: makeHistoryMessages(40, 40),
+        totalMessages: 80,
+        hasOlderMessages: true,
+      }),
+    });
+
+    const olderBar = page.locator(".older-messages-bar");
+    const olderBtn = olderBar.getByRole("button");
+    await expect(olderBtn).toBeVisible();
+    await expect(olderBtn).toHaveText("Show earlier messages (40)");
+
+    // Wait for initial rAF scroll-to-bottom to settle
+    await expect
+      .poll(async () =>
+        page.locator(".stream").evaluate((el) => ({
+          scrollTop: el.scrollTop,
+          distance: el.scrollHeight - el.scrollTop - el.clientHeight,
+        }))
+      )
+      .toEqual(
+        expect.objectContaining({
+          scrollTop: expect.any(Number),
+        })
+      );
+    const initialScroll = await page.locator(".stream").evaluate((el) => ({
+      scrollTop: el.scrollTop,
+      distance: el.scrollHeight - el.scrollTop - el.clientHeight,
+    }));
+    expect(initialScroll.scrollTop).toBeGreaterThan(120);
+    expect(initialScroll.distance).toBeLessThanOrEqual(4);
+
+    // Initial mount must NOT auto-fire loadOlderMessages
+    const initialPosted = await getPosted<ChatToHostMessage>(page);
+    expect(
+      initialPosted.filter((m) => m.type === "loadOlderMessages")
+    ).toEqual([]);
+    await clearPosted(page);
+
+    // Scroll near top (<= 120px) -> auto-triggers loadOlderMessages
+    await page.locator(".stream").evaluate((el) => {
+      el.scrollTop = 60;
+      el.dispatchEvent(new Event("scroll"));
+    });
+
+    await expect(olderBtn).toContainText("Loading earlier messages...");
+    await expect(olderBtn).toBeDisabled();
+    let posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toContainEqual({
+      type: "loadOlderMessages",
+      beforeId: "hist-40",
+      limit: 40,
+    });
+
+    // Anchor check: measure hist-40 position in viewport before prepending
+    const anchorBeforeScrollLoad = await page
+      .locator(".user-text", { hasText: "History entry #40 — line 1" })
+      .evaluate((el) => el.getBoundingClientRect().top);
+
+    await sendHostMessage(page, {
+      type: "olderMessages",
+      messages: makeHistoryMessages(20, 20),
+      hasOlderMessages: true,
+      totalMessages: 80,
+    });
+
+    await expect(olderBtn).toBeEnabled();
+    await expect(olderBtn).toHaveText("Show earlier messages (20)");
+    await expect(
+      page.locator(".user-text", { hasText: "History entry #20 — line 1" })
+    ).toHaveCount(1);
+
+    // Wait a frame and assert scrollTop stayed anchored on hist-40 (neither jumped to top nor bottom)
+    await page.evaluate(
+      () => new Promise<void>((r) => requestAnimationFrame(() => r()))
+    );
+    const afterFirstLoad = await page.locator(".stream").evaluate((el) => ({
+      scrollTop: el.scrollTop,
+      distance: el.scrollHeight - el.scrollTop - el.clientHeight,
+    }));
+    expect(afterFirstLoad.scrollTop).toBeGreaterThan(200);
+    expect(afterFirstLoad.distance).toBeGreaterThan(100);
+    const anchorAfterScrollLoad = await page
+      .locator(".user-text", { hasText: "History entry #40 — line 1" })
+      .evaluate((el) => el.getBoundingClientRect().top);
+    expect(Math.abs(anchorAfterScrollLoad - anchorBeforeScrollLoad)).toBeLessThanOrEqual(4);
+
+    // Part 2: Click button directly (short non-overflowing session where auto-load does not fire)
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        sessionId: "session-click-older",
+        messages: makeHistoryMessages(20, 4),
+        totalMessages: 24,
+        hasOlderMessages: true,
+      }),
+    });
+    await expect(olderBtn).toBeVisible();
+    await expect(olderBtn).toHaveText("Show earlier messages (20)");
+    await clearPosted(page);
+
+    await olderBtn.click();
+    await expect(olderBtn).toContainText("Loading earlier messages...");
+    posted = await getPosted<ChatToHostMessage>(page);
+    expect(posted).toContainEqual({
+      type: "loadOlderMessages",
+      beforeId: "hist-20",
+      limit: 40,
+    });
+
+    await sendHostMessage(page, {
+      type: "olderMessages",
+      messages: makeHistoryMessages(0, 20),
+      hasOlderMessages: false,
+      totalMessages: 24,
+    });
+
+    await expect(olderBar).toHaveCount(0);
+    await expect(
+      page.locator(".user-text", { hasText: "History entry #0 — line 1" })
+    ).toHaveCount(1);
+
+    await page.evaluate(
+      () => new Promise<void>((r) => requestAnimationFrame(() => r()))
+    );
+    const afterFinalLoad = await page.locator(".stream").evaluate((el) => ({
+      scrollTop: el.scrollTop,
+      rectTop: el.getBoundingClientRect().top,
+      rectBottom: el.getBoundingClientRect().bottom,
+    }));
+    expect(afterFinalLoad.scrollTop).toBeGreaterThan(200);
+    const anchorAfterClick = await page
+      .locator(".user-text", { hasText: "History entry #20 — line 1" })
+      .evaluate((el) => el.getBoundingClientRect().top);
+    expect(anchorAfterClick).toBeGreaterThanOrEqual(afterFinalLoad.rectTop);
+    expect(anchorAfterClick).toBeLessThanOrEqual(afterFinalLoad.rectBottom);
+
+    errors.assertClean();
+  });
 });

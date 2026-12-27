@@ -2,6 +2,11 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.27
+- Focus VS Code and reveal the matching chat tab when clicking OS notifications: register a `vscode://boymep.agy-code/focus` URI handler, add protocol launch activation and verified VS Code `AppUserModelID` on Windows toasts, and use `terminal-notifier` when available on macOS.
+- Harden Remote Control & ACP reliability: stop auto-cancelling permissions/elicitations or dropping live chunks during active remote turns, call `session/close` before quiet refresh to evict stale in-memory cache, prevent `session_info_update` and clock skew from suppressing sync, preempt in-flight refresh on send, fix rapid double-send race in interrupt mode, re-probe remote status & sync hidden tabs on focus, recover stuck turns on ACP transport errors/disconnects, guard `stopRemoteControl` against stopping local servers, and add a **Restart remote server** action + split-process sync note in `/remote`.
+- Improve long-conversation performance with host-windowed history (latest 40 messages on open + top scroll auto-load and **Show earlier messages** button with exact scroll anchoring), in-place webview state reconciliation, bounded LRU Markdown caching, `requestAnimationFrame`-batched streaming/autoscroll, and scoped image revalidation.
+
 ## 0.1.26
 - Add Antigravity sign-in form in chat and the Sessions sidebar (replacing raw `-32000` errors) with default-browser Google OAuth (`agy login`), authorization-code fallback (`agy login --no-browser`), `/login` (`/auth`) slash command, `Agy Code: Sign In` command, and automatic ACP restart + tab recovery after signing in.
 - Fix stuck "Drop files to attach" overlay after Shift-clicks or interrupted drags: add top-priority `Escape` dismissal (without cancelling active turns), suppress internal webview drags, and auto-clear on pointer movement, click, blur, or leave.

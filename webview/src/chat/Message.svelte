@@ -1,4 +1,46 @@
+<script module lang="ts">
+  interface ResolvedImage {
+    dataUrl?: string;
+    error?: string;
+    version?: string;
+  }
+
+  const resolvedEntryIds = new WeakMap<ResolvedImage, number>();
+  let nextResolvedEntryId = 1;
+
+  function getResolvedEntryId(entry: ResolvedImage | undefined): number {
+    if (!entry) {
+      return 0;
+    }
+    let id = resolvedEntryIds.get(entry);
+    if (id === undefined) {
+      id = nextResolvedEntryId++;
+      resolvedEntryIds.set(entry, id);
+    }
+    return id;
+  }
+
+  function buildResolvedKey(
+    srcs: readonly string[],
+    resolved: Record<string, ResolvedImage>,
+  ): string {
+    let key = "";
+    for (let i = 0; i < srcs.length; i++) {
+      if (i > 0) {
+        key += "\0";
+      }
+      const src = srcs[i];
+      const entry = resolved[src];
+      key += entry
+        ? `${src}=${getResolvedEntryId(entry)}:${entry.dataUrl ? 1 : 0}:${entry.version ?? ""}:${entry.error ?? ""}`
+        : `${src}=0`;
+    }
+    return key;
+  }
+</script>
+
 <script lang="ts">
+  import { untrack } from "svelte";
   import type {
     ChatMessage,
     MessagePart,
@@ -6,13 +48,11 @@
     ToolCall,
     ToolDiff,
   } from "../../../src/types";
-  import { extractLinkedImageHrefs, renderMarkdown } from "./markdown";
-
-  interface ResolvedImage {
-    dataUrl?: string;
-    error?: string;
-    version?: string;
-  }
+  import {
+    EMPTY_IMAGE_REFS,
+    extractMessageImageRefs,
+    renderMarkdown,
+  } from "./markdown";
 
   interface PreviewImage {
     src: string;
@@ -189,18 +229,38 @@
     return blocks;
   });
 
-  const linkedImageHrefs = $derived.by(() => {
+  const imageRefs = $derived.by(() => {
     if (message.role !== "assistant") {
-      return [] as string[];
+      return EMPTY_IMAGE_REFS;
     }
-    const source = message.parts?.length
-      ? message.parts
-          .filter((p): p is { type: "text"; text: string } => p.type === "text")
-          .map((p) => p.text)
-          .join("\n\n")
-      : message.text;
-    return extractLinkedImageHrefs(source);
+    if (message.parts?.length) {
+      const texts: string[] = [];
+      for (const p of message.parts) {
+        if (p.type === "text" && p.text) {
+          texts.push(p.text);
+        }
+      }
+      return extractMessageImageRefs(texts);
+    }
+    return message.text
+      ? extractMessageImageRefs([message.text])
+      : EMPTY_IMAGE_REFS;
   });
+
+  const linkedImageHrefs = $derived(imageRefs.linked);
+  const embeddedLocalSrcs = $derived(imageRefs.embedded);
+
+  const embeddedResolvedKey = $derived(
+    embeddedLocalSrcs.length > 0
+      ? buildResolvedKey(embeddedLocalSrcs, resolvedImages)
+      : ""
+  );
+
+  const linkedResolvedKey = $derived(
+    linkedImageHrefs.length > 0
+      ? buildResolvedKey(linkedImageHrefs, resolvedImages)
+      : ""
+  );
 
   function imageLabel(href: string): string {
     const clean = href.split(/[?#]/, 1)[0];
@@ -238,16 +298,19 @@
         });
       }
     }
-    for (const href of linkedImageHrefs) {
-      const dataUrl = resolvedImages[href]?.dataUrl;
-      if (dataUrl) {
-        list.push({
-          id: `linked:${href}`,
-          src: dataUrl,
-          alt: imageLabel(href),
-          filePath: href,
-          localSrc: href,
-        });
+    if (linkedResolvedKey) {
+      const resolved = untrack(() => resolvedImages);
+      for (const href of linkedImageHrefs) {
+        const dataUrl = resolved[href]?.dataUrl;
+        if (dataUrl) {
+          list.push({
+            id: `linked:${href}`,
+            src: dataUrl,
+            alt: imageLabel(href),
+            filePath: href,
+            localSrc: href,
+          });
+        }
       }
     }
     return list;
@@ -372,20 +435,27 @@
   }
 
   $effect(() => {
+    if (!linkedResolvedKey) {
+      return;
+    }
+    const resolved = untrack(() => resolvedImages);
     for (const href of linkedImageHrefs) {
-      if (!resolvedImages[href]) {
+      if (!resolved[href]) {
         onResolveImage(href);
       }
     }
   });
 
   $effect(() => {
+    if (!embeddedResolvedKey) {
+      return;
+    }
     const el = bodyEl;
     renderBlocks;
-    const resolved = resolvedImages;
     if (!el) {
       return;
     }
+    const resolved = untrack(() => resolvedImages);
     const imgs = el.querySelectorAll<HTMLImageElement>("img[data-local-src]");
     for (const img of imgs) {
       const raw = img.dataset.localSrc;
@@ -881,6 +951,7 @@
 <style>
   .msg {
     width: 100%;
+    contain: layout style;
   }
 
   .answer-card {

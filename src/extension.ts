@@ -26,6 +26,18 @@ function readConfig(): AgyConfig {
   };
 }
 
+export function handleExtensionUri(
+  uri: Pick<vscode.Uri, "path" | "query">,
+  chat: Pick<ChatController, "focusSession">,
+): boolean {
+  if (uri.path !== "/focus" && !uri.path.startsWith("/focus/")) {
+    return false;
+  }
+  const params = new URLSearchParams(uri.query);
+  const sessionId = params.get("session")?.trim();
+  return chat.focusSession(sessionId || undefined);
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel("Agy Code");
   const acp = new AcpClient({
@@ -114,6 +126,11 @@ export function activate(context: vscode.ExtensionContext): void {
       DIFF_SCHEME,
       diffProvider,
     ),
+    vscode.window.registerUriHandler({
+      handleUri(uri: vscode.Uri) {
+        handleExtensionUri(uri, chat);
+      },
+    }),
     vscode.window.registerWebviewViewProvider("agyCode.sessions", sidebar, {
       webviewOptions: { retainContextWhenHidden: true },
     }),

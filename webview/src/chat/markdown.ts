@@ -1,8 +1,112 @@
 import { Marked, type Tokens } from "marked";
 
 const LOCAL_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg)$/i;
+const MAYBE_LOCAL_IMAGE_RE = /\.(?:png|jpe?g|gif|webp|svg)/i;
 const URI_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 const WIN_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
+
+const MAX_CACHE_ENTRIES = 500;
+const MAX_CACHE_CHARS = 4_000_000;
+const MAX_ENTRY_CHARS = 500_000;
+
+interface CacheEntry<T> {
+  value: T;
+  weight: number;
+}
+
+class BoundedLruCache<T> {
+  private readonly map = new Map<string, CacheEntry<T>>();
+  private totalWeight = 0;
+  hits = 0;
+  misses = 0;
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly maxWeight: number,
+    private readonly maxEntryWeight: number,
+  ) {}
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  get(key: string): T | undefined {
+    const entry = this.map.get(key);
+    if (!entry) {
+      this.misses += 1;
+      return undefined;
+    }
+    this.hits += 1;
+    this.map.delete(key);
+    this.map.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: string, value: T, weight: number): void {
+    if (weight > this.maxEntryWeight) {
+      return;
+    }
+    const existing = this.map.get(key);
+    if (existing) {
+      this.totalWeight -= existing.weight;
+      this.map.delete(key);
+    }
+    while (
+      this.map.size >= this.maxEntries ||
+      (this.map.size > 0 && this.totalWeight + weight > this.maxWeight)
+    ) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      const oldest = this.map.get(oldestKey);
+      this.map.delete(oldestKey);
+      if (oldest) {
+        this.totalWeight -= oldest.weight;
+      }
+    }
+    this.map.set(key, { value, weight });
+    this.totalWeight += weight;
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.totalWeight = 0;
+    this.hits = 0;
+    this.misses = 0;
+  }
+}
+
+export interface MarkdownImageRefs {
+  readonly embedded: readonly string[];
+  readonly linked: readonly string[];
+}
+
+interface CachedImageRefs extends MarkdownImageRefs {
+  readonly rawLinked: readonly string[];
+}
+
+const EMPTY_HREFS: readonly string[] = Object.freeze([]);
+export const EMPTY_IMAGE_REFS: MarkdownImageRefs = Object.freeze({
+  embedded: EMPTY_HREFS,
+  linked: EMPTY_HREFS,
+});
+const EMPTY_CACHED_IMAGE_REFS: CachedImageRefs = Object.freeze({
+  embedded: EMPTY_HREFS,
+  rawLinked: EMPTY_HREFS,
+  linked: EMPTY_HREFS,
+});
+
+const renderCache = new BoundedLruCache<string>(
+  MAX_CACHE_ENTRIES,
+  MAX_CACHE_CHARS,
+  MAX_ENTRY_CHARS,
+);
+const imageRefsCache = new BoundedLruCache<CachedImageRefs>(
+  MAX_CACHE_ENTRIES,
+  MAX_CACHE_CHARS,
+  MAX_ENTRY_CHARS,
+);
 
 function escapeHtml(input: string): string {
   return input
@@ -107,13 +211,23 @@ const marked = new Marked({
   },
 });
 
-export function extractLinkedImageHrefs(markdown: string): string[] {
-  if (!markdown) {
-    return [];
+function mayContainLocalImage(markdown: string): boolean {
+  return MAYBE_LOCAL_IMAGE_RE.test(markdown);
+}
+
+function getCachedImageRefs(markdown: string): CachedImageRefs {
+  if (!markdown || !mayContainLocalImage(markdown)) {
+    return EMPTY_CACHED_IMAGE_REFS;
   }
-  const embedded = new Set<string>();
-  const linked: string[] = [];
-  const seen = new Set<string>();
+  const cached = imageRefsCache.get(markdown);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const embeddedSet = new Set<string>();
+  const embedded: string[] = [];
+  const rawLinked: string[] = [];
+  const linkedSeen = new Set<string>();
 
   function walk(tokens: readonly unknown[] | undefined): void {
     if (!tokens) {
@@ -125,12 +239,16 @@ export function extractLinkedImageHrefs(markdown: string): string[] {
       }
       const token = raw as Record<string, unknown>;
       if (token.type === "image" && typeof token.href === "string") {
-        embedded.add(token.href.trim());
+        const href = token.href.trim();
+        if (isLocalImageHref(href) && !embeddedSet.has(href)) {
+          embeddedSet.add(href);
+          embedded.push(href);
+        }
       } else if (token.type === "link" && typeof token.href === "string") {
         const href = token.href.trim();
-        if (isLocalImageHref(href) && !seen.has(href)) {
-          seen.add(href);
-          linked.push(href);
+        if (isLocalImageHref(href) && !linkedSeen.has(href)) {
+          linkedSeen.add(href);
+          rawLinked.push(href);
         }
       }
       if (Array.isArray(token.tokens)) {
@@ -153,12 +271,146 @@ export function extractLinkedImageHrefs(markdown: string): string[] {
   }
 
   walk(marked.lexer(markdown));
-  return linked.filter((href) => !embedded.has(href));
+
+  if (embedded.length === 0 && rawLinked.length === 0) {
+    imageRefsCache.set(markdown, EMPTY_CACHED_IMAGE_REFS, markdown.length);
+    return EMPTY_CACHED_IMAGE_REFS;
+  }
+
+  const frozenEmbedded = embedded.length > 0 ? Object.freeze(embedded) : EMPTY_HREFS;
+  const frozenRawLinked = rawLinked.length > 0 ? Object.freeze(rawLinked) : EMPTY_HREFS;
+  const filteredLinked =
+    embeddedSet.size > 0
+      ? rawLinked.filter((href) => !embeddedSet.has(href))
+      : rawLinked;
+  const frozenLinked =
+    filteredLinked === rawLinked
+      ? frozenRawLinked
+      : filteredLinked.length > 0
+        ? Object.freeze(filteredLinked)
+        : EMPTY_HREFS;
+
+  const result: CachedImageRefs = Object.freeze({
+    embedded: frozenEmbedded,
+    rawLinked: frozenRawLinked,
+    linked: frozenLinked,
+  });
+
+  let weight = markdown.length;
+  for (const href of embedded) {
+    weight += href.length;
+  }
+  for (const href of rawLinked) {
+    weight += href.length;
+  }
+  imageRefsCache.set(markdown, result, weight);
+  return result;
+}
+
+export function extractLinkedImageHrefs(markdown: string): string[] {
+  if (!markdown) {
+    return [];
+  }
+  const refs = getCachedImageRefs(markdown);
+  return refs.linked.length > 0 ? refs.linked.slice() : [];
+}
+
+export function extractMessageImageRefs(
+  parts: readonly string[],
+): MarkdownImageRefs {
+  if (parts.length === 0) {
+    return EMPTY_IMAGE_REFS;
+  }
+  if (parts.length === 1) {
+    const single = parts[0];
+    if (!single) {
+      return EMPTY_IMAGE_REFS;
+    }
+    const refs = getCachedImageRefs(single);
+    return refs.embedded.length === 0 && refs.linked.length === 0
+      ? EMPTY_IMAGE_REFS
+      : refs;
+  }
+
+  const partRefs: CachedImageRefs[] = [];
+  for (const part of parts) {
+    if (!part) {
+      continue;
+    }
+    const refs = getCachedImageRefs(part);
+    if (refs.embedded.length > 0 || refs.rawLinked.length > 0) {
+      partRefs.push(refs);
+    }
+  }
+  if (partRefs.length === 0) {
+    return EMPTY_IMAGE_REFS;
+  }
+  if (partRefs.length === 1) {
+    return partRefs[0];
+  }
+
+  const embeddedSet = new Set<string>();
+  const embedded: string[] = [];
+  for (const refs of partRefs) {
+    for (const href of refs.embedded) {
+      if (!embeddedSet.has(href)) {
+        embeddedSet.add(href);
+        embedded.push(href);
+      }
+    }
+  }
+
+  const linkedSeen = new Set<string>();
+  const linked: string[] = [];
+  for (const refs of partRefs) {
+    for (const href of refs.rawLinked) {
+      if (!embeddedSet.has(href) && !linkedSeen.has(href)) {
+        linkedSeen.add(href);
+        linked.push(href);
+      }
+    }
+  }
+
+  return {
+    embedded: embedded.length > 0 ? embedded : EMPTY_HREFS,
+    linked: linked.length > 0 ? linked : EMPTY_HREFS,
+  };
 }
 
 export function renderMarkdown(source: string): string {
   if (!source) {
     return "";
   }
-  return marked.parse(source, { async: false });
+  const cached = renderCache.get(source);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const html = marked.parse(source, { async: false });
+  renderCache.set(source, html, source.length + html.length);
+  return html;
+}
+
+export function clearMarkdownCache(): void {
+  renderCache.clear();
+  imageRefsCache.clear();
+}
+
+export function getMarkdownCacheStats(): {
+  renderSize: number;
+  renderHits: number;
+  renderMisses: number;
+  imageRefsSize: number;
+  imageRefsHits: number;
+  imageRefsMisses: number;
+  maxEntries: number;
+} {
+  return {
+    renderSize: renderCache.size,
+    renderHits: renderCache.hits,
+    renderMisses: renderCache.misses,
+    imageRefsSize: imageRefsCache.size,
+    imageRefsHits: imageRefsCache.hits,
+    imageRefsMisses: imageRefsCache.misses,
+    maxEntries: MAX_CACHE_ENTRIES,
+  };
 }

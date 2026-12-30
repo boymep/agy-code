@@ -2,6 +2,9 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.29
+- Update Marketplace listing title (`Agy Code — Antigravity CLI`), search keywords, and add an animated hero demo GIF to `README.md`.
+
 ## 0.1.28
 - Fix `Auto` mode (and session config options) silently resetting to server default after quiet remote refresh (`session/close` + `session/load`) or ACP reconnect, and record the server's `updatedAt` after local turns so the 12s remote poll no longer triggers redundant reloads.
 - Fix Windows `Open externally` failing with `0x2` on `.mp4`, `.html`, Cyrillic, or space-containing paths by launching the native filesystem path via PowerShell `Start-Process -FilePath $env:AGY_OPEN_PATH` instead of `vscode.env.openExternal(file://...)`.

@@ -1,9 +1,9 @@
 {
   "name": "agy-code",
-  "displayName": "Agy Code",
-  "description": "Unofficial VS Code extension for Antigravity CLI (agy) — multi-tab chat, session manager, quota limits, attachments, and built-in slash command panels.",
+  "displayName": "Agy Code — Antigravity CLI",
+  "description": "Multi-tab chat, session manager, native diffs, and 5h/7d quota monitor for Google Antigravity CLI (agy) inside VS Code.",
   "publisher": "boymep",
-  "version": "0.1.28",
+  "version": "0.1.29",
   "license": "MIT",
   "icon": "media/icon.png",
   "repository": {
@@ -24,12 +24,17 @@
   ],
   "keywords": [
     "antigravity",
+    "google antigravity",
+    "antigravity cli",
     "agy",
     "gemini",
     "ai",
     "chat",
     "acp",
-    "agent"
+    "mcp",
+    "agent",
+    "quota",
+    "vscode"
   ],
   "main": "./dist/extension.js",
   "activationEvents": [

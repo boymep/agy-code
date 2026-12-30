@@ -1,15 +1,15 @@
-# Agy Code
+# Agy Code — Antigravity CLI
 
 [![Visual Studio Marketplace Version](https://img.shields.io/visual-studio-marketplace/v/boymep.agy-code?label=VS%20Marketplace)](https://marketplace.visualstudio.com/items?itemName=boymep.agy-code)
 [![Visual Studio Marketplace Installs](https://img.shields.io/visual-studio-marketplace/i/boymep.agy-code)](https://marketplace.visualstudio.com/items?itemName=boymep.agy-code)
 [![CI](https://github.com/boymep/agy-code/actions/workflows/ci.yml/badge.svg)](https://github.com/boymep/agy-code/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Native multi-tab chat, session manager, and quota monitor for the Antigravity CLI (`agy`) inside VS Code.
+Native multi-tab chat, session manager, diffs, and 5h/7d quota monitor for **Google Antigravity CLI (`agy`)** inside regular VS Code.
 
-> **Disclaimer:** Unofficial community extension for Antigravity CLI (`agy`). Not affiliated with or endorsed by Google.
+> **Disclaimer:** Independent MIT open-source extension for Antigravity CLI (`agy`). Not affiliated with or endorsed by Google.
 
-![Agy Code workspace](media/screenshots/workspace.png)
+![Agy Code — Antigravity CLI demo](media/screenshots/demo.gif)
 
 ## Features
 

@@ -3492,7 +3492,7 @@ test.describe("Chat webview", () => {
     const tooltip = (await usageFooter.getAttribute("title")) ?? "";
     expect(tooltip).not.toContain("·");
     expect(tooltip).toMatch(
-      /Input:\s*12[,\s\u00a0]?500,\s*Cached read:\s*3[,\s\u00a0]?200,\s*Thinking:\s*640,\s*Output:\s*1[,\s\u00a0]?400,\s*Total:\s*14[,\s\u00a0]?540 tokens$/
+      /Input:\s*12[,\s\u00a0]?500 tokens,\s*Cached read:\s*3[,\s\u00a0]?200 tokens,\s*Thinking:\s*640 tokens,\s*Output:\s*1[,\s\u00a0]?400 tokens,\s*Total:\s*14[,\s\u00a0]?540 tokens$/
     );
     await expect(usageFooter).toHaveAttribute("aria-label", tooltip);
 
@@ -3734,7 +3734,7 @@ test.describe("Chat webview", () => {
     const tooltip = (await usageFooter.getAttribute("title")) ?? "";
     expect(tooltip).not.toContain("·");
     expect(tooltip).toMatch(
-      /Input:\s*12[,\s\u00a0]?000,\s*Cached read:\s*4[,\s\u00a0]?500,\s*Cached write:\s*1[,\s\u00a0]?800,\s*Thinking:\s*1[,\s\u00a0]?200,\s*Output:\s*1[,\s\u00a0]?500[,\s\u00a0]?000,\s*Total:\s*1[,\s\u00a0]?519[,\s\u00a0]?500 tokens$/
+      /Input:\s*12[,\s\u00a0]?000 tokens,\s*Cached read:\s*4[,\s\u00a0]?500 tokens,\s*Cached write:\s*1[,\s\u00a0]?800 tokens,\s*Thinking:\s*1[,\s\u00a0]?200 tokens,\s*Output:\s*1[,\s\u00a0]?500[,\s\u00a0]?000 tokens,\s*Total:\s*1[,\s\u00a0]?519[,\s\u00a0]?500 tokens$/
     );
     await expect(usageFooter).toHaveAttribute("aria-label", tooltip);
 

@@ -597,36 +597,30 @@
     }
 
     const tooltipParts: string[] = [];
-    let lastTooltipCount = 0;
+    const pushTooltip = (label: string, value: number): void => {
+      tooltipParts.push(`${label}: ${value.toLocaleString()} ${tokenUnit(value)}`);
+    };
     if (u.inputTokens && u.inputTokens > 0) {
-      tooltipParts.push(`Input: ${u.inputTokens.toLocaleString()}`);
-      lastTooltipCount = u.inputTokens;
+      pushTooltip("Input", u.inputTokens);
     }
     if (u.cachedReadTokens && u.cachedReadTokens > 0) {
-      tooltipParts.push(`Cached read: ${u.cachedReadTokens.toLocaleString()}`);
-      lastTooltipCount = u.cachedReadTokens;
+      pushTooltip("Cached read", u.cachedReadTokens);
     }
     if (u.cachedWriteTokens && u.cachedWriteTokens > 0) {
-      tooltipParts.push(`Cached write: ${u.cachedWriteTokens.toLocaleString()}`);
-      lastTooltipCount = u.cachedWriteTokens;
+      pushTooltip("Cached write", u.cachedWriteTokens);
     }
     if (thought > 0) {
-      tooltipParts.push(`Thinking: ${thought.toLocaleString()}`);
-      lastTooltipCount = thought;
+      pushTooltip("Thinking", thought);
     }
     if (output > 0) {
-      tooltipParts.push(`Output: ${output.toLocaleString()}`);
-      lastTooltipCount = output;
+      pushTooltip("Output", output);
     }
     if (total > 0) {
-      tooltipParts.push(`Total: ${total.toLocaleString()}`);
-      lastTooltipCount = total;
+      pushTooltip("Total", total);
     }
-    const tooltipUnit =
-      tooltipParts.length === 1 ? tokenUnit(lastTooltipCount) : "tokens";
     return {
       summary,
-      tooltip: `${tooltipParts.join(", ")} ${tooltipUnit}`,
+      tooltip: tooltipParts.join(", "),
     };
   });
 

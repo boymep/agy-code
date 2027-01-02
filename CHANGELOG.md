@@ -2,6 +2,10 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.35
+- Include the `token`/`tokens` unit on every metric in the turn usage breakdown tooltip (e.g. `Input: 4,200 tokens, Thinking: 972 tokens, Output: 123 tokens`).
+- Keep `Create GitHub Release` running even if Open VSX publishing fails in CI.
+
 ## 0.1.34
 - Show the `token`/`tokens` unit after the thinking count as well as the output count in the turn usage footer (e.g. `935 thinking tokens, 1.5K output tokens`).
 

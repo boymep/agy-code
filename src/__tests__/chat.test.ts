@@ -474,6 +474,7 @@ import {
   buildWindowedState,
   canQuietRefreshTab,
   findChatWebviewTabs,
+  finishActiveThought,
   formatOpenFileError,
   formatSlashNotice,
   formatTokens,
@@ -497,6 +498,7 @@ import type {
   ElicitationSchema,
   PermissionOption,
   SessionSummary,
+  TurnUsage,
 } from "../types";
 
 describe("parseSlashCommand", () => {
@@ -953,6 +955,126 @@ describe("message part helpers", () => {
     appendToolPart(msg, "");
 
     expect(msg.parts).toBeUndefined();
+  });
+
+  it("tracks thought timing when now is provided and freezes duration on transition or finish", () => {
+    const msg: ChatMessage = {
+      id: "m3",
+      role: "assistant",
+      text: "",
+      timestamp: 1,
+    };
+
+    appendThoughtPart(msg, "Step 1 ", 1000);
+    appendThoughtPart(msg, "details", 1400);
+    expect(msg.parts).toEqual([
+      { type: "thought", text: "Step 1 details", startedAt: 1000 },
+    ]);
+
+    appendToolPart(msg, "tool-1", 2500);
+    expect(msg.parts).toEqual([
+      {
+        type: "thought",
+        text: "Step 1 details",
+        startedAt: 1000,
+        durationMs: 1500,
+      },
+      { type: "tool", toolCallId: "tool-1" },
+    ]);
+
+    appendThoughtPart(msg, "Step 2", 3000);
+    appendTextPart(msg, "Answer", 3750);
+    expect(msg.parts?.[2]).toEqual({
+      type: "thought",
+      text: "Step 2",
+      startedAt: 3000,
+      durationMs: 750,
+    });
+
+    appendThoughtPart(msg, "Step 3", 5000);
+    finishActiveThought(msg, 4900); // clock skew clamps to 0
+    expect(msg.parts?.[4]).toEqual({
+      type: "thought",
+      text: "Step 3",
+      startedAt: 5000,
+      durationMs: 0,
+    });
+
+    // Subsequent finishActiveThought does not overwrite an already-frozen durationMs
+    finishActiveThought(msg, 9000);
+    expect(msg.parts?.[4]).toEqual({
+      type: "thought",
+      text: "Step 3",
+      startedAt: 5000,
+      durationMs: 0,
+    });
+  });
+
+  it("does not freeze an active thought when appendToolPart is called for an existing tool", () => {
+    const msg: ChatMessage = {
+      id: "m3b",
+      role: "assistant",
+      text: "",
+      timestamp: 1,
+    };
+
+    appendToolPart(msg, "tool-1", 1000);
+    appendThoughtPart(msg, "Thinking while tool-1 updates", 1500);
+    appendToolPart(msg, "tool-1", 2200);
+
+    expect(msg.parts).toEqual([
+      { type: "tool", toolCallId: "tool-1" },
+      {
+        type: "thought",
+        text: "Thinking while tool-1 updates",
+        startedAt: 1500,
+      },
+    ]);
+  });
+
+  it("starts a new thought part instead of merging into a frozen thought", () => {
+    const msg: ChatMessage = {
+      id: "m3c",
+      role: "assistant",
+      text: "",
+      timestamp: 1,
+    };
+
+    appendThoughtPart(msg, "First thought", 1000);
+    finishActiveThought(msg, 1600);
+    appendThoughtPart(msg, "Next thought", 2000);
+
+    expect(msg.parts).toEqual([
+      {
+        type: "thought",
+        text: "First thought",
+        startedAt: 1000,
+        durationMs: 600,
+      },
+      {
+        type: "thought",
+        text: "Next thought",
+        startedAt: 2000,
+      },
+    ]);
+  });
+
+  it("omits timing fields when now is omitted (replay mode)", () => {
+    const msg: ChatMessage = {
+      id: "m4",
+      role: "assistant",
+      text: "",
+      timestamp: 1,
+    };
+
+    appendThoughtPart(msg, "Replayed thought");
+    finishActiveThought(msg, 5000);
+    appendTextPart(msg, "Replayed answer", 6000);
+
+    expect(msg.parts).toEqual([
+      { type: "thought", text: "Replayed thought" },
+      { type: "text", text: "Replayed answer" },
+    ]);
   });
 });
 
@@ -6995,5 +7117,469 @@ describe("ChatController host-windowed history and loadOlderMessages", () => {
     expect(openExternalFn.mock.calls[0][0].fsPath).toBe(
       "/Users/alice/demo.mp4",
     );
+  });
+});
+
+describe("ChatController thought timing and turn usage", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2027-01-02T12:00:00.000Z"));
+    mocks.reset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  function createTimingHarness() {
+    let updateListener: ((event: AcpSessionUpdateEvent) => void) | undefined;
+    let statusListener: ((status: string, message?: string) => void) | undefined;
+    const prompts: Array<{
+      resolve: (value: { stopReason?: string; usage?: TurnUsage }) => void;
+      reject: (err: Error) => void;
+    }> = [];
+
+    const loadSessionMock = vi.fn(async () => ({
+      configOptions: [],
+      modes: [],
+      currentModeId: "auto",
+    }));
+
+    const acp = {
+      onUpdate: (cb: (event: AcpSessionUpdateEvent) => void) => {
+        updateListener = cb;
+        return () => {
+          updateListener = undefined;
+        };
+      },
+      onPermission: () => () => undefined,
+      onElicitation: () => () => undefined,
+      onStatus: (cb: (status: string, message?: string) => void) => {
+        statusListener = cb;
+        return () => {
+          statusListener = undefined;
+        };
+      },
+      newSession: vi.fn(async () => ({
+        sessionId: "sess-timing",
+        configOptions: [],
+        modes: [],
+        currentModeId: "auto",
+      })),
+      loadSession: loadSessionMock,
+      listSessions: vi.fn(async () => []),
+      prompt: vi.fn(
+        () =>
+          new Promise<{ stopReason?: string; usage?: TurnUsage }>(
+            (resolve, reject) => {
+              prompts.push({ resolve, reject });
+            },
+          ),
+      ),
+      setMode: vi.fn(async () => undefined),
+      cancel: vi.fn(),
+    } as unknown as AcpClient;
+
+    const sidebar: ChatSidebarBridge = {
+      upsertSession: vi.fn(),
+      markDraft: vi.fn(),
+      discardSession: vi.fn(),
+      updateSessionTitle: vi.fn(),
+      touchSession: vi.fn(),
+      setActiveSession: vi.fn(),
+      setRunning: vi.fn(),
+      setTabStatus: vi.fn(),
+      getCustomTitle: vi.fn(() => undefined),
+      getSessionUpdatedAt: vi.fn(() => undefined),
+      applyServerSessions: vi.fn(),
+    };
+
+    const chat = new ChatController(
+      { fsPath: "/ext" } as vscode.Uri,
+      acp,
+      new DiffContentProvider(),
+      sidebar,
+    );
+
+    return {
+      chat,
+      acp,
+      loadSessionMock,
+      prompts,
+      emitUpdate: (event: AcpSessionUpdateEvent) => updateListener?.(event),
+      emitStatus: (status: string, message?: string) =>
+        statusListener?.(status, message),
+    };
+  }
+
+  it("tracks per-thought startedAt/durationMs across live updates and propagates turn usage", async () => {
+    const { chat, prompts, emitUpdate } = createTimingHarness();
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.posted.length = 0;
+    panel.emitMessage({ type: "send", text: "Solve this", attachments: [] });
+    await flushMicrotasks();
+    expect(prompts).toHaveLength(1);
+
+    const t0 = Date.now();
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: { sessionUpdate: "agent_thought_chunk", content: "First " },
+    });
+
+    const thoughtDelta1 = panel.posted.find(
+      (m) => (m as { type: string }).type === "thoughtDelta",
+    ) as
+      | { type: "thoughtDelta"; messageId: string; delta: string; timestamp?: number }
+      | undefined;
+    expect(thoughtDelta1?.delta).toBe("First ");
+    expect(thoughtDelta1?.timestamp).toBe(t0);
+
+    vi.advanceTimersByTime(1500);
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: { sessionUpdate: "agent_thought_chunk", content: "thought" },
+    });
+
+    vi.advanceTimersByTime(1000);
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tool-1",
+        title: "Read file",
+        status: "completed",
+      },
+    });
+
+    vi.advanceTimersByTime(500);
+    const tSecondThought = Date.now();
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: { sessionUpdate: "agent_thought_chunk", content: "Second thought" },
+    });
+
+    vi.advanceTimersByTime(1200);
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: { sessionUpdate: "agent_message_chunk", content: "Here is the answer." },
+    });
+
+    vi.advanceTimersByTime(300);
+    const tThirdThought = Date.now();
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: { sessionUpdate: "agent_thought_chunk", content: "Closing thought" },
+    });
+
+    vi.advanceTimersByTime(800);
+    const usage: TurnUsage = {
+      inputTokens: 1200,
+      outputTokens: 340,
+      thoughtTokens: 180,
+      cachedReadTokens: 600,
+      totalTokens: 1720,
+    };
+    prompts[0].resolve({ stopReason: "end_turn", usage });
+    await flushMicrotasks();
+
+    const turnDone = panel.posted.find(
+      (m) => (m as { type: string }).type === "turnDone",
+    ) as
+      | {
+          type: "turnDone";
+          messageId?: string;
+          stopReason?: string;
+          usage?: TurnUsage;
+        }
+      | undefined;
+    expect(turnDone?.stopReason).toBe("end_turn");
+    expect(turnDone?.usage).toEqual(usage);
+
+    const statePosts = panel.posted.filter(
+      (m) => (m as { type: string }).type === "state",
+    ) as Array<{ type: "state"; state: ChatState }>;
+    const finalState = statePosts.at(-1)?.state;
+    const assistant = finalState?.messages.find((m) => m.role === "assistant");
+    expect(assistant?.turnUsage).toEqual(usage);
+    expect(assistant?.parts).toEqual([
+      {
+        type: "thought",
+        text: "First thought",
+        startedAt: t0,
+        durationMs: 2500,
+      },
+      { type: "tool", toolCallId: "tool-1" },
+      {
+        type: "thought",
+        text: "Second thought",
+        startedAt: tSecondThought,
+        durationMs: 1200,
+      },
+      { type: "text", text: "Here is the answer." },
+      {
+        type: "thought",
+        text: "Closing thought",
+        startedAt: tThirdThought,
+        durationMs: 800,
+      },
+    ]);
+
+    chat.dispose();
+  });
+
+  it("does not attach synthetic thought timings during session/load replay", async () => {
+    const { chat, loadSessionMock, emitUpdate } = createTimingHarness();
+    loadSessionMock.mockImplementationOnce(async () => {
+      emitUpdate({
+        sessionId: "sess-replayed",
+        update: { sessionUpdate: "user_message_chunk", content: "Old prompt" },
+      });
+      emitUpdate({
+        sessionId: "sess-replayed",
+        update: { sessionUpdate: "agent_thought_chunk", content: "Old thought" },
+      });
+      emitUpdate({
+        sessionId: "sess-replayed",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "t-old",
+          title: "Read",
+          status: "completed",
+        },
+      });
+      emitUpdate({
+        sessionId: "sess-replayed",
+        update: { sessionUpdate: "agent_message_chunk", content: "Old reply" },
+      });
+      return { configOptions: [], modes: [], currentModeId: "auto" };
+    });
+
+    await chat.openExistingSession("sess-replayed", "Old chat", "/repo");
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    const initMsg = panel.posted.find(
+      (m) => (m as { type: string }).type === "init",
+    ) as { type: "init"; state: ChatState } | undefined;
+    const assistant = initMsg?.state.messages.find((m) => m.role === "assistant");
+    expect(assistant?.parts).toEqual([
+      { type: "thought", text: "Old thought" },
+      { type: "tool", toolCallId: "t-old" },
+      { type: "text", text: "Old reply" },
+    ]);
+    expect(assistant?.turnUsage).toBeUndefined();
+
+    chat.dispose();
+  });
+
+  it("freezes active thought duration on cancel and on error mid-thought", async () => {
+    const { chat, prompts, emitUpdate } = createTimingHarness();
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    // 1. Cancel mid-thought
+    panel.posted.length = 0;
+    panel.emitMessage({ type: "send", text: "Cancel me", attachments: [] });
+    await flushMicrotasks();
+    const cancelThoughtStart = Date.now();
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: { sessionUpdate: "agent_thought_chunk", content: "Working..." },
+    });
+    vi.advanceTimersByTime(900);
+    panel.emitMessage({ type: "cancel" });
+    await flushMicrotasks();
+
+    const afterCancelState = (
+      panel.posted.filter((m) => (m as { type: string }).type === "state") as Array<{
+        type: "state";
+        state: ChatState;
+      }>
+    ).at(-1)?.state;
+    const cancelledAssistant = afterCancelState?.messages.find(
+      (m) => m.role === "assistant",
+    );
+    expect(cancelledAssistant?.parts).toEqual([
+      {
+        type: "thought",
+        text: "Working...",
+        startedAt: cancelThoughtStart,
+        durationMs: 900,
+      },
+    ]);
+
+    // Drain cancelled prompt before starting next turn
+    prompts[0].resolve({ stopReason: "cancelled" });
+    await flushMicrotasks();
+
+    // 2. Error mid-thought
+    panel.posted.length = 0;
+    panel.emitMessage({ type: "send", text: "Fail me", attachments: [] });
+    await flushMicrotasks();
+    const errorThoughtStart = Date.now();
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: { sessionUpdate: "agent_thought_chunk", content: "About to fail" },
+    });
+    vi.advanceTimersByTime(700);
+    prompts[1].reject(new Error("Upstream boom"));
+    await flushMicrotasks();
+
+    const afterErrorState = (
+      panel.posted.filter((m) => (m as { type: string }).type === "state") as Array<{
+        type: "state";
+        state: ChatState;
+      }>
+    ).at(-1)?.state;
+    const failedAssistant = afterErrorState?.messages
+      .filter((m) => m.role === "assistant")
+      .at(-1);
+    expect(failedAssistant?.parts).toEqual([
+      {
+        type: "thought",
+        text: "About to fail",
+        startedAt: errorThoughtStart,
+        durationMs: 700,
+      },
+    ]);
+
+    chat.dispose();
+  });
+
+  it("keeps active thought running across tool_call_update for an existing tool and forwards timestamps", async () => {
+    const { chat, prompts, emitUpdate } = createTimingHarness();
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.posted.length = 0;
+    panel.emitMessage({ type: "send", text: "Run tool", attachments: [] });
+    await flushMicrotasks();
+
+    const tToolStart = Date.now();
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tool-1",
+        title: "Long tool",
+        status: "in_progress",
+      },
+    });
+
+    vi.advanceTimersByTime(400);
+    const tThoughtStart = Date.now();
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: { sessionUpdate: "agent_thought_chunk", content: "Still thinking" },
+    });
+
+    // Updating the already-existing tool mid-thought must NOT freeze the active thought.
+    vi.advanceTimersByTime(600);
+    const tToolUpdate = Date.now();
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tool-1",
+        status: "completed",
+      },
+    });
+
+    vi.advanceTimersByTime(500);
+    const tText = Date.now();
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: { sessionUpdate: "agent_message_chunk", content: "Done." },
+    });
+
+    prompts[0].resolve({ stopReason: "end_turn" });
+    await flushMicrotasks();
+
+    const toolUpdates = panel.posted.filter(
+      (m) => (m as { type: string }).type === "toolUpdate",
+    ) as Array<{ type: "toolUpdate"; messageId: string; timestamp?: number }>;
+    expect(toolUpdates.map((m) => m.timestamp)).toEqual([tToolStart, tToolUpdate]);
+
+    const streamDelta = panel.posted.find(
+      (m) => (m as { type: string }).type === "streamDelta",
+    ) as { type: "streamDelta"; messageId: string; delta: string; timestamp?: number } | undefined;
+    expect(streamDelta?.timestamp).toBe(tText);
+
+    const finalState = (
+      panel.posted.filter((m) => (m as { type: string }).type === "state") as Array<{
+        type: "state";
+        state: ChatState;
+      }>
+    ).at(-1)?.state;
+    const assistant = finalState?.messages.find((m) => m.role === "assistant");
+    expect(assistant?.parts).toEqual([
+      { type: "tool", toolCallId: "tool-1" },
+      {
+        type: "thought",
+        text: "Still thinking",
+        startedAt: tThoughtStart,
+        durationMs: 1100,
+      },
+      { type: "text", text: "Done." },
+    ]);
+
+    chat.dispose();
+  });
+
+  it("freezes active thought duration when ACP disconnects mid-thought", async () => {
+    const { chat, emitUpdate, emitStatus } = createTimingHarness();
+    await chat.openNewSession();
+    const panel = mocks.panels[0];
+    panel.emitMessage({ type: "ready" });
+    await flushMicrotasks();
+
+    panel.posted.length = 0;
+    panel.emitMessage({ type: "send", text: "Disconnect me", attachments: [] });
+    await flushMicrotasks();
+
+    const thoughtStart = Date.now();
+    emitUpdate({
+      sessionId: "sess-timing",
+      update: { sessionUpdate: "agent_thought_chunk", content: "Mid-thought" },
+    });
+
+    vi.advanceTimersByTime(850);
+    emitStatus("disconnected", "Connection lost");
+    await flushMicrotasks();
+
+    const afterDisconnectState = (
+      panel.posted.filter((m) => (m as { type: string }).type === "state") as Array<{
+        type: "state";
+        state: ChatState;
+      }>
+    ).at(-1)?.state;
+    const assistant = afterDisconnectState?.messages.find(
+      (m) => m.role === "assistant",
+    );
+    expect(assistant?.parts).toEqual([
+      {
+        type: "thought",
+        text: "Mid-thought",
+        startedAt: thoughtStart,
+        durationMs: 850,
+      },
+    ]);
+
+    chat.dispose();
   });
 });

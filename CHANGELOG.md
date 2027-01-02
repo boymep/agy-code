@@ -2,6 +2,11 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.30
+- Add session pinning in the Sessions sidebar: pin/unpin active chats into a dedicated **Pinned** section at the top of the list, persist pins in a separate `globalState` key for cross-window isolation, and auto-unpin on archive or delete.
+- Fix usage limits failing across the sidebar and `/usage` modal by switching quota fetches from removed `agy usage --json` to `agy -p "/usage" --output-format json`, adding safe Windows `.cmd`/`.bat` quoting, 30s timeout with clean abort/kill, and making the sidebar refresh button cancel/retry stuck requests with inline header error/loading status.
+- Show live per-second thinking duration and estimated tokens while the model thinks (`Thinking for 14s (~61 tokens)`), freeze duration when each Thought completes, and display exact turn token usage from `agy acp` (`Thought for 7s (640 tokens)` and turn summary footer with detailed breakdown tooltip).
+
 ## 0.1.29
 - Update Marketplace listing title (`Agy Code — Antigravity CLI`), search keywords, and add an animated hero demo GIF to `README.md`.
 

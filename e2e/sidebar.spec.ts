@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator } from "@playwright/test";
 import type {
   QuotaGroup,
   SidebarSession,
@@ -54,6 +54,24 @@ function makeQuotaGroups(): QuotaGroup[] {
       ],
     },
   ];
+}
+
+async function expectStatusLeftOfRefresh(
+  status: Locator,
+  refreshBtn: Locator
+): Promise<void> {
+  const [statusBox, refreshBox] = await Promise.all([
+    status.boundingBox(),
+    refreshBtn.boundingBox(),
+  ]);
+  expect(statusBox).not.toBeNull();
+  expect(refreshBox).not.toBeNull();
+  expect(statusBox!.x + statusBox!.width).toBeLessThanOrEqual(
+    refreshBox!.x + 0.5
+  );
+  const statusCenterY = statusBox!.y + statusBox!.height / 2;
+  const refreshCenterY = refreshBox!.y + refreshBox!.height / 2;
+  expect(Math.abs(statusCenterY - refreshCenterY)).toBeLessThan(4);
 }
 
 test.describe("Sidebar webview", () => {
@@ -191,11 +209,28 @@ test.describe("Sidebar webview", () => {
     await mountWebview(page, "sidebar", "dark");
     await clearPosted(page);
 
+    const quotaHeader = page.locator(".quota-header");
+    const refreshBtn = quotaHeader.getByRole("button", {
+      name: "Refresh limits",
+    });
+
     await sendHostMessage(page, { type: "quota", groups: [], loading: true });
-    await expect(page.getByText("Loading limits...")).toHaveCount(0);
-    const refreshBtn = page.getByRole("button", { name: "Refresh limits" });
-    await expect(refreshBtn).toBeDisabled();
+    const loadingStatus = quotaHeader.getByText("Loading…");
+    await expect(loadingStatus).toBeVisible();
+    await expect(loadingStatus).toHaveAttribute("role", "status");
+    await expectStatusLeftOfRefresh(loadingStatus, refreshBtn);
+    await expect(refreshBtn).toBeEnabled();
+    await expect(refreshBtn).toHaveAttribute("aria-busy", "true");
     await expect(refreshBtn).toHaveClass(/spinning/);
+
+    await refreshBtn.click();
+    let posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "refreshQuota" });
+
+    await clearPosted(page);
+    await refreshBtn.click();
+    posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toEqual([]);
 
     await sendHostMessage(page, {
       type: "quota",
@@ -220,8 +255,11 @@ test.describe("Sidebar webview", () => {
     await expect(page.locator(".quota-fill.is-danger")).toHaveCount(1);
 
     await expect(refreshBtn).toBeEnabled();
+    await expect(refreshBtn).toHaveAttribute("aria-busy", "false");
+    await clearPosted(page);
+    await page.waitForTimeout(450);
     await refreshBtn.click();
-    const posted = await getPosted<SidebarToHostMessage>(page);
+    posted = await getPosted<SidebarToHostMessage>(page);
     expect(posted).toContainEqual({ type: "refreshQuota" });
 
     await sendHostMessage(page, {
@@ -230,7 +268,14 @@ test.describe("Sidebar webview", () => {
       loading: false,
       error: "Quota endpoint unreachable",
     });
-    await expect(page.getByText("Limits unavailable")).toBeVisible();
+    const unavailable = quotaHeader.getByText("Unavailable");
+    await expect(unavailable).toBeVisible();
+    await expect(unavailable).toHaveAttribute("role", "alert");
+    await expect(unavailable).toHaveAttribute(
+      "title",
+      "Quota endpoint unreachable"
+    );
+    await expectStatusLeftOfRefresh(unavailable, refreshBtn);
 
     errors.assertClean();
   });
@@ -451,6 +496,199 @@ test.describe("Sidebar webview", () => {
       auth: { status: "idle" },
     });
     await expect(card).toHaveCount(0);
+
+    errors.assertClean();
+  });
+
+  test("supports pinning and unpinning sessions without layout shift or overflow", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "sidebar", "dark");
+
+    const now = Date.now();
+    const sessions: SidebarSession[] = [
+      {
+        sessionId: "pin-1",
+        title:
+          "Pinned architecture review session with a very long title that must truncate cleanly at 280px",
+        updatedAt: new Date(now - 60_000).toISOString(),
+        active: true,
+        running: false,
+        archived: false,
+        pinned: true,
+      },
+      {
+        sessionId: "unpin-1",
+        title: "Regular follow-up task",
+        updatedAt: new Date(now - 3_600_000).toISOString(),
+        active: false,
+        running: false,
+        archived: false,
+        pinned: false,
+      },
+      {
+        sessionId: "arch-1",
+        title: "Archived conversation",
+        updatedAt: new Date(now - 5 * 86_400_000).toISOString(),
+        active: false,
+        running: false,
+        archived: true,
+        pinned: false,
+      },
+    ];
+
+    await sendHostMessage(page, {
+      type: "sessions",
+      sessions,
+      loading: false,
+    });
+    await clearPosted(page);
+
+    await expect(page.locator(".session-section-label")).toHaveText("Pinned");
+    await expect(page.locator(".session-section-divider")).toHaveCount(1);
+
+    const rows = page.locator(".session-list .session-row");
+    await expect(rows).toHaveCount(2);
+
+    const pinnedRow = rows.nth(0);
+    const unpinnedRow = rows.nth(1);
+    await expect(pinnedRow).toHaveClass(/is-pinned/);
+    await expect(pinnedRow.locator(".pin-indicator")).toBeVisible();
+    await expect(pinnedRow.locator(".pin-indicator")).toHaveAttribute(
+      "aria-hidden",
+      "true"
+    );
+    await expect(unpinnedRow.locator(".pin-indicator")).toHaveCount(0);
+
+    const beforePinned = await pinnedRow.boundingBox();
+    expect(beforePinned).not.toBeNull();
+    expect(Math.abs(beforePinned!.height - 28)).toBeLessThan(0.5);
+
+    await pinnedRow.hover();
+    await expect(pinnedRow.locator(".pin-indicator")).toBeHidden();
+    await expect(pinnedRow.locator(".session-actions")).toBeVisible();
+
+    const duringPinned = await pinnedRow.boundingBox();
+    expect(duringPinned).not.toBeNull();
+    expect(Math.abs(beforePinned!.height - duringPinned!.height)).toBeLessThan(
+      0.5
+    );
+
+    const overflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+    expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.innerWidth + 1);
+
+    const unpinBtn = pinnedRow.getByRole("button", { name: "Unpin session" });
+    await expect(unpinBtn).toHaveAttribute("aria-pressed", "true");
+    await unpinBtn.click();
+    let posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({
+      type: "unpinSession",
+      sessionId: "pin-1",
+    });
+
+    await clearPosted(page);
+    await unpinnedRow.hover();
+    const pinBtn = unpinnedRow.getByRole("button", { name: "Pin session" });
+    await expect(pinBtn).toHaveAttribute("aria-pressed", "false");
+    await pinBtn.click();
+    posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({
+      type: "pinSession",
+      sessionId: "unpin-1",
+    });
+
+    await page.getByRole("button", { name: /Archived sessions/ }).click();
+    const archivedRow = page.locator(".archived-list .session-row").nth(0);
+    await expect(archivedRow).toBeVisible();
+    await expect(archivedRow.locator(".pin-indicator")).toHaveCount(0);
+    await archivedRow.hover();
+    await expect(
+      archivedRow.getByRole("button", { name: /Pin session|Unpin session/ })
+    ).toHaveCount(0);
+
+    await sendHostMessage(page, {
+      type: "sessions",
+      sessions: sessions.map((s) => ({ ...s, pinned: false })),
+      loading: false,
+    });
+    await expect(page.locator(".session-section-label")).toHaveCount(0);
+    await expect(page.locator(".session-section-divider")).toHaveCount(0);
+
+    errors.assertClean();
+  });
+
+  test("refreshes quota from error state and shows error note when cached refresh fails", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "sidebar", "dark");
+    await clearPosted(page);
+
+    const quotaHeader = page.locator(".quota-header");
+    const refreshBtn = quotaHeader.getByRole("button", {
+      name: "Refresh limits",
+    });
+
+    await sendHostMessage(page, {
+      type: "quota",
+      groups: [],
+      loading: false,
+      error: "CLI error",
+    });
+    const unavailable = quotaHeader.getByText("Unavailable");
+    await expect(unavailable).toBeVisible();
+    await expect(unavailable).toHaveAttribute("role", "alert");
+    await expect(unavailable).toHaveAttribute("title", "CLI error");
+    await expectStatusLeftOfRefresh(unavailable, refreshBtn);
+
+    await expect(refreshBtn).toBeEnabled();
+    await refreshBtn.click();
+
+    let posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "refreshQuota" });
+    const loadingStatus = quotaHeader.getByText("Loading…");
+    await expect(loadingStatus).toBeVisible();
+    await expect(loadingStatus).toHaveAttribute("role", "status");
+    await expectStatusLeftOfRefresh(loadingStatus, refreshBtn);
+    await expect(unavailable).toBeHidden();
+    await expect(refreshBtn).toBeEnabled();
+    await expect(refreshBtn).toHaveAttribute("aria-busy", "true");
+    await expect(refreshBtn).toHaveClass(/spinning/);
+
+    await clearPosted(page);
+    await page.waitForTimeout(450);
+    await refreshBtn.click();
+    posted = await getPosted<SidebarToHostMessage>(page);
+    expect(posted).toContainEqual({ type: "refreshQuota" });
+
+    await sendHostMessage(page, {
+      type: "quota",
+      groups: makeQuotaGroups(),
+      loading: false,
+    });
+    await expect(loadingStatus).toBeHidden();
+    await expect(unavailable).toBeHidden();
+    await expect(page.getByText("Gemini")).toBeVisible();
+    await expect(page.getByText("Claude / GPT")).toBeVisible();
+    await expect(refreshBtn).toBeEnabled();
+    await expect(refreshBtn).toHaveAttribute("aria-busy", "false");
+
+    await sendHostMessage(page, {
+      type: "quota",
+      groups: makeQuotaGroups(),
+      loading: false,
+      error: "Quota request timed out",
+    });
+    await expect(page.getByText("Gemini")).toBeVisible();
+    const errorNote = quotaHeader.getByText("Refresh failed");
+    await expect(errorNote).toBeVisible();
+    await expect(errorNote).toHaveAttribute("role", "alert");
+    await expect(errorNote).toHaveAttribute("title", "Quota request timed out");
+    await expectStatusLeftOfRefresh(errorNote, refreshBtn);
 
     errors.assertClean();
   });

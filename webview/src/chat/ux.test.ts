@@ -608,4 +608,73 @@ describe("chat state reconciliation", () => {
     expect(target.messages[0]).toBe(otherM1);
     expect(target.messages[0]).not.toBe(m1);
   });
+
+  it("reconcileChatState detects changes in thought timing and turnUsage", () => {
+    const m1 = makeMsg({
+      id: "m-thought",
+      text: "Answer",
+      parts: [
+        { type: "thought", text: "Reasoning", startedAt: 1000 },
+        { type: "text", text: "Answer" },
+      ],
+      turnUsage: {
+        inputTokens: 100,
+        outputTokens: 50,
+        thoughtTokens: 20,
+        cachedReadTokens: 10,
+        cachedWriteTokens: 5,
+        totalTokens: 170,
+      },
+    });
+    const target = makeState("sess-usage", [m1]);
+
+    // Identical thought timing & turnUsage keeps the exact reference
+    reconcileChatState(target, makeState("sess-usage", [structuredClone(m1)]));
+    expect(target.messages[0]).toBe(m1);
+
+    // Updating thought durationMs replaces the message
+    const withDuration: ChatMessage = {
+      ...structuredClone(m1),
+      parts: [
+        { type: "thought", text: "Reasoning", startedAt: 1000, durationMs: 2500 },
+        { type: "text", text: "Answer" },
+      ],
+    };
+    reconcileChatState(target, makeState("sess-usage", [withDuration]));
+    expect(target.messages[0]).toBe(withDuration);
+    expect(target.messages[0]).not.toBe(m1);
+
+    // Updating thought startedAt replaces the message
+    const withStartedAt: ChatMessage = {
+      ...structuredClone(withDuration),
+      parts: [
+        { type: "thought", text: "Reasoning", startedAt: 1100, durationMs: 2500 },
+        { type: "text", text: "Answer" },
+      ],
+    };
+    reconcileChatState(target, makeState("sess-usage", [withStartedAt]));
+    expect(target.messages[0]).toBe(withStartedAt);
+    expect(target.messages[0]).not.toBe(withDuration);
+
+    // Updating any turnUsage field replaces the message
+    const withUpdatedUsage: ChatMessage = {
+      ...structuredClone(withStartedAt),
+      turnUsage: {
+        ...withStartedAt.turnUsage,
+        outputTokens: 75,
+      },
+    };
+    reconcileChatState(target, makeState("sess-usage", [withUpdatedUsage]));
+    expect(target.messages[0]).toBe(withUpdatedUsage);
+    expect(target.messages[0]).not.toBe(withStartedAt);
+
+    // Clearing turnUsage replaces the message
+    const withoutUsage: ChatMessage = {
+      ...structuredClone(withUpdatedUsage),
+      turnUsage: undefined,
+    };
+    reconcileChatState(target, makeState("sess-usage", [withoutUsage]));
+    expect(target.messages[0]).toBe(withoutUsage);
+    expect(target.messages[0]).not.toBe(withUpdatedUsage);
+  });
 });

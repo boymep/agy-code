@@ -20,6 +20,7 @@ import type {
   PermissionOption,
   ServerStatus,
   SessionSummary,
+  TurnUsage,
 } from "./types";
 
 export type ContentBlock =
@@ -323,6 +324,70 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function asNonNegativeNumber(
+  obj: Record<string, unknown>,
+  ...keys: string[]
+): number | undefined {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+export function parseTurnUsage(raw: unknown): TurnUsage | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const usage: TurnUsage = {};
+  const inputTokens = asNonNegativeNumber(obj, "inputTokens", "input_tokens");
+  if (inputTokens !== undefined) {
+    usage.inputTokens = inputTokens;
+  }
+  const outputTokens = asNonNegativeNumber(obj, "outputTokens", "output_tokens");
+  if (outputTokens !== undefined) {
+    usage.outputTokens = outputTokens;
+  }
+  const thoughtTokens = asNonNegativeNumber(
+    obj,
+    "thoughtTokens",
+    "thought_tokens",
+    "thinkingTokens",
+    "thinking_tokens",
+  );
+  if (thoughtTokens !== undefined) {
+    usage.thoughtTokens = thoughtTokens;
+  }
+  const cachedReadTokens = asNonNegativeNumber(
+    obj,
+    "cachedReadTokens",
+    "cached_read_tokens",
+    "cacheReadTokens",
+    "cache_read_tokens",
+  );
+  if (cachedReadTokens !== undefined) {
+    usage.cachedReadTokens = cachedReadTokens;
+  }
+  const cachedWriteTokens = asNonNegativeNumber(
+    obj,
+    "cachedWriteTokens",
+    "cached_write_tokens",
+    "cacheWriteTokens",
+    "cache_write_tokens",
+  );
+  if (cachedWriteTokens !== undefined) {
+    usage.cachedWriteTokens = cachedWriteTokens;
+  }
+  const totalTokens = asNonNegativeNumber(obj, "totalTokens", "total_tokens");
+  if (totalTokens !== undefined) {
+    usage.totalTokens = totalTokens;
+  }
+  return Object.keys(usage).length > 0 ? usage : undefined;
+}
+
 function formatDetail(value: unknown): string | undefined {
   if (value === undefined || value === null) {
     return undefined;
@@ -593,7 +658,7 @@ export class AcpClient {
   async prompt(
     sessionId: string,
     prompt: ContentBlock[],
-  ): Promise<{ stopReason?: string }> {
+  ): Promise<{ stopReason?: string; usage?: TurnUsage }> {
     await this.ensureStarted();
     const res = await this.request(
       "session/prompt",
@@ -602,7 +667,11 @@ export class AcpClient {
     );
     const obj =
       res && typeof res === "object" ? (res as Record<string, unknown>) : {};
-    return { stopReason: asString(obj.stopReason) };
+    const usage = parseTurnUsage(obj.usage);
+    return {
+      stopReason: asString(obj.stopReason),
+      ...(usage ? { usage } : {}),
+    };
   }
 
   cancel(sessionId: string): void {

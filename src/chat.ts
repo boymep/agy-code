@@ -102,6 +102,7 @@ import type {
   ToolDiff,
   ToolLocation,
   ToolStatus,
+  TurnUsage,
   Usage,
 } from "./types";
 
@@ -509,22 +510,51 @@ export function parseDroppedUri(
   return pathApi.resolve(candidate);
 }
 
-export function appendThoughtPart(msg: ChatMessage, text: string): void {
+export function finishActiveThought(
+  msg: ChatMessage,
+  now = Date.now(),
+): void {
+  const last = msg.parts?.at(-1);
+  if (
+    last?.type === "thought" &&
+    last.startedAt !== undefined &&
+    last.durationMs === undefined
+  ) {
+    last.durationMs = Math.max(0, now - last.startedAt);
+  }
+}
+
+export function appendThoughtPart(
+  msg: ChatMessage,
+  text: string,
+  now?: number,
+): void {
   if (!text) {
     return;
   }
   msg.parts ??= [];
   const last = msg.parts.at(-1);
-  if (last?.type === "thought") {
+  if (last?.type === "thought" && last.durationMs === undefined) {
     last.text += text;
   } else {
-    msg.parts.push({ type: "thought", text });
+    msg.parts.push({
+      type: "thought",
+      text,
+      ...(now !== undefined ? { startedAt: now } : {}),
+    });
   }
 }
 
-export function appendTextPart(msg: ChatMessage, text: string): void {
+export function appendTextPart(
+  msg: ChatMessage,
+  text: string,
+  now?: number,
+): void {
   if (!text) {
     return;
+  }
+  if (now !== undefined) {
+    finishActiveThought(msg, now);
   }
   msg.parts ??= [];
   const last = msg.parts.at(-1);
@@ -535,13 +565,20 @@ export function appendTextPart(msg: ChatMessage, text: string): void {
   }
 }
 
-export function appendToolPart(msg: ChatMessage, toolCallId: string): void {
+export function appendToolPart(
+  msg: ChatMessage,
+  toolCallId: string,
+  now?: number,
+): void {
   if (!toolCallId) {
     return;
   }
   msg.parts ??= [];
   if (msg.parts.some((p) => p.type === "tool" && p.toolCallId === toolCallId)) {
     return;
+  }
+  if (now !== undefined) {
+    finishActiveThought(msg, now);
   }
   msg.parts.push({ type: "tool", toolCallId });
 }
@@ -1652,29 +1689,40 @@ export class ChatController implements vscode.Disposable {
   private finishStreaming(
     tab: ChatTab,
     unfinishedToolStatus: "completed" | "failed" = "failed",
+    now = Date.now(),
   ): boolean {
-    return this.finishMessages(tab.state.messages, unfinishedToolStatus);
+    return this.finishMessages(tab.state.messages, unfinishedToolStatus, now);
   }
 
   private finishMessages(
     messages: ChatMessage[],
     unfinishedToolStatus: "completed" | "failed" = "failed",
+    now = Date.now(),
   ): boolean {
-    let toolsChanged = false;
+    let changed = false;
     for (const msg of messages) {
       if (msg.streaming) {
         msg.streaming = false;
+      }
+      const lastPart = msg.parts?.at(-1);
+      const hadOpenThought =
+        lastPart?.type === "thought" &&
+        lastPart.startedAt !== undefined &&
+        lastPart.durationMs === undefined;
+      finishActiveThought(msg, now);
+      if (hadOpenThought) {
+        changed = true;
       }
       if (msg.tools) {
         for (const tool of msg.tools) {
           if (tool.status === "pending" || tool.status === "in_progress") {
             tool.status = unfinishedToolStatus;
-            toolsChanged = true;
+            changed = true;
           }
         }
       }
     }
-    return toolsChanged;
+    return changed;
   }
 
   private setRemoteControlActive(active: boolean): void {
@@ -3024,7 +3072,7 @@ export class ChatController implements vscode.Disposable {
   private launchTrackedPrompt(
     tab: ChatTab,
     blocks: ContentBlock[],
-  ): Promise<{ stopReason?: string }> {
+  ): Promise<{ stopReason?: string; usage?: TurnUsage }> {
     const raw = this.acp.prompt(tab.state.sessionId, blocks);
     const tracked = raw.then(
       () => undefined,
@@ -3043,9 +3091,9 @@ export class ChatController implements vscode.Disposable {
     tab: ChatTab,
     token: number,
     blocks: ContentBlock[],
-    initialRaw: Promise<{ stopReason?: string }>,
+    initialRaw: Promise<{ stopReason?: string; usage?: TurnUsage }>,
     prevPrompt?: Promise<void>,
-  ): Promise<{ stopReason?: string }> {
+  ): Promise<{ stopReason?: string; usage?: TurnUsage }> {
     let currentRaw = initialRaw;
     let retriedWaitingInput = false;
     let cancelRetries = 0;
@@ -3542,7 +3590,7 @@ export class ChatController implements vscode.Disposable {
           token: number;
           blocks: ContentBlock[];
           prevPrompt?: Promise<void>;
-          rawPrompt: Promise<{ stopReason?: string }>;
+          rawPrompt: Promise<{ stopReason?: string; usage?: TurnUsage }>;
           assistantMessage: ChatMessage;
         }
       | undefined;
@@ -3728,9 +3776,15 @@ export class ChatController implements vscode.Disposable {
         (tab.activeAssistantId
           ? tab.state.messages.find((m) => m.id === tab.activeAssistantId)
           : undefined) ?? assistantMessage;
+      const doneAt = Date.now();
       assistantMessage.streaming = false;
       finalAssistant.streaming = false;
-      this.finishStreaming(tab, "completed");
+      finishActiveThought(assistantMessage, doneAt);
+      finishActiveThought(finalAssistant, doneAt);
+      if (res.usage) {
+        finalAssistant.turnUsage = res.usage;
+      }
+      this.finishStreaming(tab, "completed", doneAt);
       tab.state.running = false;
       tab.activeAssistantId = undefined;
       this.clearPendingPermissions(tab);
@@ -3758,6 +3812,7 @@ export class ChatController implements vscode.Disposable {
         type: "turnDone",
         messageId: finalAssistant.id,
         stopReason: res.stopReason,
+        ...(res.usage ? { usage: res.usage } : {}),
       });
       if (res.stopReason !== "cancelled" && tab.state.queued.length === 0) {
         if (!tab.panel.active) {
@@ -3780,9 +3835,12 @@ export class ChatController implements vscode.Disposable {
         (tab.activeAssistantId
           ? tab.state.messages.find((m) => m.id === tab.activeAssistantId)
           : undefined) ?? assistantMessage;
+      const failedAt = Date.now();
       assistantMessage.streaming = false;
       finalAssistant.streaming = false;
-      const toolsFinalized = this.finishStreaming(tab, "failed");
+      const finalized = this.finishStreaming(tab, "failed", failedAt);
+      finishActiveThought(assistantMessage, failedAt);
+      finishActiveThought(finalAssistant, failedAt);
       tab.state.running = false;
       tab.activeAssistantId = undefined;
       this.clearPendingPermissions(tab);
@@ -3817,7 +3875,7 @@ export class ChatController implements vscode.Disposable {
           this.post(tab, { type: "state", state: tab.state });
         } else {
           tab.state.error = message;
-          if (toolsFinalized) {
+          if (finalized) {
             this.post(tab, { type: "state", state: tab.state });
           }
         }
@@ -4841,10 +4899,12 @@ export class ChatController implements vscode.Disposable {
                 removedEmptyAssistant = true;
               }
             }
+            const now = Date.now();
             for (const m of target) {
               if (m.streaming) {
                 m.streaming = false;
               }
+              finishActiveThought(m, now);
             }
           }
           tab.activeAssistantId = undefined;
@@ -4887,18 +4947,27 @@ export class ChatController implements vscode.Disposable {
           this.markRemoteTurnActivity(tab);
         }
         const msg = this.ensureAssistantMessage(tab);
+        const now = isLive ? Date.now() : undefined;
         if (delta) {
           msg.text += delta;
-          appendTextPart(msg, delta);
+          appendTextPart(msg, delta, now);
         }
         if (images.length > 0) {
+          if (now !== undefined && !delta) {
+            finishActiveThought(msg, now);
+          }
           msg.images = mergeImages(msg.images, images);
         }
-        if (isLive) {
+        if (now !== undefined) {
           if (images.length > 0) {
             this.post(tab, { type: "state", state: tab.state });
           } else if (delta) {
-            this.post(tab, { type: "streamDelta", messageId: msg.id, delta });
+            this.post(tab, {
+              type: "streamDelta",
+              messageId: msg.id,
+              delta,
+              timestamp: now,
+            });
           }
         }
         return;
@@ -4916,9 +4985,17 @@ export class ChatController implements vscode.Disposable {
         }
         const msg = this.ensureAssistantMessage(tab);
         msg.thoughts = (msg.thoughts ?? "") + delta;
-        appendThoughtPart(msg, delta);
         if (isLive) {
-          this.post(tab, { type: "thoughtDelta", messageId: msg.id, delta });
+          const now = Date.now();
+          appendThoughtPart(msg, delta, now);
+          this.post(tab, {
+            type: "thoughtDelta",
+            messageId: msg.id,
+            delta,
+            timestamp: now,
+          });
+        } else {
+          appendThoughtPart(msg, delta);
         }
         return;
       }
@@ -4932,9 +5009,17 @@ export class ChatController implements vscode.Disposable {
         }
         const msg = this.ensureAssistantMessage(tab);
         const tool = this.upsertToolCall(msg, update, kind === "tool_call_update");
-        appendToolPart(msg, tool.id);
         if (isLive) {
-          this.post(tab, { type: "toolUpdate", messageId: msg.id, tool });
+          const now = Date.now();
+          appendToolPart(msg, tool.id, now);
+          this.post(tab, {
+            type: "toolUpdate",
+            messageId: msg.id,
+            tool,
+            timestamp: now,
+          });
+        } else {
+          appendToolPart(msg, tool.id);
         }
         return;
       }

@@ -129,6 +129,8 @@
   });
 
   const activeSessions = $derived(sessions.filter((s) => !s.archived));
+  const pinnedSessions = $derived(activeSessions.filter((s) => Boolean(s.pinned)));
+  const unpinnedSessions = $derived(activeSessions.filter((s) => !s.pinned));
   const archivedSessions = $derived(sessions.filter((s) => s.archived));
 
   function relativeTime(iso: string): string {
@@ -159,11 +161,17 @@
     return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
   }
 
+  const QUOTA_REFRESH_COOLDOWN_MS = 400;
+  let lastQuotaClickAt = 0;
+
   function refreshQuota(): void {
-    if (quotaLoading) {
+    const now = Date.now();
+    if (now - lastQuotaClickAt < QUOTA_REFRESH_COOLDOWN_MS) {
       return;
     }
+    lastQuotaClickAt = now;
     quotaLoading = true;
+    quotaError = undefined;
     vscode.postMessage({ type: "refreshQuota" });
   }
 
@@ -272,12 +280,14 @@
 
 {#snippet sessionRow(session: SidebarSession, isArchived: boolean)}
   {@const isActive = !isArchived && session.active}
+  {@const isPinned = !isArchived && Boolean(session.pinned)}
   {@const isRenaming = renamingSessionId === session.sessionId}
   {@const tabStatus = session.tabStatus ?? (session.running ? "running" : undefined)}
   <div
     class="session-row"
     class:is-active={isActive}
     class:is-archived={isArchived}
+    class:is-pinned={isPinned}
   >
     {#if isRenaming}
       <input
@@ -320,10 +330,57 @@
         <span class="session-title">{session.title || "Untitled session"}</span>
       </button>
 
+      {#if isPinned}
+        <span class="pin-indicator" aria-hidden="true" title="Pinned">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+            <path
+              d="M9.8 2.4 13.6 6.2l-.9.9-1-.6-2.3 2.3.6 1.4-1 1-4.2-4.2 1-1 1.4.6 2.3-2.3-.6-1 .9-.9Z"
+              fill="currentColor"
+            />
+            <path
+              d="M6.9 9.1 2.5 13.5"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linecap="round"
+            />
+          </svg>
+        </span>
+      {/if}
+
       <span class="session-time">{relativeTime(session.updatedAt)}</span>
 
       <div class="session-actions">
         {#if !isArchived}
+          <button
+            type="button"
+            class="row-icon"
+            class:is-pinned={Boolean(session.pinned)}
+            title={session.pinned ? "Unpin" : "Pin"}
+            aria-label={session.pinned ? "Unpin session" : "Pin session"}
+            aria-pressed={Boolean(session.pinned)}
+            onclick={() =>
+              vscode.postMessage({
+                type: session.pinned ? "unpinSession" : "pinSession",
+                sessionId: session.sessionId,
+              })}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M9.8 2.4 13.6 6.2l-.9.9-1-.6-2.3 2.3.6 1.4-1 1-4.2-4.2 1-1 1.4.6 2.3-2.3-.6-1 .9-.9Z"
+                fill={session.pinned ? "currentColor" : "none"}
+                stroke={session.pinned ? "none" : "currentColor"}
+                stroke-width={session.pinned ? undefined : "1.3"}
+                stroke-linejoin="round"
+              />
+              <path
+                d="M6.9 9.1 2.5 13.5"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+
           <button
             type="button"
             class="row-icon"
@@ -477,25 +534,34 @@
   <section class="quota-panel" aria-label="Usage limits">
     <div class="quota-header">
       <span class="quota-heading">Limits</span>
-      <button
-        type="button"
-        class="quota-refresh"
-        class:spinning={quotaLoading}
-        title="Refresh limits"
-        aria-label="Refresh limits"
-        disabled={quotaLoading}
-        onclick={refreshQuota}
-      >
-        <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
-          <path
-            d="M12.8 8a4.8 4.8 0 1 1-1.4-3.4l1.4 1.4M12.8 2.8V6H9.6"
-            stroke="currentColor"
-            stroke-width="1.35"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-      </button>
+      <div class="quota-header-right">
+        {#if !quotaLoading && quotaError}
+          <span class="quota-status is-error" role="alert" title={quotaError}>
+            {quotaGroups.length > 0 ? "Refresh failed" : "Unavailable"}
+          </span>
+        {:else if quotaLoading && quotaGroups.length === 0}
+          <span class="quota-status" role="status">Loading…</span>
+        {/if}
+        <button
+          type="button"
+          class="quota-refresh"
+          class:spinning={quotaLoading}
+          title="Refresh limits"
+          aria-label="Refresh limits"
+          aria-busy={quotaLoading}
+          onclick={refreshQuota}
+        >
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+            <path
+              d="M12.8 8a4.8 4.8 0 1 1-1.4-3.4l1.4 1.4M12.8 2.8V6H9.6"
+              stroke="currentColor"
+              stroke-width="1.35"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      </div>
     </div>
 
     {#if quotaGroups.length > 0}
@@ -539,8 +605,6 @@
           </div>
         {/each}
       </div>
-    {:else if !quotaLoading && quotaError}
-      <div class="quota-empty" title={quotaError}>Limits unavailable</div>
     {/if}
   </section>
 
@@ -608,11 +672,22 @@
       {:else}
         <div class="empty-list">No sessions yet</div>
       {/if}
+    {:else if pinnedSessions.length > 0}
+      <div class="session-section-label">Pinned</div>
+      {#each pinnedSessions as session (session.sessionId)}
+        {@render sessionRow(session, false)}
+      {/each}
+      {#if unpinnedSessions.length > 0}
+        <div class="session-section-divider" aria-hidden="true"></div>
+        {#each unpinnedSessions as session (session.sessionId)}
+          {@render sessionRow(session, false)}
+        {/each}
+      {/if}
+    {:else}
+      {#each activeSessions as session (session.sessionId)}
+        {@render sessionRow(session, false)}
+      {/each}
     {/if}
-
-    {#each activeSessions as session (session.sessionId)}
-      {@render sessionRow(session, false)}
-    {/each}
   </div>
 
   <footer class="archived-footer">
@@ -765,6 +840,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     height: 18px;
   }
 
@@ -775,6 +851,27 @@
     text-transform: uppercase;
     line-height: 1;
     color: var(--agy-fg-subtle);
+    flex-shrink: 0;
+  }
+
+  .quota-header-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .quota-status {
+    font-size: 11px;
+    line-height: 1;
+    color: var(--agy-fg-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .quota-status.is-error {
+    color: var(--agy-danger);
   }
 
   .quota-refresh {
@@ -783,13 +880,14 @@
     justify-content: center;
     width: 20px;
     height: 20px;
+    flex-shrink: 0;
     margin-right: -2px;
     border-radius: var(--agy-r-sm);
     color: var(--agy-fg-subtle);
     transition: background 100ms ease, color 100ms ease;
   }
 
-  .quota-refresh:hover:not(:disabled) {
+  .quota-refresh:hover {
     background: var(--agy-surface-hover);
     color: var(--agy-fg);
   }
@@ -893,12 +991,6 @@
     background: var(--agy-danger);
   }
 
-  .quota-empty {
-    font-size: 11.5px;
-    line-height: 1.3;
-    color: var(--agy-fg-subtle);
-  }
-
   .quota-tooltip {
     position: fixed;
     z-index: 60;
@@ -941,6 +1033,24 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+
+  .session-section-label {
+    padding: 4px 8px 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    line-height: 1.2;
+    color: var(--agy-fg-subtle);
+    flex-shrink: 0;
+  }
+
+  .session-section-divider {
+    height: 1px;
+    margin: 4px 6px 4px 8px;
+    background: var(--agy-border);
+    flex-shrink: 0;
   }
 
   .empty-list {
@@ -1009,6 +1119,14 @@
     font-size: 12.5px;
   }
 
+  .pin-indicator {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--agy-fg-subtle);
+    flex-shrink: 0;
+  }
+
   .session-time {
     font-size: 11px;
     color: var(--agy-fg-subtle);
@@ -1022,6 +1140,8 @@
     flex-shrink: 0;
   }
 
+  .session-row:hover .pin-indicator,
+  .session-row:focus-within .pin-indicator,
   .session-row:hover .session-time,
   .session-row:focus-within .session-time {
     display: none;

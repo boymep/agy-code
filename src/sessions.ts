@@ -18,6 +18,7 @@ import type {
 
 const STORAGE_KEY = "agyCode.sessionMeta.v1";
 const TITLES_STORAGE_KEY = "agyCode.sessionTitles.v1";
+const PINNED_STORAGE_KEY = "agyCode.sessionPinned.v1";
 const QUOTA_TTL_MS = 30_000;
 
 interface PersistedMeta {
@@ -114,10 +115,21 @@ export class SessionStore {
   }
 
   archive(sessionId: string): Thenable<void> | void {
+    const writes: Array<Thenable<void>> = [];
     const meta = this.readMeta();
     if (!meta.archived.includes(sessionId)) {
       meta.archived.push(sessionId);
-      return this.writeMeta(meta);
+      writes.push(this.writeMeta(meta));
+    }
+    const unpinWrite = this.unpin(sessionId);
+    if (unpinWrite) {
+      writes.push(unpinWrite);
+    }
+    if (writes.length === 1) {
+      return writes[0];
+    }
+    if (writes.length > 1) {
+      return Promise.all(writes).then(() => undefined);
     }
   }
 
@@ -134,6 +146,29 @@ export class SessionStore {
     return this.readMeta().archived.includes(sessionId);
   }
 
+  pin(sessionId: string): Thenable<void> | void {
+    if (this.isArchived(sessionId) || this.isDeleted(sessionId)) {
+      return;
+    }
+    const pinned = this.readPinned();
+    if (!pinned.includes(sessionId)) {
+      pinned.push(sessionId);
+      return this.storage.update(PINNED_STORAGE_KEY, pinned);
+    }
+  }
+
+  unpin(sessionId: string): Thenable<void> | void {
+    const pinned = this.readPinned();
+    const next = pinned.filter((id) => id !== sessionId);
+    if (next.length !== pinned.length) {
+      return this.storage.update(PINNED_STORAGE_KEY, next);
+    }
+  }
+
+  isPinned(sessionId: string): boolean {
+    return this.readPinned().includes(sessionId);
+  }
+
   delete(sessionId: string): Thenable<void> | void {
     const meta = this.readMeta();
     if (!meta.deleted.includes(sessionId)) {
@@ -143,14 +178,20 @@ export class SessionStore {
     if (meta.titles && Object.hasOwn(meta.titles, sessionId)) {
       delete meta.titles[sessionId];
     }
-    const metaWrite = this.writeMeta(meta);
+    const writes: Array<Thenable<void>> = [this.writeMeta(meta)];
     const titles = this.readTitles();
     if (Object.hasOwn(titles, sessionId)) {
       delete titles[sessionId];
-      const titlesWrite = this.storage.update(TITLES_STORAGE_KEY, titles);
-      return Promise.all([metaWrite, titlesWrite]).then(() => undefined);
+      writes.push(this.storage.update(TITLES_STORAGE_KEY, titles));
     }
-    return metaWrite;
+    const unpinWrite = this.unpin(sessionId);
+    if (unpinWrite) {
+      writes.push(unpinWrite);
+    }
+    if (writes.length === 1) {
+      return writes[0];
+    }
+    return Promise.all(writes).then(() => undefined);
   }
 
   isDeleted(sessionId: string): boolean {
@@ -205,6 +246,13 @@ export class SessionStore {
     const saved = this.storage.get<Record<string, string>>(TITLES_STORAGE_KEY);
     return saved && typeof saved === "object" ? { ...saved } : {};
   }
+
+  private readPinned(): string[] {
+    const saved = this.storage.get<unknown>(PINNED_STORAGE_KEY);
+    return Array.isArray(saved)
+      ? saved.filter((id): id is string => typeof id === "string")
+      : [];
+  }
 }
 
 export interface SidebarActions {
@@ -240,6 +288,9 @@ export class SidebarProvider
   private quotaGroups: QuotaGroup[] = [];
   private quotaLoading = false;
   private lastQuotaFetchAt = 0;
+  private lastQuotaError?: string;
+  private quotaRequestId = 0;
+  private quotaAbortController?: AbortController;
 
   constructor(
     extensionUri: vscode.Uri,
@@ -263,6 +314,10 @@ export class SidebarProvider
   }
 
   dispose(): void {
+    this.quotaRequestId += 1;
+    this.quotaAbortController?.abort();
+    this.quotaAbortController = undefined;
+    this.quotaLoading = false;
     this.unsubAuth?.();
     this.unsubAuth = undefined;
   }
@@ -292,8 +347,8 @@ export class SidebarProvider
     });
   }
 
-  async refresh(): Promise<void> {
-    void this.refreshQuota(true);
+  async refresh(forceQuota = true): Promise<void> {
+    void this.refreshQuota(forceQuota);
     const cwd = getWorkspaceCwd() ?? homedir();
     this.sessionsLoading = true;
     this.postSessions();
@@ -319,30 +374,54 @@ export class SidebarProvider
   }
 
   async refreshQuota(force = false): Promise<void> {
-    if (this.quotaLoading) {
-      return;
+    if (!force) {
+      if (this.quotaLoading) {
+        return;
+      }
+      if (
+        this.quotaGroups.length > 0 &&
+        !this.lastQuotaError &&
+        Date.now() - this.lastQuotaFetchAt < QUOTA_TTL_MS
+      ) {
+        return;
+      }
+    } else {
+      this.quotaAbortController?.abort();
     }
-    if (!force && Date.now() - this.lastQuotaFetchAt < QUOTA_TTL_MS) {
-      return;
-    }
+
+    const requestId = ++this.quotaRequestId;
+    const controller = new AbortController();
+    this.quotaAbortController = controller;
     this.quotaLoading = true;
+    this.lastQuotaError = undefined;
     this.post({
       type: "quota",
       groups: this.quotaGroups,
       loading: true,
     });
     try {
-      this.quotaGroups = await fetchQuota(this.output);
+      const groups = await fetchQuota(this.output, controller.signal);
+      if (requestId !== this.quotaRequestId) {
+        return;
+      }
+      this.quotaGroups = groups;
       this.lastQuotaFetchAt = Date.now();
+      this.lastQuotaError = undefined;
       this.quotaLoading = false;
+      this.quotaAbortController = undefined;
       this.post({
         type: "quota",
         groups: this.quotaGroups,
         loading: false,
       });
     } catch (err) {
+      if (requestId !== this.quotaRequestId) {
+        return;
+      }
       this.quotaLoading = false;
+      this.quotaAbortController = undefined;
       const error = err instanceof Error ? err.message : String(err);
+      this.lastQuotaError = error;
       this.post({
         type: "quota",
         groups: this.quotaGroups,
@@ -500,16 +579,24 @@ export class SidebarProvider
         if (this.hasLoaded) {
           this.postSessions();
         }
-        if (this.lastQuotaFetchAt > 0 || this.quotaLoading) {
+        if (
+          this.lastQuotaFetchAt > 0 ||
+          this.quotaLoading ||
+          this.lastQuotaError !== undefined
+        ) {
           this.post({
             type: "quota",
             groups: this.quotaGroups,
             loading: this.quotaLoading,
+            ...(this.lastQuotaError ? { error: this.lastQuotaError } : {}),
           });
         }
-        void this.refreshQuota(false);
         if (!this.hasLoaded) {
-          await this.refresh();
+          if (!this.sessionsLoading) {
+            await this.refresh(false);
+          }
+        } else {
+          void this.refreshQuota(false);
         }
         return;
       case "newSession":
@@ -527,6 +614,14 @@ export class SidebarProvider
         return;
       case "unarchiveSession":
         await this.store.unarchive(msg.sessionId);
+        this.postSessions();
+        return;
+      case "pinSession":
+        await this.store.pin(msg.sessionId);
+        this.postSessions();
+        return;
+      case "unpinSession":
+        await this.store.unpin(msg.sessionId);
         this.postSessions();
         return;
       case "renameSession":
@@ -597,6 +692,7 @@ export class SidebarProvider
         continue;
       }
       const running = this.runningIds.has(summary.sessionId);
+      const archived = this.store.isArchived(summary.sessionId);
       sessions.push({
         sessionId: summary.sessionId,
         title: this.store.getTitle(summary.sessionId) ?? summary.title,
@@ -606,11 +702,16 @@ export class SidebarProvider
         tabStatus:
           this.tabStatuses.get(summary.sessionId) ??
           (running ? "running" : undefined),
-        archived: this.store.isArchived(summary.sessionId),
+        archived,
+        pinned: !archived && this.store.isPinned(summary.sessionId),
       });
     }
 
     sessions.sort((a, b) => {
+      const pinnedDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+      if (pinnedDiff !== 0) {
+        return pinnedDiff;
+      }
       const timeA = Date.parse(a.updatedAt) || 0;
       const timeB = Date.parse(b.updatedAt) || 0;
       return timeB - timeA;

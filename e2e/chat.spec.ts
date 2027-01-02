@@ -3420,4 +3420,324 @@ test.describe("Chat webview", () => {
 
     errors.assertClean();
   });
+
+  test("renders live thinking timer, estimated tokens, and exact single-thought usage on turnDone", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+
+    const t0 = await page.evaluate(() => Date.now());
+    await sendHostMessage(page, {
+      type: "thoughtDelta",
+      messageId: "a-think-1",
+      delta: "Inspecting workspace",
+      timestamp: t0,
+    });
+
+    const toggle = page.locator(".thought-toggle");
+    const thoughtText = page.locator(".thought-text");
+    await expect(thoughtText).toHaveText("Thinking for 0s (~5 tokens)");
+    await expect(thoughtText).toHaveAttribute(
+      "title",
+      "Elapsed thinking time and estimated tokens"
+    );
+
+    // Live 1-second timer ticks up while still thinking
+    await expect(thoughtText).toHaveText(/^Thinking for [1-3]s \(~5 tokens\)$/);
+
+    // Streaming additional thought text updates estimated token count live
+    await sendHostMessage(page, {
+      type: "thoughtDelta",
+      messageId: "a-think-1",
+      delta: " and reviewing all configuration entries carefully right now",
+    });
+    await expect(thoughtText).toHaveText(/^Thinking for [1-4]s \(~20 tokens\)$/);
+
+    // Text arrival freezes the thought duration while keeping estimate until turnDone
+    await sendHostMessage(page, {
+      type: "streamDelta",
+      messageId: "a-think-1",
+      delta: "Here is the answer.",
+    });
+    await expect(toggle).not.toContainText("Thinking");
+    await expect(thoughtText).toHaveText(/^Thought for [1-4]s \(~20 tokens\)$/);
+    await expect(page.locator(".turn-usage")).toHaveCount(0);
+
+    // turnDone with exact usage replaces single-thought estimate and renders footer
+    await sendHostMessage(page, {
+      type: "turnDone",
+      messageId: "a-think-1",
+      usage: {
+        inputTokens: 12500,
+        cachedReadTokens: 3200,
+        thoughtTokens: 640,
+        outputTokens: 1400,
+        totalTokens: 14540,
+      },
+    });
+
+    await expect(thoughtText).toHaveText(/^Thought for [1-4]s \(640 tokens\)$/);
+    await expect(thoughtText).not.toContainText("~");
+    await expect(thoughtText).not.toContainText("·");
+    await expect(thoughtText).toHaveAttribute(
+      "title",
+      "Thinking duration and exact thinking tokens"
+    );
+
+    const usageFooter = page.locator(".turn-usage");
+    await expect(usageFooter).toBeVisible();
+    await expect(usageFooter).toHaveText("640 thinking, 1.4K output tokens");
+    const tooltip = (await usageFooter.getAttribute("title")) ?? "";
+    expect(tooltip).not.toContain("·");
+    expect(tooltip).toMatch(
+      /Input:\s*12[,\s\u00a0]?500,\s*Cached read:\s*3[,\s\u00a0]?200,\s*Thinking:\s*640,\s*Output:\s*1[,\s\u00a0]?400,\s*Total:\s*14[,\s\u00a0]?540 tokens$/
+    );
+    await expect(usageFooter).toHaveAttribute("aria-label", tooltip);
+
+    errors.assertClean();
+  });
+
+  test("freezes first thought on tool arrival, starts fresh second thought, and keeps per-block estimates on multi-thought turnDone", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+
+    const now = await page.evaluate(() => Date.now());
+    await sendHostMessage(page, {
+      type: "thoughtDelta",
+      messageId: "a-multi",
+      delta: "Step one reasoning text.",
+      timestamp: now - 2500,
+    });
+
+    const toggles = page.locator(".thought-toggle");
+    const texts = page.locator(".thought-text");
+    await expect(toggles).toHaveCount(1);
+    await expect(texts.nth(0)).toHaveText(/^Thinking for [23]s \(~6 tokens\)$/);
+
+    // Tool arrival freezes the first thought
+    await sendHostMessage(page, {
+      type: "toolUpdate",
+      messageId: "a-multi",
+      tool: { id: "t-1", title: "Read config.ts", status: "completed" },
+    });
+    await expect(texts.nth(0)).toHaveText(/^Thought for [23]s \(~6 tokens\)$/);
+    const firstFrozenText = (await texts.nth(0).textContent()) ?? "";
+    expect(firstFrozenText).toMatch(/^Thought for [23]s \(~6 tokens\)$/);
+
+    // Second thought starts a fresh live timer
+    const now2 = await page.evaluate(() => Date.now());
+    await sendHostMessage(page, {
+      type: "thoughtDelta",
+      messageId: "a-multi",
+      delta: "Step two reasoning after reading the file.",
+      timestamp: now2,
+    });
+    await expect(toggles).toHaveCount(2);
+    await expect(texts.nth(0)).toHaveText(firstFrozenText);
+    await expect(texts.nth(1)).toHaveText(/^Thinking for 0s \(~11 tokens\)$/);
+
+    // Text freezes second thought; turnDone keeps individual estimates and shows combined exact footer
+    await sendHostMessage(page, {
+      type: "streamDelta",
+      messageId: "a-multi",
+      delta: "All done.",
+    });
+    await sendHostMessage(page, {
+      type: "turnDone",
+      messageId: "a-multi",
+      usage: {
+        thoughtTokens: 920,
+        outputTokens: 250,
+        totalTokens: 1170,
+      },
+    });
+
+    await expect(texts.nth(0)).toHaveText(firstFrozenText);
+    await expect(texts.nth(1)).toHaveText(/^Thought for (<1s|1s) \(~11 tokens\)$/);
+
+    const usageFooter = page.locator(".turn-usage");
+    await expect(usageFooter).toBeVisible();
+    await expect(usageFooter).toHaveText("920 thinking, 250 output tokens");
+
+    errors.assertClean();
+  });
+
+  test("renders historical replayed thought without timer metadata or turn usage footer", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, {
+      type: "init",
+      state: makeChatState({
+        messages: [
+          {
+            id: "u-hist",
+            role: "user",
+            text: "Explain this",
+            timestamp: Date.now() - 10_000,
+          },
+          {
+            id: "a-hist",
+            role: "assistant",
+            text: "Here is the explanation.",
+            thoughts: "Legacy replayed thought",
+            parts: [
+              { type: "thought", text: "Legacy replayed thought" },
+              { type: "text", text: "Here is the explanation." },
+            ],
+            timestamp: Date.now() - 9_000,
+          },
+        ],
+      }),
+    });
+
+    const toggle = page.locator(".thought-toggle");
+    const thoughtText = page.locator(".thought-text");
+    await expect(toggle).toHaveCount(1);
+    await expect(toggle).toHaveText("Thought");
+    await expect(thoughtText).toHaveText("Thought");
+    await expect(thoughtText).not.toHaveAttribute("title");
+    await expect(page.locator(".turn-usage")).toHaveCount(0);
+
+    errors.assertClean();
+  });
+
+  test("freezes live thought on whitespace-only streamDelta even when text block is omitted", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+
+    const t0 = await page.evaluate(() => Date.now());
+    await sendHostMessage(page, {
+      type: "thoughtDelta",
+      messageId: "a-ws",
+      delta: "Inspecting workspace",
+      timestamp: t0,
+    });
+
+    const toggle = page.locator(".thought-toggle");
+    const thoughtText = page.locator(".thought-text");
+    await expect(thoughtText).toContainText("Thinking for ");
+    await expect(toggle.locator(".pulse-dot")).toHaveCount(1);
+
+    // Whitespace-only text delta is dropped by markdown rendering, yet must freeze the thought
+    await sendHostMessage(page, {
+      type: "streamDelta",
+      messageId: "a-ws",
+      delta: "\n\n",
+      timestamp: t0 + 2200,
+    });
+
+    await expect(toggle).not.toContainText("Thinking");
+    await expect(toggle.locator(".pulse-dot")).toHaveCount(0);
+    await expect(thoughtText).toHaveText("Thought for 2s (~5 tokens)");
+    await expect(thoughtText).toHaveAttribute(
+      "title",
+      "Thinking duration and approximate estimated tokens"
+    );
+
+    errors.assertClean();
+  });
+
+  test("hides turn usage and keeps estimate when turnDone reports zero token counts", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+
+    const t0 = await page.evaluate(() => Date.now());
+    await sendHostMessage(page, {
+      type: "thoughtDelta",
+      messageId: "a-zero",
+      delta: "Inspecting workspace",
+      timestamp: t0,
+    });
+    await sendHostMessage(page, {
+      type: "streamDelta",
+      messageId: "a-zero",
+      delta: "Short answer.",
+      timestamp: t0 + 3000,
+    });
+    await sendHostMessage(page, {
+      type: "turnDone",
+      messageId: "a-zero",
+      usage: {
+        thoughtTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+      },
+    });
+
+    const thoughtText = page.locator(".thought-text");
+    await expect(thoughtText).toHaveText("Thought for 3s (~5 tokens)");
+    await expect(thoughtText).toHaveAttribute(
+      "title",
+      "Thinking duration and approximate estimated tokens"
+    );
+    await expect(page.locator(".turn-usage")).toHaveCount(0);
+
+    errors.assertClean();
+  });
+
+  test("formats durations >= 60s, K/M counts, and separate cached read/write tooltips", async ({
+    page,
+  }) => {
+    const errors = attachErrorGuards(page);
+    await mountWebview(page, "chat", "dark");
+    await sendHostMessage(page, { type: "init", state: makeChatState() });
+
+    const t0 = await page.evaluate(() => Date.now());
+    await sendHostMessage(page, {
+      type: "thoughtDelta",
+      messageId: "a-long",
+      delta: "Deep architectural analysis.",
+      timestamp: t0,
+    });
+    await sendHostMessage(page, {
+      type: "streamDelta",
+      messageId: "a-long",
+      delta: "Final report.",
+      timestamp: t0 + 65_000,
+    });
+    await sendHostMessage(page, {
+      type: "turnDone",
+      messageId: "a-long",
+      usage: {
+        inputTokens: 12_000,
+        cachedReadTokens: 4_500,
+        cachedWriteTokens: 1_800,
+        thoughtTokens: 1_200,
+        outputTokens: 1_500_000,
+        totalTokens: 1_519_500,
+      },
+    });
+
+    const thoughtText = page.locator(".thought-text");
+    await expect(thoughtText).toHaveText("Thought for 1m 05s (1.2K tokens)");
+    await expect(thoughtText).toHaveAttribute(
+      "title",
+      "Thinking duration and exact thinking tokens"
+    );
+
+    const usageFooter = page.locator(".turn-usage");
+    await expect(usageFooter).toBeVisible();
+    await expect(usageFooter).toHaveText("1.2K thinking, 1.5M output tokens");
+    const tooltip = (await usageFooter.getAttribute("title")) ?? "";
+    expect(tooltip).not.toContain("·");
+    expect(tooltip).toMatch(
+      /Input:\s*12[,\s\u00a0]?000,\s*Cached read:\s*4[,\s\u00a0]?500,\s*Cached write:\s*1[,\s\u00a0]?800,\s*Thinking:\s*1[,\s\u00a0]?200,\s*Output:\s*1[,\s\u00a0]?500[,\s\u00a0]?000,\s*Total:\s*1[,\s\u00a0]?519[,\s\u00a0]?500 tokens$/
+    );
+    await expect(usageFooter).toHaveAttribute("aria-label", tooltip);
+
+    errors.assertClean();
+  });
 });

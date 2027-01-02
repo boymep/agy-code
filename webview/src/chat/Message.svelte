@@ -97,7 +97,13 @@
   }: Props = $props();
 
   type RenderBlock =
-    | { kind: "thought"; key: string; text: string }
+    | {
+        kind: "thought";
+        key: string;
+        text: string;
+        startedAt?: number;
+        durationMs?: number;
+      }
     | { kind: "tools"; key: string; tools: ToolCall[] }
     | { kind: "text"; key: string; html: string };
 
@@ -206,7 +212,13 @@
         if (!part.text) {
           continue;
         }
-        blocks.push({ kind: "thought", key: `thought-${thoughtIdx++}`, text: part.text });
+        blocks.push({
+          kind: "thought",
+          key: `thought-${thoughtIdx++}`,
+          text: part.text,
+          startedAt: part.startedAt,
+          durationMs: part.durationMs,
+        });
       } else if (part.type === "tool") {
         const tool = toolMap.get(part.toolCallId);
         if (!tool) {
@@ -433,6 +445,190 @@
     }
     return `${(size / (1024 * 1024)).toFixed(1)} MB`;
   }
+
+  function formatDuration(ms: number, live: boolean): string {
+    if (!live && ms < 1000) {
+      return "<1s";
+    }
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    if (totalSec < 60) {
+      return `${totalSec}s`;
+    }
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${mins}m ${String(secs).padStart(2, "0")}s`;
+  }
+
+  function formatShortCount(count: number): string {
+    if (count >= 1_000_000) {
+      const m = count / 1_000_000;
+      return `${(m >= 100 ? m.toFixed(0) : m.toFixed(1)).replace(/\.0$/, "")}M`;
+    }
+    if (count >= 1_000) {
+      const k = count / 1_000;
+      return `${(k >= 100 ? k.toFixed(0) : k.toFixed(1)).replace(/\.0$/, "")}K`;
+    }
+    return `${Math.round(count)}`;
+  }
+
+  function tokenUnit(count: number): string {
+    return Math.round(count) === 1 ? "token" : "tokens";
+  }
+
+  function formatTokens(count: number): string {
+    return `${formatShortCount(count)} ${tokenUnit(count)}`;
+  }
+
+  function estimateTokens(text: string): number {
+    const trimmed = text.trim();
+    return trimmed ? Math.max(1, Math.round(trimmed.length / 4)) : 0;
+  }
+
+  const hasActiveThought = $derived.by(() => {
+    if (!message.streaming || renderBlocks.length === 0) {
+      return false;
+    }
+    const last = renderBlocks[renderBlocks.length - 1];
+    return last.kind === "thought" && last.durationMs === undefined;
+  });
+
+  const thoughtBlockCount = $derived(
+    renderBlocks.filter((b) => b.kind === "thought").length
+  );
+
+  let nowTick = $state(Date.now());
+
+  $effect(() => {
+    if (!hasActiveThought) {
+      return;
+    }
+    nowTick = Date.now();
+    const timer = window.setInterval(() => {
+      nowTick = Date.now();
+    }, 1000);
+    return () => window.clearInterval(timer);
+  });
+
+  function getThoughtHeader(
+    block: Extract<RenderBlock, { kind: "thought" }>,
+    active: boolean
+  ): { text: string; title?: string } {
+    if (active) {
+      const elapsedMs =
+        block.startedAt !== undefined ? Math.max(0, nowTick - block.startedAt) : 0;
+      const duration = formatDuration(elapsedMs, true);
+      const est = estimateTokens(block.text);
+      return {
+        text:
+          est > 0
+            ? `Thinking for ${duration} (~${formatTokens(est)})`
+            : `Thinking for ${duration}`,
+        title:
+          est > 0
+            ? "Elapsed thinking time and estimated tokens"
+            : "Elapsed thinking time",
+      };
+    }
+
+    const hasDuration = block.durationMs !== undefined;
+    const durationPart =
+      hasDuration && block.durationMs !== undefined
+        ? ` for ${formatDuration(block.durationMs, false)}`
+        : "";
+
+    const exactThoughtTokens = message.turnUsage?.thoughtTokens;
+    let tokenPart = "";
+    let tokenKind: "none" | "exact" | "estimated" = "none";
+    if (
+      !message.streaming &&
+      thoughtBlockCount === 1 &&
+      exactThoughtTokens !== undefined &&
+      exactThoughtTokens > 0
+    ) {
+      tokenPart = ` (${formatTokens(exactThoughtTokens)})`;
+      tokenKind = "exact";
+    } else if (block.startedAt !== undefined || block.durationMs !== undefined) {
+      const est = estimateTokens(block.text);
+      if (est > 0) {
+        tokenPart = ` (~${formatTokens(est)})`;
+        tokenKind = "estimated";
+      }
+    }
+
+    let title: string | undefined;
+    if (tokenKind === "exact") {
+      title = hasDuration
+        ? "Thinking duration and exact thinking tokens"
+        : "Exact thinking tokens";
+    } else if (tokenKind === "estimated") {
+      title = hasDuration
+        ? "Thinking duration and approximate estimated tokens"
+        : "Approximate estimated thinking tokens";
+    } else if (hasDuration) {
+      title = "Thinking duration";
+    }
+
+    return {
+      text: `Thought${durationPart}${tokenPart}`,
+      title,
+    };
+  }
+
+  const turnUsageDisplay = $derived.by(() => {
+    if (message.streaming || !message.turnUsage) {
+      return null;
+    }
+    const u = message.turnUsage;
+    const thought = u.thoughtTokens ?? 0;
+    const output = u.outputTokens ?? 0;
+    const total = u.totalTokens ?? 0;
+    if (thought <= 0 && output <= 0 && total <= 0) {
+      return null;
+    }
+    let summary: string;
+    if (thought > 0 && output > 0) {
+      summary = `${formatShortCount(thought)} thinking, ${formatShortCount(output)} output tokens`;
+    } else if (output > 0) {
+      summary = `${formatShortCount(output)} output ${tokenUnit(output)}`;
+    } else if (thought > 0) {
+      summary = `${formatShortCount(thought)} thinking ${tokenUnit(thought)}`;
+    } else {
+      summary = formatTokens(total);
+    }
+
+    const tooltipParts: string[] = [];
+    let lastTooltipCount = 0;
+    if (u.inputTokens && u.inputTokens > 0) {
+      tooltipParts.push(`Input: ${u.inputTokens.toLocaleString()}`);
+      lastTooltipCount = u.inputTokens;
+    }
+    if (u.cachedReadTokens && u.cachedReadTokens > 0) {
+      tooltipParts.push(`Cached read: ${u.cachedReadTokens.toLocaleString()}`);
+      lastTooltipCount = u.cachedReadTokens;
+    }
+    if (u.cachedWriteTokens && u.cachedWriteTokens > 0) {
+      tooltipParts.push(`Cached write: ${u.cachedWriteTokens.toLocaleString()}`);
+      lastTooltipCount = u.cachedWriteTokens;
+    }
+    if (thought > 0) {
+      tooltipParts.push(`Thinking: ${thought.toLocaleString()}`);
+      lastTooltipCount = thought;
+    }
+    if (output > 0) {
+      tooltipParts.push(`Output: ${output.toLocaleString()}`);
+      lastTooltipCount = output;
+    }
+    if (total > 0) {
+      tooltipParts.push(`Total: ${total.toLocaleString()}`);
+      lastTooltipCount = total;
+    }
+    const tooltipUnit =
+      tooltipParts.length === 1 ? tokenUnit(lastTooltipCount) : "tokens";
+    return {
+      summary,
+      tooltip: `${tooltipParts.join(", ")} ${tooltipUnit}`,
+    };
+  });
 
   $effect(() => {
     if (!linkedResolvedKey) {
@@ -763,7 +959,12 @@
         {#each renderBlocks as block, idx (block.key)}
           {#if block.kind === "thought"}
             {@const open = Boolean(expandedThoughts[block.key])}
-            {@const activeThought = Boolean(message.streaming && idx === renderBlocks.length - 1)}
+            {@const activeThought = Boolean(
+              message.streaming &&
+                idx === renderBlocks.length - 1 &&
+                block.durationMs === undefined
+            )}
+            {@const header = getThoughtHeader(block, activeThought)}
             <div class="thought-box">
               <button
                 type="button"
@@ -774,6 +975,7 @@
                 <svg
                   class="chevron"
                   class:open={open}
+                  aria-hidden="true"
                   width="12"
                   height="12"
                   viewBox="0 0 16 16"
@@ -788,11 +990,9 @@
                   />
                 </svg>
                 {#if activeThought}
-                  <span class="pulse-dot"></span>
-                  <span>Thinking</span>
-                {:else}
-                  <span>Thought</span>
+                  <span class="pulse-dot" aria-hidden="true"></span>
                 {/if}
+                <span class="thought-text" title={header.title}>{header.text}</span>
               </button>
               {#if open}
                 <div class="thought-body">{block.text}</div>
@@ -937,6 +1137,16 @@
             {/if}
           </button>
         {/each}
+      </div>
+    {/if}
+
+    {#if turnUsageDisplay}
+      <div
+        class="turn-usage"
+        title={turnUsageDisplay.tooltip}
+        aria-label={turnUsageDisplay.tooltip}
+      >
+        {turnUsageDisplay.summary}
       </div>
     {/if}
 
@@ -1290,6 +1500,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+    min-width: 0;
   }
 
   .thought-toggle {
@@ -1297,6 +1508,8 @@
     align-items: center;
     gap: 6px;
     align-self: flex-start;
+    max-width: calc(100% + 6px);
+    min-width: 0;
     height: 24px;
     padding: 0 6px;
     margin-left: -6px;
@@ -1306,9 +1519,35 @@
     transition: background 120ms ease, color 120ms ease;
   }
 
+  .thought-toggle > :not(.thought-text) {
+    flex-shrink: 0;
+  }
+
   .thought-toggle:hover {
     color: var(--agy-fg);
     background: var(--agy-surface-hover);
+  }
+
+  .thought-text {
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .turn-usage {
+    align-self: flex-start;
+    max-width: 100%;
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--agy-fg-muted);
+    font-variant-numeric: tabular-nums;
+    margin-top: 2px;
+    cursor: default;
   }
 
   .thought-body {

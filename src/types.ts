@@ -33,6 +33,15 @@ export interface Usage {
   costCurrency?: string;
 }
 
+export interface TurnUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  thoughtTokens?: number;
+  cachedReadTokens?: number;
+  cachedWriteTokens?: number;
+  totalTokens?: number;
+}
+
 export interface SessionSummary {
   sessionId: string;
   cwd: string;
@@ -167,7 +176,7 @@ export interface NoticeAction {
 }
 
 export type MessagePart =
-  | { type: "thought"; text: string }
+  | { type: "thought"; text: string; startedAt?: number; durationMs?: number }
   | { type: "text"; text: string }
   | { type: "tool"; toolCallId: string };
 
@@ -185,6 +194,7 @@ export interface ChatMessage {
   tools?: ToolCall[];
   images?: InlineImage[];
   answers?: ElicitationAnswer[];
+  turnUsage?: TurnUsage;
   timestamp: number;
   streaming?: boolean;
 }
@@ -199,6 +209,7 @@ export interface SidebarSession {
   running: boolean;
   tabStatus?: SessionTabStatus;
   archived: boolean;
+  pinned?: boolean;
 }
 
 export type QueueBehavior = "queue" | "interrupt";
@@ -265,9 +276,9 @@ export type HostToChatMessage =
       hasOlderMessages: boolean;
       totalMessages: number;
     }
-  | { type: "streamDelta"; messageId: string; delta: string }
-  | { type: "thoughtDelta"; messageId: string; delta: string }
-  | { type: "toolUpdate"; messageId: string; tool: ToolCall }
+  | { type: "streamDelta"; messageId: string; delta: string; timestamp?: number }
+  | { type: "thoughtDelta"; messageId: string; delta: string; timestamp?: number }
+  | { type: "toolUpdate"; messageId: string; tool: ToolCall; timestamp?: number }
   | { type: "permissionRequest"; prompt: PermissionPrompt }
   | { type: "permissionResolved"; requestId: string }
   | { type: "elicitationRequest"; prompt: ElicitationPrompt }
@@ -291,7 +302,7 @@ export type HostToChatMessage =
       canOpenExternal?: boolean;
       canReveal?: boolean;
     }
-  | { type: "turnDone"; messageId?: string; stopReason?: string }
+  | { type: "turnDone"; messageId?: string; stopReason?: string; usage?: TurnUsage }
   | { type: "modalData"; data: ModalData }
   | {
       type: "modalError";
@@ -507,6 +518,8 @@ export type SidebarToHostMessage =
   | { type: "openSession"; sessionId: string }
   | { type: "archiveSession"; sessionId: string }
   | { type: "unarchiveSession"; sessionId: string }
+  | { type: "pinSession"; sessionId: string }
+  | { type: "unpinSession"; sessionId: string }
   | { type: "renameSession"; sessionId: string; title: string }
   | { type: "deleteSession"; sessionId: string }
   | { type: "restartServer" }
@@ -540,7 +553,15 @@ function arePartsEquivalent(
       if (pa.toolCallId !== pb.toolCallId) {
         return false;
       }
-    } else if (pa.type !== "tool" && pb.type !== "tool") {
+    } else if (pa.type === "thought" && pb.type === "thought") {
+      if (
+        pa.text !== pb.text ||
+        pa.startedAt !== pb.startedAt ||
+        pa.durationMs !== pb.durationMs
+      ) {
+        return false;
+      }
+    } else if (pa.type === "text" && pb.type === "text") {
       if (pa.text !== pb.text) {
         return false;
       }
@@ -697,6 +718,26 @@ function areStringArraysEquivalent(
   return true;
 }
 
+function areTurnUsageEquivalent(
+  a: TurnUsage | undefined,
+  b: TurnUsage | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return false;
+  }
+  return (
+    a.inputTokens === b.inputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.thoughtTokens === b.thoughtTokens &&
+    a.cachedReadTokens === b.cachedReadTokens &&
+    a.cachedWriteTokens === b.cachedWriteTokens &&
+    a.totalTokens === b.totalTokens
+  );
+}
+
 export function areMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean {
   if (a === b) {
     return true;
@@ -724,7 +765,8 @@ export function areMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean {
     areImagesEquivalent(a.images, b.images) &&
     areAttachmentsEquivalent(a.attachments, b.attachments) &&
     areStringArraysEquivalent(a.masked, b.masked) &&
-    areAnswersEquivalent(a.answers, b.answers)
+    areAnswersEquivalent(a.answers, b.answers) &&
+    areTurnUsageEquivalent(a.turnUsage, b.turnUsage)
   );
 }
 

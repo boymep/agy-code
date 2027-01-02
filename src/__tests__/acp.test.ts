@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   AcpClient,
   parseJsonRpcLine,
+  parseTurnUsage,
   type AcpSessionUpdateEvent,
   type AcpTransport,
   type JsonRpcMessage,
@@ -1170,6 +1171,155 @@ describe("AcpClient", () => {
     expect(server.received.filter((m) => m.method === "session/close")).toEqual(
       [],
     );
+    client.dispose();
+  });
+
+  it("parses session/prompt usage across camelCase, snake_case, and ignores invalid values", async () => {
+    expect(
+      parseTurnUsage({
+        inputTokens: 1200,
+        outputTokens: 350,
+        thoughtTokens: 480,
+        cachedReadTokens: 900,
+        cachedWriteTokens: 0,
+        totalTokens: 2030,
+      }),
+    ).toEqual({
+      inputTokens: 1200,
+      outputTokens: 350,
+      thoughtTokens: 480,
+      cachedReadTokens: 900,
+      cachedWriteTokens: 0,
+      totalTokens: 2030,
+    });
+
+    expect(
+      parseTurnUsage({
+        input_tokens: 100,
+        output_tokens: 50,
+        thought_tokens: 25,
+        cached_read_tokens: 10,
+        cached_write_tokens: 5,
+        total_tokens: 175,
+      }),
+    ).toEqual({
+      inputTokens: 100,
+      outputTokens: 50,
+      thoughtTokens: 25,
+      cachedReadTokens: 10,
+      cachedWriteTokens: 5,
+      totalTokens: 175,
+    });
+
+    expect(
+      parseTurnUsage({
+        thinkingTokens: 12,
+        cacheReadTokens: 34,
+        cacheWriteTokens: 56,
+      }),
+    ).toEqual({
+      thoughtTokens: 12,
+      cachedReadTokens: 34,
+      cachedWriteTokens: 56,
+    });
+
+    expect(
+      parseTurnUsage({
+        thinking_tokens: 11,
+        cache_read_tokens: 22,
+        cache_write_tokens: 33,
+      }),
+    ).toEqual({
+      thoughtTokens: 11,
+      cachedReadTokens: 22,
+      cachedWriteTokens: 33,
+    });
+
+    expect(parseTurnUsage(null)).toBeUndefined();
+    expect(parseTurnUsage(undefined)).toBeUndefined();
+    expect(parseTurnUsage([])).toBeUndefined();
+    expect(parseTurnUsage({})).toBeUndefined();
+    expect(
+      parseTurnUsage({
+        inputTokens: -1,
+        outputTokens: Number.NaN,
+        thoughtTokens: Number.POSITIVE_INFINITY,
+        totalTokens: "100",
+      }),
+    ).toBeUndefined();
+
+    const server = createMockServer();
+    let call = 0;
+    server.onClientMessage((msg) => {
+      if (msg.method === "initialize") {
+        server.sendToClient({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else if (msg.method === "session/prompt") {
+        call += 1;
+        if (call === 1) {
+          server.sendToClient({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              stopReason: "end_turn",
+              usage: {
+                inputTokens: 500,
+                outputTokens: 120,
+                thoughtTokens: 80,
+                cachedReadTokens: 400,
+                totalTokens: 700,
+              },
+            },
+          });
+        } else if (call === 2) {
+          server.sendToClient({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              stopReason: "end_turn",
+              usage: {
+                input_tokens: 10,
+                output_tokens: 20,
+              },
+            },
+          });
+        } else {
+          server.sendToClient({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              stopReason: "end_turn",
+              usage: { inputTokens: -5 },
+            },
+          });
+        }
+      }
+    });
+
+    const client = new AcpClient({ createTransport: () => server.transport });
+    await client.ensureStarted();
+
+    const r1 = await client.prompt("sess-u", [{ type: "text", text: "one" }]);
+    expect(r1).toEqual({
+      stopReason: "end_turn",
+      usage: {
+        inputTokens: 500,
+        outputTokens: 120,
+        thoughtTokens: 80,
+        cachedReadTokens: 400,
+        totalTokens: 700,
+      },
+    });
+
+    const r2 = await client.prompt("sess-u", [{ type: "text", text: "two" }]);
+    expect(r2).toEqual({
+      stopReason: "end_turn",
+      usage: { inputTokens: 10, outputTokens: 20 },
+    });
+
+    const r3 = await client.prompt("sess-u", [{ type: "text", text: "three" }]);
+    expect(r3).toEqual({ stopReason: "end_turn" });
+    expect("usage" in r3).toBe(false);
+
     client.dispose();
   });
 });

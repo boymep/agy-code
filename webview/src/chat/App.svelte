@@ -179,6 +179,7 @@
     kind: "text" | "thought";
     messageId: string;
     delta: string;
+    timestamp?: number;
   }
 
   let pendingDeltas: PendingDelta[] = [];
@@ -206,10 +207,10 @@
     for (const entry of batch) {
       const target = ensureAssistantMessage(entry.messageId);
       if (entry.kind === "text") {
-        appendPartText(target, "text", entry.delta);
+        appendPartText(target, "text", entry.delta, entry.timestamp);
         target.text += entry.delta;
       } else {
-        appendPartText(target, "thought", entry.delta);
+        appendPartText(target, "thought", entry.delta, entry.timestamp);
         target.thoughts = (target.thoughts ?? "") + entry.delta;
       }
       target.streaming = true;
@@ -221,6 +222,7 @@
     kind: "text" | "thought",
     messageId: string,
     delta: string,
+    timestamp?: number,
   ): void {
     if (!delta) {
       return;
@@ -229,7 +231,7 @@
     if (last && last.kind === kind && last.messageId === messageId) {
       last.delta += delta;
     } else {
-      pendingDeltas.push({ kind, messageId, delta });
+      pendingDeltas.push({ kind, messageId, delta, timestamp });
     }
     if (deltaRafId === null) {
       deltaRafId = requestAnimationFrame(() => {
@@ -322,29 +324,63 @@
     return target.parts;
   }
 
+  function freezeOpenThought(target: ChatMessage, now = Date.now()): void {
+    const parts = target.parts;
+    if (!parts || parts.length === 0) {
+      return;
+    }
+    const last = parts[parts.length - 1];
+    if (
+      last.type === "thought" &&
+      last.startedAt !== undefined &&
+      last.durationMs === undefined
+    ) {
+      last.durationMs = Math.max(0, now - last.startedAt);
+    }
+  }
+
   function appendPartText(
     target: ChatMessage,
     type: "text" | "thought",
     delta: string,
+    timestamp?: number,
   ): void {
     if (!delta) {
       return;
     }
+    if (type === "text") {
+      freezeOpenThought(target, timestamp ?? Date.now());
+    }
     const parts = ensureParts(target);
     const last = parts[parts.length - 1];
-    if (last && last.type === type) {
+    if (type === "thought") {
+      if (last && last.type === "thought" && last.durationMs === undefined) {
+        last.text += delta;
+      } else {
+        parts.push({
+          type: "thought",
+          text: delta,
+          startedAt: timestamp ?? Date.now(),
+        });
+      }
+    } else if (last && last.type === "text") {
       last.text += delta;
     } else {
-      parts.push({ type, text: delta });
+      parts.push({ type: "text", text: delta });
     }
   }
 
-  function appendPartTool(target: ChatMessage, toolCallId: string): void {
+  function appendPartTool(
+    target: ChatMessage,
+    toolCallId: string,
+    timestamp?: number,
+  ): void {
     if (!toolCallId) {
       return;
     }
     const parts = ensureParts(target);
     if (!parts.some((p) => p.type === "tool" && p.toolCallId === toolCallId)) {
+      freezeOpenThought(target, timestamp ?? Date.now());
       parts.push({ type: "tool", toolCallId });
     }
   }
@@ -426,17 +462,27 @@
         break;
       }
       case "streamDelta": {
-        enqueueDelta("text", msg.messageId, msg.delta);
+        enqueueDelta(
+          "text",
+          msg.messageId,
+          msg.delta,
+          msg.timestamp ?? Date.now(),
+        );
         break;
       }
       case "thoughtDelta": {
-        enqueueDelta("thought", msg.messageId, msg.delta);
+        enqueueDelta(
+          "thought",
+          msg.messageId,
+          msg.delta,
+          msg.timestamp ?? Date.now(),
+        );
         break;
       }
       case "toolUpdate": {
         flushPendingDeltas();
         const target = ensureAssistantMessage(msg.messageId);
-        appendPartTool(target, msg.tool.id);
+        appendPartTool(target, msg.tool.id, msg.timestamp ?? Date.now());
         const tools = target.tools ? [...target.tools] : [];
         const idx = tools.findIndex((t) => t.id === msg.tool.id);
         if (idx >= 0) {
@@ -506,9 +552,17 @@
       case "turnDone": {
         flushPendingDeltas();
         chat.running = false;
+        const now = Date.now();
         for (const m of chat.messages) {
           if (m.streaming) {
+            freezeOpenThought(m, now);
             m.streaming = false;
+          }
+        }
+        if (msg.usage && msg.messageId) {
+          const target = chat.messages.find((m) => m.id === msg.messageId);
+          if (target) {
+            target.turnUsage = msg.usage;
           }
         }
         const mountedSrcs = collectMountedImageSrcs();

@@ -4,6 +4,7 @@
 node_modules/**
 webview/**
 src/**
+scripts/**
 esbuild.mjs
 tsconfig.json
 vitest.config.ts

@@ -17,6 +17,7 @@ import {
   buildNotificationUri,
   buildNotifyCommand,
   clearNotificationCaches,
+  findBundledMacOSNotifierApp,
   findTerminalNotifier,
   readEditorNotificationMeta,
   sendNativeNotification,
@@ -139,6 +140,64 @@ describe("readEditorNotificationMeta", () => {
   });
 });
 
+describe("findBundledMacOSNotifierApp", () => {
+  it("finds the bundled AgyCodeNotifier.app in the repository root", () => {
+    const expectedApp = path.resolve(
+      __dirname,
+      "..",
+      "..",
+      "vendor",
+      "mac.noindex",
+      "AgyCodeNotifier.app",
+    );
+    expect(findBundledMacOSNotifierApp()).toBe(expectedApp);
+  });
+
+  it("returns null for an empty directory", () => {
+    expect(findBundledMacOSNotifierApp(makeTempDir())).toBeNull();
+  });
+
+  it("self-heals missing executable bit (0o644 -> 0o755) on the bundled binary", () => {
+    const root = makeTempDir();
+    const appPath = path.join(
+      root,
+      "vendor",
+      "mac.noindex",
+      "AgyCodeNotifier.app",
+    );
+    const execPath = path.join(appPath, "Contents", "MacOS", "AgyCodeNotifier");
+    fs.mkdirSync(path.dirname(execPath), { recursive: true });
+    fs.writeFileSync(execPath, "#!/bin/sh\n", "utf8");
+    fs.chmodSync(execPath, 0o644);
+
+    expect(findBundledMacOSNotifierApp(root)).toBe(appPath);
+    if (process.platform !== "win32") {
+      const mode = fs.statSync(execPath).mode & 0o111;
+      expect(mode).not.toBe(0);
+    }
+  });
+
+  it("supports an injectable executable check", () => {
+    const root = "/fake/ext";
+    const expectedApp = path.join(
+      root,
+      "vendor",
+      "mac.noindex",
+      "AgyCodeNotifier.app",
+    );
+    const expectedExec = path.join(
+      expectedApp,
+      "Contents",
+      "MacOS",
+      "AgyCodeNotifier",
+    );
+    expect(
+      findBundledMacOSNotifierApp(root, (p) => p === expectedExec),
+    ).toBe(expectedApp);
+    expect(findBundledMacOSNotifierApp(root, () => false)).toBeNull();
+  });
+});
+
 describe("findTerminalNotifier", () => {
   it("returns null when PATH is empty or binary is absent", () => {
     expect(findTerminalNotifier({})).toBeNull();
@@ -214,6 +273,73 @@ describe("buildNotifyCommand", () => {
       "-e exploit",
       "--flag body",
     ]);
+  });
+
+  it("uses /usr/bin/open -g -n -a with bundled macOS notifier app and passes both -open and -activate", () => {
+    const appPath = "/ext/vendor/mac.noindex/AgyCodeNotifier.app";
+    const spec = buildNotifyCommand(
+      "Agy Code — Done",
+      "Build finished",
+      "darwin",
+      { PATH: "/usr/bin" },
+      {
+        macOSNotifierAppPath: appPath,
+        terminalNotifierPath: "/opt/homebrew/bin/terminal-notifier",
+        launchUri: "vscode://boymep.agy-code/focus?session=abc",
+        darwinBundleId: "com.microsoft.VSCode",
+      },
+    );
+
+    expect(spec).not.toBeNull();
+    expect(spec!.command).toBe("/usr/bin/open");
+    expect(spec!.args).toEqual([
+      "-g",
+      "-n",
+      "-a",
+      appPath,
+      "--args",
+      "-title",
+      "Agy Code — Done",
+      "-message",
+      "Build finished",
+      "-open",
+      "vscode://boymep.agy-code/focus?session=abc",
+      "-activate",
+      "com.microsoft.VSCode",
+    ]);
+    expect(spec!.env).toEqual({ PATH: "/usr/bin" });
+  });
+
+  it("falls back to terminal-notifier or osascript on darwin when macOSNotifierAppPath is null", () => {
+    const withTerminalNotifier = buildNotifyCommand(
+      "Agy Code — Done",
+      "Build finished",
+      "darwin",
+      {},
+      {
+        macOSNotifierAppPath: null,
+        terminalNotifierPath: "/opt/homebrew/bin/terminal-notifier",
+        launchUri: "vscode://boymep.agy-code/focus",
+      },
+    );
+    expect(withTerminalNotifier).not.toBeNull();
+    expect(withTerminalNotifier!.command).toBe(
+      "/opt/homebrew/bin/terminal-notifier",
+    );
+
+    const withOsascript = buildNotifyCommand(
+      "Agy Code — Done",
+      "Build finished",
+      "darwin",
+      {},
+      {
+        macOSNotifierAppPath: null,
+        terminalNotifierPath: null,
+        launchUri: "vscode://boymep.agy-code/focus",
+      },
+    );
+    expect(withOsascript).not.toBeNull();
+    expect(withOsascript!.command).toBe("osascript");
   });
 
   it("uses terminal-notifier with -open when launchUri is provided on darwin", () => {
@@ -437,7 +563,10 @@ describe("sendNativeNotification", () => {
     });
     spawnMock.mockReturnValue(child);
 
-    sendNativeNotification("Agy Code — Done", "Task finished");
+    sendNativeNotification("Agy Code — Done", "Task finished", {
+      macOSNotifierAppPath: null,
+      terminalNotifierPath: null,
+    });
 
     expect(spawnMock).toHaveBeenCalledTimes(1);
     const [command, args, opts] = spawnMock.mock.calls[0];
@@ -449,6 +578,212 @@ describe("sendNativeNotification", () => {
     child.emit("exit", 0, null);
     vi.advanceTimersByTime(10_000);
     expect(child.kill).not.toHaveBeenCalled();
+  });
+
+  it("prefers bundled AgyCodeNotifier.app on darwin by default via /usr/bin/open -g -n -a and does not fall back on exit code 0", () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const child = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    spawnMock.mockReturnValueOnce(child);
+
+    const expectedApp = path.resolve(
+      __dirname,
+      "..",
+      "..",
+      "vendor",
+      "mac.noindex",
+      "AgyCodeNotifier.app",
+    );
+
+    sendNativeNotification("Agy Code — Done", "All tests passed", {
+      launchUri: "vscode://boymep.agy-code/focus?session=s1",
+      darwinBundleId: "com.microsoft.VSCode",
+    });
+
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(spawnMock.mock.calls[0][0]).toBe("/usr/bin/open");
+    expect(spawnMock.mock.calls[0][1]).toEqual([
+      "-g",
+      "-n",
+      "-a",
+      expectedApp,
+      "--args",
+      "-title",
+      "Agy Code — Done",
+      "-message",
+      "All tests passed",
+      "-open",
+      "vscode://boymep.agy-code/focus?session=s1",
+      "-activate",
+      "com.microsoft.VSCode",
+    ]);
+
+    child.emit("exit", 0, null);
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back once to terminal-notifier when /usr/bin/open emits error on darwin", () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const binDir = makeTempDir();
+    const binPath = path.join(binDir, "terminal-notifier");
+    fs.writeFileSync(binPath, "#!/bin/sh\n", "utf8");
+    try {
+      fs.chmodSync(binPath, 0o755);
+    } catch {}
+    vi.stubEnv("PATH", binDir);
+
+    const openChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    const fallbackChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    spawnMock
+      .mockReturnValueOnce(openChild)
+      .mockReturnValueOnce(fallbackChild);
+
+    sendNativeNotification("Agy Code — Done", "Fallback via error", {
+      launchUri: "vscode://boymep.agy-code/focus?session=s2",
+    });
+
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(spawnMock.mock.calls[0][0]).toBe("/usr/bin/open");
+
+    openChild.emit("error", new Error("ENOENT"));
+    // Subsequent non-zero exit must not trigger a second fallback.
+    openChild.emit("exit", 1, null);
+
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(spawnMock.mock.calls[1][0]).toBe(binPath);
+    expect(spawnMock.mock.calls[1][1]).toEqual([
+      "-title",
+      "Agy Code — Done",
+      "-message",
+      "Fallback via error",
+      "-open",
+      "vscode://boymep.agy-code/focus?session=s2",
+    ]);
+
+    fallbackChild.emit("exit", 0, null);
+  });
+
+  it("falls back once to osascript when /usr/bin/open exits with non-zero code on darwin", () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    vi.stubEnv("PATH", "");
+
+    const openChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    const fallbackChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    spawnMock
+      .mockReturnValueOnce(openChild)
+      .mockReturnValueOnce(fallbackChild);
+
+    sendNativeNotification("Agy Code — Done", "Fallback via exit code", {
+      terminalNotifierPath: null,
+      macOSNotifierAppPath: "/custom/AgyCodeNotifier.app",
+    });
+
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(spawnMock.mock.calls[0][0]).toBe("/usr/bin/open");
+
+    openChild.emit("exit", 1, null);
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(spawnMock.mock.calls[1][0]).toBe("osascript");
+
+    fallbackChild.emit("exit", 0, null);
+  });
+
+  it("falls back once when spawning /usr/bin/open throws synchronously on darwin", () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    vi.stubEnv("PATH", "");
+
+    const fallbackChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    spawnMock
+      .mockImplementationOnce(() => {
+        throw new Error("EACCES");
+      })
+      .mockReturnValueOnce(fallbackChild);
+
+    expect(() =>
+      sendNativeNotification("Agy Code — Done", "Fallback via throw", {
+        terminalNotifierPath: null,
+        macOSNotifierAppPath: "/custom/AgyCodeNotifier.app",
+      }),
+    ).not.toThrow();
+
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(spawnMock.mock.calls[0][0]).toBe("/usr/bin/open");
+    expect(spawnMock.mock.calls[1][0]).toBe("osascript");
+
+    fallbackChild.emit("exit", 0, null);
+  });
+
+  it("falls back once when /usr/bin/open is killed by timeout/signal on darwin", () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    vi.stubEnv("PATH", "");
+
+    const openChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    const fallbackChild = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    spawnMock
+      .mockReturnValueOnce(openChild)
+      .mockReturnValueOnce(fallbackChild);
+
+    sendNativeNotification("Agy Code — Done", "Fallback via signal", {
+      terminalNotifierPath: null,
+      macOSNotifierAppPath: "/custom/AgyCodeNotifier.app",
+    });
+
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(spawnMock.mock.calls[0][0]).toBe("/usr/bin/open");
+
+    openChild.emit("exit", null, "SIGTERM");
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(spawnMock.mock.calls[1][0]).toBe("osascript");
+
+    fallbackChild.emit("exit", 0, null);
+  });
+
+  it("caches null for a failing auto-detected bundled app and skips /usr/bin/open until clearNotificationCaches()", () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const binDir = makeTempDir();
+    const binPath = path.join(binDir, "terminal-notifier");
+    fs.writeFileSync(binPath, "#!/bin/sh\n", "utf8");
+    try {
+      fs.chmodSync(binPath, 0o755);
+    } catch {}
+    vi.stubEnv("PATH", binDir);
+
+    const openChild1 = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    const fallbackChild1 = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    const directFallbackChild = Object.assign(new EventEmitter(), {
+      kill: vi.fn(),
+    });
+    const openChild2 = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    spawnMock
+      .mockReturnValueOnce(openChild1)
+      .mockReturnValueOnce(fallbackChild1)
+      .mockReturnValueOnce(directFallbackChild)
+      .mockReturnValueOnce(openChild2);
+
+    sendNativeNotification("Agy Code — Done", "First attempt", {
+      launchUri: "vscode://boymep.agy-code/focus?session=s1",
+    });
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(spawnMock.mock.calls[0][0]).toBe("/usr/bin/open");
+
+    openChild1.emit("exit", 1, null);
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(spawnMock.mock.calls[1][0]).toBe(binPath);
+    fallbackChild1.emit("exit", 0, null);
+
+    // Subsequent notification skips /usr/bin/open and goes straight to fallback.
+    sendNativeNotification("Agy Code — Done", "Second attempt", {
+      launchUri: "vscode://boymep.agy-code/focus?session=s2",
+    });
+    expect(spawnMock).toHaveBeenCalledTimes(3);
+    expect(spawnMock.mock.calls[2][0]).toBe(binPath);
+    directFallbackChild.emit("exit", 0, null);
+
+    // After clearing caches, bundled app detection retries /usr/bin/open.
+    clearNotificationCaches();
+    sendNativeNotification("Agy Code — Done", "After cache clear");
+    expect(spawnMock).toHaveBeenCalledTimes(4);
+    expect(spawnMock.mock.calls[3][0]).toBe("/usr/bin/open");
+    openChild2.emit("exit", 0, null);
   });
 
   it("auto-detects terminal-notifier on PATH once on darwin and caches the result", () => {
@@ -466,12 +801,14 @@ describe("sendNativeNotification", () => {
     spawnMock.mockReturnValueOnce(firstChild).mockReturnValueOnce(secondChild);
 
     sendNativeNotification("Agy Code — Done", "First", {
+      macOSNotifierAppPath: null,
       launchUri: "vscode://boymep.agy-code/focus?session=s1",
     });
 
     // Removing the binary does not affect the second call because PATH lookup is cached.
     fs.rmSync(binPath);
     sendNativeNotification("Agy Code — Done", "Second", {
+      macOSNotifierAppPath: null,
       darwinBundleId: "com.microsoft.VSCode",
     });
 

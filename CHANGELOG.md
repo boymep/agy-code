@@ -2,6 +2,9 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.32
+- Bundle a native universal (`arm64` + `x86_64`) macOS notification helper (`AgyCodeNotifier.app`) using `UNUserNotificationCenter` with Agy Code's own app icon so clicking macOS notifications focuses VS Code and the matching chat tab out of the box (no Homebrew `terminal-notifier` required, no Script Editor popup), with automatic fallback to system `terminal-notifier` (including `/opt/homebrew/bin` and `/usr/local/bin`) and `osascript`.
+
 ## 0.1.31
 - Align the sidebar `Limits` panel left/right gutters with the session list (`Pinned` and session rows) and level the inline `Unavailable` / `Refresh failed` / `Loading…` status text with `Limits` and the refresh button.
 

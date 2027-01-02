@@ -3,7 +3,7 @@
   "displayName": "Agy Code — Antigravity CLI",
   "description": "Multi-tab chat, session manager, native diffs, and 5h/7d quota monitor for Google Antigravity CLI (agy) inside VS Code.",
   "publisher": "boymep",
-  "version": "0.1.31",
+  "version": "0.1.32",
   "license": "MIT",
   "icon": "media/icon.png",
   "repository": {

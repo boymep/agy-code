@@ -10,6 +10,7 @@ export const WINDOWS_FALLBACK_AUMID =
 
 const MACOS_NOTIFY_TIMEOUT_MS = 5_000;
 const WINDOWS_NOTIFY_TIMEOUT_MS = 15_000;
+const MACOS_FALLBACK_BIN_PATHS = "/opt/homebrew/bin:/usr/local/bin";
 const CONTROL_AND_WS_RE = /[\u0000-\u001f\u007f\s]+/g;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]+/g;
 
@@ -45,6 +46,14 @@ export interface NotifyOptions {
   /** macOS bundle identifier (e.g. from VS Code product.json darwinBundleIdentifier). */
   darwinBundleId?: string;
   /**
+   * Optional override for the bundled macOS notifier `.app` bundle.
+   * Pass a `.app` path to force it, `null` to skip the bundled helper,
+   * or omit to auto-detect in `sendNativeNotification`.
+   */
+  macOSNotifierAppPath?: string | null;
+  /** Optional extension root path override for locating the bundled macOS notifier `.app`. */
+  extensionPath?: string;
+  /**
    * Optional override for the `terminal-notifier` executable on macOS.
    * Pass a path to force `terminal-notifier`, `null` to force `osascript`,
    * or omit to auto-detect on `PATH` (cached once) in `sendNativeNotification`.
@@ -58,6 +67,7 @@ export interface EditorNotificationMeta {
 }
 
 const editorMetaCache = new Map<string, EditorNotificationMeta>();
+const macOSNotifierAppCache = new Map<string, string | null>();
 let cachedTerminalNotifierPath: string | null | undefined;
 
 function sanitizeText(text: string, maxLength: number): string {
@@ -141,6 +151,57 @@ export function readEditorNotificationMeta(
   return { ...meta };
 }
 
+function resolveMacOSNotifierCacheKey(extensionPath?: string): string {
+  return extensionPath?.trim() || path.resolve(__dirname, "..");
+}
+
+export function findBundledMacOSNotifierApp(
+  extensionPath?: string,
+  checkExecutable?: (filePath: string) => boolean,
+): string | null {
+  const root = resolveMacOSNotifierCacheKey(extensionPath);
+  const appPath = path.join(
+    root,
+    "vendor",
+    "mac.noindex",
+    "AgyCodeNotifier.app",
+  );
+  const execPath = path.join(
+    appPath,
+    "Contents",
+    "MacOS",
+    "AgyCodeNotifier",
+  );
+
+  if (checkExecutable) {
+    return checkExecutable(execPath) ? appPath : null;
+  }
+
+  if (isExecutableFile(execPath)) {
+    return appPath;
+  }
+
+  try {
+    if (fs.statSync(execPath).isFile()) {
+      try {
+        fs.chmodSync(execPath, 0o755);
+      } catch {}
+    }
+  } catch {}
+
+  return isExecutableFile(execPath) ? appPath : null;
+}
+
+function resolveCachedMacOSNotifierApp(extensionPath?: string): string | null {
+  const root = resolveMacOSNotifierCacheKey(extensionPath);
+  if (macOSNotifierAppCache.has(root)) {
+    return macOSNotifierAppCache.get(root) ?? null;
+  }
+  const resolved = findBundledMacOSNotifierApp(root);
+  macOSNotifierAppCache.set(root, resolved);
+  return resolved;
+}
+
 export function findTerminalNotifier(
   env: NodeJS.ProcessEnv = process.env,
   checkExecutable: (filePath: string) => boolean = isExecutableFile,
@@ -170,12 +231,15 @@ function resolveCachedTerminalNotifier(
   if (cachedTerminalNotifierPath !== undefined) {
     return cachedTerminalNotifierPath;
   }
-  cachedTerminalNotifierPath = findTerminalNotifier(env);
+  cachedTerminalNotifierPath =
+    findTerminalNotifier(env) ??
+    findTerminalNotifier({ PATH: MACOS_FALLBACK_BIN_PATHS });
   return cachedTerminalNotifierPath;
 }
 
 export function clearNotificationCaches(): void {
   editorMetaCache.clear();
+  macOSNotifierAppCache.clear();
   cachedTerminalNotifierPath = undefined;
 }
 
@@ -191,12 +255,41 @@ export function buildNotifyCommand(
   const safeLaunchUri = sanitizeSingleLine(options.launchUri);
   const safeAumid = sanitizeSingleLine(options.appUserModelId);
   const safeDarwinBundleId = sanitizeSingleLine(options.darwinBundleId);
+  const safeMacOSAppPath =
+    typeof options.macOSNotifierAppPath === "string"
+      ? sanitizeSingleLine(options.macOSNotifierAppPath)
+      : undefined;
   const safeTerminalNotifierPath =
     typeof options.terminalNotifierPath === "string"
       ? sanitizeSingleLine(options.terminalNotifierPath)
       : undefined;
 
   if (platform === "darwin") {
+    if (safeMacOSAppPath) {
+      const args = [
+        "-g",
+        "-n",
+        "-a",
+        safeMacOSAppPath,
+        "--args",
+        "-title",
+        safeTitle,
+        "-message",
+        safeBody,
+      ];
+      if (safeLaunchUri) {
+        args.push("-open", safeLaunchUri);
+      }
+      if (safeDarwinBundleId) {
+        args.push("-activate", safeDarwinBundleId);
+      }
+      return {
+        command: "/usr/bin/open",
+        args,
+        env: { ...env },
+      };
+    }
+
     if (safeTerminalNotifierPath) {
       const args = ["-title", safeTitle, "-message", safeBody];
       if (safeLaunchUri) {
@@ -255,33 +348,19 @@ export function buildNotifyCommand(
   return null;
 }
 
-export function sendNativeNotification(
-  title: string,
-  body: string,
-  options: NotifyOptions = {},
+function spawnNotifyCommand(
+  spec: NotifyCommand,
+  timeoutMs: number,
+  onFailure?: () => void,
 ): void {
-  const platform = process.platform;
-  const resolvedOptions: NotifyOptions =
-    platform === "darwin" && options.terminalNotifierPath === undefined
-      ? {
-          ...options,
-          terminalNotifierPath: resolveCachedTerminalNotifier(process.env),
-        }
-      : options;
-
-  const spec = buildNotifyCommand(
-    title,
-    body,
-    platform,
-    process.env,
-    resolvedOptions,
-  );
-  if (!spec) {
-    return;
-  }
-
-  const timeoutMs =
-    platform === "win32" ? WINDOWS_NOTIFY_TIMEOUT_MS : MACOS_NOTIFY_TIMEOUT_MS;
+  let failed = false;
+  const triggerFailure = (): void => {
+    if (failed || !onFailure) {
+      return;
+    }
+    failed = true;
+    onFailure();
+  };
 
   try {
     const child = spawn(spec.command, spec.args, {
@@ -300,8 +379,103 @@ export function sendNativeNotification(
     const clear = (): void => {
       clearTimeout(timer);
     };
-    child.on("error", clear);
-    child.on("exit", clear);
+    child.on("error", () => {
+      clear();
+      triggerFailure();
+    });
+    child.on("exit", (code, signal) => {
+      clear();
+      if (code !== 0 || signal !== null) {
+        triggerFailure();
+      }
+    });
     child.on("close", clear);
-  } catch {}
+  } catch {
+    triggerFailure();
+  }
+}
+
+export function sendNativeNotification(
+  title: string,
+  body: string,
+  options: NotifyOptions = {},
+): void {
+  const platform = process.platform;
+  let resolvedOptions: NotifyOptions = options;
+  if (platform === "darwin") {
+    if (
+      options.macOSNotifierAppPath === undefined &&
+      options.terminalNotifierPath === undefined
+    ) {
+      const bundledApp = resolveCachedMacOSNotifierApp(options.extensionPath);
+      resolvedOptions = bundledApp
+        ? { ...options, macOSNotifierAppPath: bundledApp }
+        : {
+            ...options,
+            terminalNotifierPath: resolveCachedTerminalNotifier(process.env),
+          };
+    } else if (
+      options.macOSNotifierAppPath === null &&
+      options.terminalNotifierPath === undefined
+    ) {
+      resolvedOptions = {
+        ...options,
+        terminalNotifierPath: resolveCachedTerminalNotifier(process.env),
+      };
+    }
+  }
+
+  const spec = buildNotifyCommand(
+    title,
+    body,
+    platform,
+    process.env,
+    resolvedOptions,
+  );
+  if (!spec) {
+    return;
+  }
+
+  const timeoutMs =
+    platform === "win32" ? WINDOWS_NOTIFY_TIMEOUT_MS : MACOS_NOTIFY_TIMEOUT_MS;
+  const usingMacOSApp =
+    platform === "darwin" &&
+    typeof resolvedOptions.macOSNotifierAppPath === "string" &&
+    sanitizeSingleLine(resolvedOptions.macOSNotifierAppPath) !== undefined;
+
+  let fallbackDispatched = false;
+  const fallback = usingMacOSApp
+    ? (): void => {
+        if (fallbackDispatched) {
+          return;
+        }
+        fallbackDispatched = true;
+        if (options.macOSNotifierAppPath === undefined) {
+          macOSNotifierAppCache.set(
+            resolveMacOSNotifierCacheKey(options.extensionPath),
+            null,
+          );
+        }
+        const fallbackOptions: NotifyOptions = {
+          ...options,
+          macOSNotifierAppPath: null,
+          terminalNotifierPath:
+            options.terminalNotifierPath === undefined
+              ? resolveCachedTerminalNotifier(process.env)
+              : options.terminalNotifierPath,
+        };
+        const fallbackSpec = buildNotifyCommand(
+          title,
+          body,
+          platform,
+          process.env,
+          fallbackOptions,
+        );
+        if (fallbackSpec) {
+          spawnNotifyCommand(fallbackSpec, timeoutMs);
+        }
+      }
+    : undefined;
+
+  spawnNotifyCommand(spec, timeoutMs, fallback);
 }

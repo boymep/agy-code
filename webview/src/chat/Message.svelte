@@ -587,7 +587,7 @@
     }
     let summary: string;
     if (thought > 0 && output > 0) {
-      summary = `${formatShortCount(thought)} thinking, ${formatShortCount(output)} output tokens`;
+      summary = `${formatShortCount(thought)} thinking ${tokenUnit(thought)}, ${formatShortCount(output)} output ${tokenUnit(output)}`;
     } else if (output > 0) {
       summary = `${formatShortCount(output)} output ${tokenUnit(output)}`;
     } else if (thought > 0) {

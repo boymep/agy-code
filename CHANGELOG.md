@@ -2,6 +2,9 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.34
+- Show the `token`/`tokens` unit after the thinking count as well as the output count in the turn usage footer (e.g. `935 thinking tokens, 1.5K output tokens`).
+
 ## 0.1.33
 - Update `README.md` and `CONTRIBUTING.md` to document session pinning, live Thought duration/token usage, and the bundled macOS notification helper (`AgyCodeNotifier.app`).
 

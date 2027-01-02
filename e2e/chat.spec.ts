@@ -3488,7 +3488,7 @@ test.describe("Chat webview", () => {
 
     const usageFooter = page.locator(".turn-usage");
     await expect(usageFooter).toBeVisible();
-    await expect(usageFooter).toHaveText("640 thinking, 1.4K output tokens");
+    await expect(usageFooter).toHaveText("640 thinking tokens, 1.4K output tokens");
     const tooltip = (await usageFooter.getAttribute("title")) ?? "";
     expect(tooltip).not.toContain("·");
     expect(tooltip).toMatch(
@@ -3562,7 +3562,7 @@ test.describe("Chat webview", () => {
 
     const usageFooter = page.locator(".turn-usage");
     await expect(usageFooter).toBeVisible();
-    await expect(usageFooter).toHaveText("920 thinking, 250 output tokens");
+    await expect(usageFooter).toHaveText("920 thinking tokens, 250 output tokens");
 
     errors.assertClean();
   });
@@ -3730,7 +3730,7 @@ test.describe("Chat webview", () => {
 
     const usageFooter = page.locator(".turn-usage");
     await expect(usageFooter).toBeVisible();
-    await expect(usageFooter).toHaveText("1.2K thinking, 1.5M output tokens");
+    await expect(usageFooter).toHaveText("1.2K thinking tokens, 1.5M output tokens");
     const tooltip = (await usageFooter.getAttribute("title")) ?? "";
     expect(tooltip).not.toContain("·");
     expect(tooltip).toMatch(

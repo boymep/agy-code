@@ -2,6 +2,9 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.31
+- Align the sidebar `Limits` panel left/right gutters with the session list (`Pinned` and session rows) and level the inline `Unavailable` / `Refresh failed` / `Loading…` status text with `Limits` and the refresh button.
+
 ## 0.1.30
 - Add session pinning in the Sessions sidebar: pin/unpin active chats into a dedicated **Pinned** section at the top of the list, persist pins in a separate `globalState` key for cross-window isolation, and auto-unpin on archive or delete.
 - Fix usage limits failing across the sidebar and `/usage` modal by switching quota fetches from removed `agy usage --json` to `agy -p "/usage" --output-format json`, adding safe Windows `.cmd`/`.bat` quoting, 30s timeout with clean abort/kill, and making the sidebar refresh button cancel/retry stuck requests with inline header error/loading status.

@@ -831,7 +831,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    padding: 8px 10px;
+    padding: 8px 12px 8px 14px;
     border-bottom: 1px solid var(--agy-border);
     flex-shrink: 0;
   }
@@ -841,7 +841,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    height: 18px;
+    height: 20px;
   }
 
   .quota-heading {
@@ -849,7 +849,7 @@
     font-weight: 600;
     letter-spacing: 0.04em;
     text-transform: uppercase;
-    line-height: 1;
+    line-height: 1.2;
     color: var(--agy-fg-subtle);
     flex-shrink: 0;
   }
@@ -858,12 +858,14 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    height: 100%;
     min-width: 0;
   }
 
   .quota-status {
     font-size: 11px;
-    line-height: 1;
+    line-height: 1.2;
+    transform: translateY(-0.5px);
     color: var(--agy-fg-muted);
     white-space: nowrap;
     overflow: hidden;
@@ -881,7 +883,7 @@
     width: 20px;
     height: 20px;
     flex-shrink: 0;
-    margin-right: -2px;
+    margin-right: -4px;
     border-radius: var(--agy-r-sm);
     color: var(--agy-fg-subtle);
     transition: background 100ms ease, color 100ms ease;

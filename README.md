@@ -13,14 +13,14 @@ Native multi-tab chat, session manager, diffs, and 5h/7d quota monitor for **Goo
 
 ## Features
 
-- **Multi-tab chat** — Run independent `agy` ACP sessions in editor tabs with streaming, chronological thoughts & tool calls, native diff viewer, `Send immediately` / `Queue` + **Send now**, and reload/restart recovery with **Continue**.
-- **Workspace-scoped Session Manager** — Browse, open, rename (persisted across windows), archive/unarchive, and delete sessions from the Activity Bar sidebar.
+- **Multi-tab chat** — Run independent `agy` ACP sessions in editor tabs with streaming, chronological thoughts (with live thinking duration & token usage) & tool calls, native diff viewer, `Send immediately` / `Queue` + **Send now**, and reload/restart recovery with **Continue**.
+- **Workspace-scoped Session Manager** — Browse, open, pin/unpin, rename (persisted across windows), archive/unarchive, and delete sessions from the Activity Bar sidebar.
 - **Permissions & Bypass mode** — Switch between `Default`, `Accept edits`, `Auto`, `Plan`, and `Bypass permissions`, save rules via **Always allow**, and manage rules in `/permissions`.
 - **Remote control** — Manage `agy remote-control` from the `/remote` panel with silent background sync into open chat tabs.
 - **Interactive polls & forms** — Answer `elicitation/create` poll and form cards inline; submitted answers collapse into compact **Answered** cards.
 - **Files, images & Lightbox** — Attach via file picker, clipboard paste, or `Shift`+drag-and-drop; view inline local/`https://` images with Lightbox zoom & **Copy image**, clickable `file://` links, right-click open/reveal menus, and an active editor selection chip.
 - **Composer & clipboard** — Ranked `/` command menu, automatic numbered/bulleted lists on `Shift+Enter`/`Tab`, `---` horizontal dividers in the composer and user messages, and reliable `Cut`/`Copy`/`Paste` plus link/image context menus on macOS, Windows, and Linux.
-- **Live quota, notifications & built-in panels** — Track 5h and weekly quota limits with reset tooltips in the sidebar and `/usage`, receive silent macOS/Windows notifications when unfocused, and open `/artifact`, `/mcp`, `/plugins`, `/models`, `/settings`, `/remote`, and `/help`.
+- **Live quota, notifications & built-in panels** — Track 5h and weekly quota limits with reset tooltips in the sidebar and `/usage`, receive clickable silent macOS/Windows notifications that focus the matching chat tab when unfocused, and open `/artifact`, `/mcp`, `/plugins`, `/models`, `/settings`, `/remote`, and `/help`.
 - **Optional privacy & proxy** — Client-side secret/PII masking and optional `.env` proxy loading with `NO_PROXY` hosts.
 
 ## Install

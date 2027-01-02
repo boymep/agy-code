@@ -2,6 +2,9 @@
 
 Notable changes to **Agy Code**. See [GitHub Releases](https://github.com/boymep/agy-code/releases) for full release notes.
 
+## 0.1.33
+- Update `README.md` and `CONTRIBUTING.md` to document session pinning, live Thought duration/token usage, and the bundled macOS notification helper (`AgyCodeNotifier.app`).
+
 ## 0.1.32
 - Bundle a native universal (`arm64` + `x86_64`) macOS notification helper (`AgyCodeNotifier.app`) using `UNUserNotificationCenter` with Agy Code's own app icon so clicking macOS notifications focuses VS Code and the matching chat tab out of the box (no Homebrew `terminal-notifier` required, no Script Editor popup), with automatic fallback to system `terminal-notifier` (including `/opt/homebrew/bin` and `/usr/local/bin`) and `osascript`.
 

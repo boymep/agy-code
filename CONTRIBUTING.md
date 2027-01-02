@@ -8,6 +8,7 @@ Thanks for contributing to **Agy Code**!
 - `webview/src/` — Svelte 5 webview UI for chat tabs, modals, and the Sessions sidebar.
 - `e2e/` — Playwright end-to-end tests for chat, modals, and sidebar flows.
 - `media/` — Extension icons and Marketplace screenshots.
+- `scripts/macos-notifier/` & `vendor/mac.noindex/` — Source/build script and prebuilt universal (`arm64` + `x86_64`) macOS notification helper (`AgyCodeNotifier.app`).
 
 ## Commit Convention
 
